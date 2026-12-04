@@ -48,10 +48,11 @@ pub(in crate::tauri_host) fn install(app: &AppHandle) -> Result<(), Box<dyn std:
     let mtm = MainThreadMarker::new().ok_or("The RSSH status item requires the main thread")?;
     let image = NSImage::initWithData(
         NSImage::alloc(),
-        &NSData::with_bytes(include_bytes!("../../../../icons/64x64.png")),
+        &NSData::with_bytes(include_bytes!("../../../../icons/macos-status-bar.png")),
     )
     .ok_or("Invalid RSSH status icon")?;
     image.setSize(NSSize::new(18.0, 18.0));
+    image.setTemplate(false);
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
     let button = item.button(mtm).ok_or("Missing RSSH status button")?;
     button.setImage(Some(&image));

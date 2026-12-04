@@ -39,6 +39,19 @@ test('all source aliases and HarmonyOS use the canonical full-bleed artwork', as
   }
 });
 
+test('the macOS status icon has black ink on a white Retina tile', async () => {
+  const { data, info } = await sharp(path.join(icons, 'macos-status-bar.png'))
+    .ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  assert.deepEqual([info.width, info.height], [36, 36]);
+  const pixel = (x, y) => {
+    const offset = (y * info.width + x) * 4;
+    return [...data.subarray(offset, offset + 4)];
+  };
+  assert.deepEqual(pixel(18, 3), [255, 255, 255, 255]);
+  assert.deepEqual(pixel(13, 7), [0, 0, 0, 255]); // Dollar stem.
+  assert.deepEqual(pixel(26, 27), [0, 0, 0, 255]); // Underscore.
+});
+
 test('iOS icons have no alpha channel or baked-in inset tile', async () => {
   const directory = path.join(icons, 'ios');
   const names = readdirSync(directory).filter((name) => name.endsWith('.png'));

@@ -64,6 +64,17 @@ async function generateIcons() {
     }
     await sharp(desktop).resize(64).png().toFile(path.join(icons, '64x64.png'));
 
+    // Draw the status-bar prompt at 2× so its strokes stay legible at 18 pt.
+    const statusBar = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+      <rect width="36" height="36" rx="7" fill="white"/>
+      <g fill="none" stroke="black" stroke-width="3.2" stroke-linecap="round">
+        <path d="M13 5.5v3m0 17v4"/>
+        <path d="M18.2 11c-1.3-1.8-3.1-2.6-5.3-2.6-3.4 0-5.8 1.8-5.8 4.4 0 6 11.6 2.9 11.6 9.2 0 2.8-2.6 4.6-5.9 4.6-2.8 0-4.9-1.1-6.4-3"/>
+        <path d="M22.5 27.5h7"/>
+      </g>
+    </svg>`);
+    await sharp(statusBar).png().toFile(path.join(icons, 'macos-status-bar.png'));
+
     mkdirSync(path.join(icons, 'ios'), { recursive: true });
     for (const name of readdirSync(path.join(mobileOutput, 'ios'))) {
       if (!name.endsWith('.png')) continue;
