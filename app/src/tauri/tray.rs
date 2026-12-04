@@ -4,6 +4,10 @@ use tauri::{AppHandle, Manager};
 mod linux;
 #[cfg(linux)]
 pub(super) use linux::{available, install};
+#[cfg(macos)]
+mod macos;
+#[cfg(macos)]
+pub(super) use macos::{available, install};
 
 fn quit_label() -> &'static str {
     let locale = sys_locale::get_locale().unwrap_or_default();
@@ -40,15 +44,18 @@ fn quit(app: &AppHandle) {
     }
 }
 
-#[cfg(any(macos, windows))]
+#[cfg(windows)]
 const TRAY_ID: &str = "rssh";
 
-#[cfg(any(macos, windows))]
+#[cfg(windows)]
 pub(super) fn available(app: &AppHandle) -> bool {
-    app.tray_by_id(TRAY_ID).is_some()
+    // Explorer can reject NIM_ADD while Tauri retains the icon for a later restart.
+    // NIM_MODIFY also succeeds for registered icons in the collapsed overflow area.
+    app.tray_by_id(TRAY_ID)
+        .is_some_and(|tray| tray.set_tooltip(Some("RSSH")).is_ok())
 }
 
-#[cfg(any(macos, windows))]
+#[cfg(windows)]
 pub(super) fn install(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
