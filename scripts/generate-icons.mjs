@@ -66,11 +66,11 @@ async function generateIcons() {
 
     // Draw the status-bar prompt at 2× so its strokes stay legible at 18 pt.
     const statusBar = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
-      <rect width="36" height="36" rx="7" fill="white"/>
-      <g fill="none" stroke="black" stroke-width="3.2" stroke-linecap="round">
-        <path d="M13 5.5v3m0 17v4"/>
-        <path d="M18.2 11c-1.3-1.8-3.1-2.6-5.3-2.6-3.4 0-5.8 1.8-5.8 4.4 0 6 11.6 2.9 11.6 9.2 0 2.8-2.6 4.6-5.9 4.6-2.8 0-4.9-1.1-6.4-3"/>
-        <path d="M22.5 27.5h7"/>
+      <rect x="2" y="2" width="32" height="32" rx="7" fill="#f2f2f2" fill-opacity=".86"/>
+      <g fill="none" stroke="#353535" stroke-width="2.25" stroke-linecap="round">
+        <path d="M14.5 10v2m0 11.5V26"/>
+        <path d="M18 13.5c-1-.9-2.2-1.5-3.6-1.5-2.4 0-4.1 1.3-4.1 3.1 0 4.2 8.1 1.8 8.1 5.9 0 1.9-1.7 3.2-4.1 3.2-1.8 0-3.3-.7-4.5-1.9"/>
+        <path d="M21.5 24.5H26"/>
       </g>
     </svg>`);
     await sharp(statusBar).png().toFile(path.join(icons, 'macos-status-bar.png'));

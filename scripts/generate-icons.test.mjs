@@ -39,7 +39,7 @@ test('all source aliases and HarmonyOS use the canonical full-bleed artwork', as
   }
 });
 
-test('the macOS status icon has black ink on a white Retina tile', async () => {
+test('the macOS status icon keeps a small charcoal prompt inside a translucent light tile', async () => {
   const { data, info } = await sharp(path.join(icons, 'macos-status-bar.png'))
     .ensureAlpha().raw().toBuffer({ resolveWithObject: true });
   assert.deepEqual([info.width, info.height], [36, 36]);
@@ -47,9 +47,19 @@ test('the macOS status icon has black ink on a white Retina tile', async () => {
     const offset = (y * info.width + x) * 4;
     return [...data.subarray(offset, offset + 4)];
   };
-  assert.deepEqual(pixel(18, 3), [255, 255, 255, 255]);
-  assert.deepEqual(pixel(13, 7), [0, 0, 0, 255]); // Dollar stem.
-  assert.deepEqual(pixel(26, 27), [0, 0, 0, 255]); // Underscore.
+  assert.equal(pixel(18, 0)[3], 0);
+  const [r, g, b, a] = pixel(18, 6);
+  assert.ok(r === g && g === b && r >= 220 && r < 255 && a >= 190 && a < 255);
+  const [ink] = pixel(14, 11); // Dollar stem.
+  assert.ok(ink > 0 && ink < 100);
+  assert.deepEqual(pixel(14, 11), [ink, ink, ink, 255]);
+  assert.deepEqual(pixel(24, 24), [ink, ink, ink, 255]); // Underscore.
+  for (let y = 0; y < info.height; y++) {
+    for (let x = 0; x < info.width; x++) {
+      const [shade, , , alpha] = pixel(x, y);
+      if (alpha > 190 && shade < 100) assert.ok(x >= 8 && x < 28 && y >= 8 && y < 28);
+    }
+  }
 });
 
 test('iOS icons have no alpha channel or baked-in inset tile', async () => {
