@@ -12,6 +12,8 @@ use tauri::{Emitter, Manager};
 pub mod commands;
 #[cfg(android)]
 mod ssh_keep_alive;
+#[cfg(any(windows, macos, linux))]
+mod tray;
 
 /// Attach the native event transport and window capabilities to the shared engine.
 pub fn host(app: tauri::AppHandle) -> Host {
@@ -176,6 +178,15 @@ pub fn run_with(
         // The OHOS adapter emits Destroyed only for a real native window close.
         .on_window_event(|_window, event| {
             match event {
+                #[cfg(any(windows, macos, linux))]
+                tauri::WindowEvent::CloseRequested { api, .. }
+                    if _window.label() == "main" && tray::available(_window.app_handle()) =>
+                {
+                    match _window.hide() {
+                        Ok(()) => api.prevent_close(),
+                        Err(error) => log::warn!("Failed to hide the RSSH window: {error}"),
+                    }
+                }
                 // Mobile (Android/iOS): Activity lifecycle changes can fire
                 // WindowEvent::Destroyed when the app merely goes to background
                 // (e.g. a fullscreen file picker opens). Closing sessions there
@@ -212,6 +223,10 @@ pub fn run_with(
                 .allow_directory(state.data_dir.join("plugins"), true)?;
             let state = Arc::new(state);
             app.manage(state.clone());
+            #[cfg(any(windows, macos, linux))]
+            if let Err(error) = tray::install(app.handle()) {
+                log::warn!("RSSH tray is unavailable: {error}");
+            }
             #[cfg(any(windows, macos, linux))]
             match tauri::async_runtime::block_on(crate::mcp::control::ControlService::start(
                 state, "desktop",
@@ -482,6 +497,16 @@ pub fn run_with(
         .build(context)
         .expect("RSSH startup failed")
         .run(|_app, _event| {
+            #[cfg(macos)]
+            if matches!(
+                _event,
+                tauri::RunEvent::Reopen {
+                    has_visible_windows: false,
+                    ..
+                }
+            ) {
+                tray::restore_main_window(_app);
+            }
             #[cfg(any(windows, macos, linux))]
             if matches!(_event, tauri::RunEvent::Exit) {
                 if let Some(service) = _app.try_state::<crate::mcp::control::ControlService>() {

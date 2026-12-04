@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use tauri::Manager;
+
 use openharmony_ability::OpenHarmonyApp;
 use openharmony_ability_plugin_app_control::AppControlBridgePlugin;
 use openharmony_ability_plugin_files::FilesBridgePlugin;
@@ -49,7 +51,14 @@ fn configure_ability(app: OpenHarmonyApp) {
     rssh_host::run_with(
         tauri::generate_context!(),
         std::sync::Arc::new(crate::platform::OhosPlatform),
-        |_app| {
+        |app| {
+            if let Some(main) = app.get_webview_window("main") {
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = super::device::install_tray(main).await {
+                        log::warn!("Failed to install HarmonyOS status bar icon: {error}");
+                    }
+                });
+            }
             Ok(rssh_core::state::AppState::open_with_services(
                 data_dir()?,
                 crate::native::services(),

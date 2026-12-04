@@ -40,6 +40,55 @@ pub(crate) async fn ensure_available(purpose: AppWindowPurpose) -> Result<(), St
 }
 
 #[cfg(ohos)]
+pub(crate) fn close_main_to_tray(main: tauri::WebviewWindow) -> crate::error::AppResult<()> {
+    use openharmony_ability_plugin_window::{ManagedWindowCommand, WindowExt};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let client = Arc::new(Mutex::new(
+        crate::app()?.window().map_err(crate::native_error)?,
+    ));
+    let window = main.clone();
+    main.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let Ok(client) = client.clone().try_lock_owned() else {
+                return;
+            };
+            let window = window.clone();
+            tauri::async_runtime::spawn(async move {
+                // Tauri's minimize() only queues the command. Await the result from ArkUI.
+                let minimize = client.update_managed_window(ManagedWindowCommand {
+                    window_id: 0,
+                    operation: "minimized".into(),
+                    value: Some(true),
+                    text: None,
+                    x: None,
+                    y: None,
+                });
+                finish_tray_close(minimize, || {
+                    if let Err(error) = window.destroy() {
+                        log::error!("Failed to close the main window: {error}");
+                    }
+                })
+                .await;
+            });
+        }
+    });
+    Ok(())
+}
+
+async fn finish_tray_close<E: std::fmt::Display>(
+    minimize: impl std::future::Future<Output = Result<(), E>>,
+    close: impl FnOnce(),
+) {
+    if let Err(error) = minimize.await {
+        log::warn!("Failed to minimize the main window, closing it: {error}");
+        close();
+    }
+}
+
+#[cfg(ohos)]
 pub(crate) async fn confirm_creation(window: tauri::WebviewWindow) -> Result<(), String> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let registered = window.with_webview(move |native| {
@@ -88,6 +137,29 @@ async fn confirm_native_creation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tray_close_waits_for_the_native_result_before_destroying_the_window() {
+        for native_result in [Ok(()), Err("window manager rejected minimize")] {
+            let (send_result, result) = tokio::sync::oneshot::channel();
+            let (notify_close, mut closed) = tokio::sync::oneshot::channel();
+            let finish = tokio::spawn(finish_tray_close(
+                async move { result.await.unwrap() },
+                move || {
+                    notify_close.send(()).unwrap();
+                },
+            ));
+
+            tokio::task::yield_now().await;
+            assert_eq!(
+                closed.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
+            send_result.send(native_result).unwrap();
+            finish.await.unwrap();
+            assert_eq!(closed.await.is_ok(), native_result.is_err());
+        }
+    }
 
     #[test]
     fn native_title_keeps_the_packaged_app_name_for_every_page() {

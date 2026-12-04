@@ -11,15 +11,26 @@ const sourcePath = fileURLToPath(new URL(
 const windowCapability = "SystemCapability.Window.SessionManager";
 const folderCapability = "SystemCapability.FileManagement.UserFileService.FolderSelection";
 const usbSerialCapability = "SystemCapability.USB.USBManager.Serial";
+const trayCapability = "SystemCapability.PCService.StatusBarManager";
 const busSerialCapability = "SystemCapability.BusManager.Serial";
 
 function harness(deviceType: string, supported: string[], sdkApiVersion = 25, systemBack = false) {
   const canIUse = vi.fn((capability: string) => supported.includes(capability));
+  const icon = {};
+  const ability = { resourceManager: { getDrawableDescriptorByName: () => ({ getPixelMap: () => icon }) } };
+  const windows = { get: () => ({ context: ability }), focus: vi.fn().mockResolvedValue(undefined) };
+  const statusBar = {
+    addToStatusBar: vi.fn((_ctx: unknown, _item: unknown, done: (error?: Error) => void) => done()),
+    isStatusBarCapabilitySupported: vi.fn().mockResolvedValue(true),
+    on: vi.fn(), off: vi.fn(), removeFromStatusBar: vi.fn(),
+  };
   const modules: Record<string, unknown> = {
     "@ohos.deviceInfo": { default: { deviceType, sdkApiVersion } },
-    "@ohos-rs/ability": { AsyncPluginBase: class {} },
+    "@ohos-rs/ability": { AsyncPluginBase: class {}, ApplicationWindows: { find: () => windows } },
+    "@hms.pcService.statusBarManager": { default: statusBar },
   };
   type RuntimeModule = { RuntimePlugin: new (systemBack: boolean) => {
+    onDispose(): void;
     invokeAsync(action: string, payload: { typeName: string }, context: {
       isActive: () => boolean; isCancelled: () => boolean;
     }): Promise<unknown>;
@@ -42,7 +53,7 @@ function harness(deviceType: string, supported: string[], sdkApiVersion = 25, sy
     return exports;
   }
   const exports = load(sourcePath) as RuntimeModule;
-  return { plugin: new exports.RuntimePlugin(systemBack), canIUse, context };
+  return { plugin: new exports.RuntimePlugin(systemBack), canIUse, context, statusBar, ability, windows, icon };
 }
 
 describe("HarmonyOS runtime capability bridge", () => {
@@ -111,4 +122,47 @@ describe("HarmonyOS runtime capability bridge", () => {
     const h = harness("2in1", []);
     await expect(h.plugin.invokeAsync(action, { typeName }, h.context)).rejects.toThrow("Unsupported runtime");
   });
+});
+
+describe("HarmonyOS desktop tray", () => {
+  const request = { typeName: "rssh.runtime.DeviceRequest" };
+  it("restores the main window on left click and uses the system Quit menu", async () => {
+    const h = harness("2in1", [trayCapability]);
+    await expect(h.plugin.invokeAsync("install-tray", request, h.context))
+      .resolves.toMatchObject({ value: { installed: true } });
+    expect(h.statusBar.addToStatusBar.mock.calls[0].slice(0, 2)).toEqual([h.ability, {
+      icons: { white: h.icon, black: h.icon }, quickOperation: { title: "RSSH", height: 1, abilityName: "" },
+    }]);
+    const [event, click] = h.statusBar.on.mock.calls[0];
+    expect(event).toBe("statusBarIconClick");
+    click({ data: { iconClickType: "rightClick" } });
+    expect(h.windows.focus).not.toHaveBeenCalled();
+    click({ data: { iconClickType: "leftClick" } });
+    expect(h.windows.focus).toHaveBeenCalledExactlyOnceWith(0);
+    h.plugin.onDispose();
+    expect(h.statusBar.off).toHaveBeenCalledExactlyOnceWith(event, click);
+  });
+
+  it("propagates failed tray registration so the normal window close remains available", async () => {
+    const h = harness("2in1", [trayCapability]);
+    h.statusBar.addToStatusBar.mockImplementation((_ctx, _item, done) => done(new Error("tray unavailable")));
+    await expect(h.plugin.invokeAsync("install-tray", request, h.context)).rejects.toThrow("tray unavailable");
+    expect(h.statusBar.on).not.toHaveBeenCalled();
+  });
+
+  it("skips a desktop where the status area is unavailable", async () => {
+    const h = harness("2in1", [trayCapability], 26);
+    h.statusBar.isStatusBarCapabilitySupported.mockResolvedValue(false);
+    await expect(h.plugin.invokeAsync("install-tray", request, h.context))
+      .resolves.toMatchObject({ value: { installed: false } });
+    expect(h.statusBar.addToStatusBar).not.toHaveBeenCalled();
+  });
+
+  it.each([["tablet", 26], ["phone", 25], ["2in1", 13]] as const)(
+    "preserves normal close on %s API %i", async (device, api) => {
+      const h = harness(device, [trayCapability], api);
+      await expect(h.plugin.invokeAsync("install-tray", request, h.context))
+        .resolves.toMatchObject({ value: { installed: false } });
+      expect(h.statusBar.addToStatusBar).not.toHaveBeenCalled();
+    });
 });
