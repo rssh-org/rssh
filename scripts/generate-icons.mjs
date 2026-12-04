@@ -92,6 +92,7 @@ async function generateIcons() {
     }
     copyFileSync(source, path.join(icons, 'icon-source.png'));
     copyFileSync(source, path.join(root, 'ohos/app/AppScope/resources/base/media/rssh_icon.png'));
+    copyFileSync(path.join(icons, '32x32.png'), path.join(root, 'ohos/app/products/desktop/src/main/resources/base/media/rssh_tray.png'));
     console.log('Generated desktop, iOS, Android and HarmonyOS icons from icon-source-hmos.png');
   } finally {
     rmSync(temporary, { recursive: true, force: true });
