@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
+use tokio::sync::watch;
 
 use crate::state::AppState;
 
@@ -32,6 +33,15 @@ pub struct Host {
     state: Arc<AppState>,
     sink: Sink,
     windows: Option<Arc<dyn WindowHost>>,
+    ssh_activity: Option<watch::Sender<usize>>,
+}
+
+pub(crate) struct SshActivityGuard(watch::Sender<usize>);
+
+impl Drop for SshActivityGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
 }
 
 impl Host {
@@ -40,12 +50,25 @@ impl Host {
             state,
             sink,
             windows: None,
+            ssh_activity: None,
         }
     }
 
     pub fn with_window_host(mut self, windows: Arc<dyn WindowHost>) -> Self {
         self.windows = Some(windows);
         self
+    }
+
+    /// Let the native host observe interactive SSH attempts and live shells.
+    pub fn with_ssh_activity(mut self, activity: watch::Sender<usize>) -> Self {
+        self.ssh_activity = Some(activity);
+        self
+    }
+
+    pub(crate) fn track_ssh_session(&self) -> Option<SshActivityGuard> {
+        let activity = self.ssh_activity.as_ref()?;
+        activity.send_modify(|count| *count += 1);
+        Some(SshActivityGuard(activity.clone()))
     }
 
     pub fn emit<S: Serialize + Clone>(&self, event: &str, payload: S) -> Result<(), String> {
@@ -91,6 +114,20 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ssh_activity_counts_overlapping_sessions_across_hosts() {
+        let (host, _) = crate::ssh::test_support::headless_host();
+        let (activity, count) = tokio::sync::watch::channel(0);
+        let host = host.with_ssh_activity(activity);
+        let first = host.track_ssh_session();
+        let second = host.clone().track_ssh_session();
+        assert_eq!(*count.borrow(), 2);
+        drop(first);
+        assert_eq!(*count.borrow(), 1);
+        drop(second);
+        assert_eq!(*count.borrow(), 0);
+    }
 
     #[test]
     fn terminal_events_preserve_the_shared_base64_wire_format() {

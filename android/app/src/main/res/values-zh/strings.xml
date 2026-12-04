@@ -1,0 +1,4 @@
+<resources>
+    <string name="ssh_sessions_channel">SSH 会话</string>
+    <string name="ssh_sessions_notification">正在保持 SSH 会话连接</string>
+</resources>

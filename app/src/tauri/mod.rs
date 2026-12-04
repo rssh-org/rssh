@@ -10,16 +10,20 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager};
 
 pub mod commands;
+#[cfg(android)]
+mod ssh_keep_alive;
 
 /// Attach the native event transport and window capabilities to the shared engine.
 pub fn host(app: tauri::AppHandle) -> Host {
     let state = app.state::<Arc<AppState>>().inner().clone();
     let events = app.clone();
-    Host::new(
+    let host = Host::new(
         state,
         Arc::new(move |event, payload| events.emit(event, payload).is_ok()),
-    )
-    .with_window_host(Arc::new(NativeWindows {
+    );
+    #[cfg(android)]
+    let host = host.with_ssh_activity(app.state::<ssh_keep_alive::SshActivity>().0.clone());
+    host.with_window_host(Arc::new(NativeWindows {
         #[cfg(any(windows, macos, linux, ohos))]
         app,
     }))
@@ -145,7 +149,8 @@ pub fn run_with(
     #[cfg(android)]
     let builder = builder
         .plugin(crate::platform::tauri::navigation::init())
-        .plugin(crate::files::android::init());
+        .plugin(crate::files::android::init())
+        .plugin(ssh_keep_alive::init());
     builder
         .on_page_load(|_webview, _payload| {
             #[cfg(any(windows, macos, linux))]
