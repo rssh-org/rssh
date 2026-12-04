@@ -91,15 +91,7 @@ pub async fn install_tray(main: tauri::WebviewWindow) -> AppResult<()> {
         .await
         .map_err(super::native_error)?;
     if response.installed {
-        let window = main.clone();
-        main.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                match window.minimize() {
-                    Ok(()) => api.prevent_close(),
-                    Err(error) => log::warn!("Failed to minimize RSSH: {error}"),
-                }
-            }
-        });
+        crate::window::close_main_to_tray(main)?;
     }
     Ok(())
 }
