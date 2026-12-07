@@ -73,6 +73,29 @@ pub async fn query() -> AppResult<DeviceResponse> {
         .map_err(super::native_error)
 }
 
+#[napi(object)]
+pub struct TrayResponse {
+    pub installed: bool,
+}
+impl_bridge_napi_type!(TrayResponse, "rssh.runtime.TrayResponse");
+
+pub async fn install_tray(main: tauri::WebviewWindow) -> AppResult<()> {
+    let response = super::app()?
+        .bridge()
+        .map_err(super::native_error)?
+        .call_async::<RuntimePlugin, DeviceRequest, TrayResponse>(
+            "install-tray",
+            DeviceRequest {},
+            BridgeCallOptions::default(),
+        )
+        .await
+        .map_err(super::native_error)?;
+    if response.installed {
+        crate::window::close_main_to_tray(main)?;
+    }
+    Ok(())
+}
+
 pub use crate::pty::local_pty_available;
 
 /// Native capability and policy production stays inside the HarmonyOS adapter.
