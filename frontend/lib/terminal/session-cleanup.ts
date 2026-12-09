@@ -13,7 +13,7 @@ export interface SessionCleanupScope {
 }
 
 /** Owned by the window, not a terminal pane: a failed close still owns a handle. */
-export function createSessionCleanupRegistry(changed: () => void = () => {}) {
+export function createSessionCleanupRegistry(changed: (failure?: { label: string; error: unknown }) => void = () => {}) {
   type Entry = PendingSessionCleanup & {
     close: CloseSession;
     inFlight?: Promise<void>;
@@ -36,7 +36,7 @@ export function createSessionCleanupRegistry(changed: () => void = () => {}) {
     const failed = (error: unknown) => {
       entry.inFlight = undefined;
       entry.status = { kind: "failed", error };
-      changed();
+      changed({ label: entry.label, error });
       reject(error);
     };
     try {

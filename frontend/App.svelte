@@ -11,6 +11,7 @@
   import * as ai from "./lib/ai/store.svelte.ts";
   import * as runtime from "./lib/stores/runtime.svelte.ts";
   import * as layout from "./lib/stores/layout.svelte.ts";
+  import { observeSessionCleanupStatus } from "./lib/stores/session-cleanup.svelte.ts";
   import * as theme from "./lib/themes/store.svelte.ts";
   import { errMsg, t } from "./lib/i18n/index.svelte.ts";
 
@@ -47,6 +48,8 @@
       console.warn("[sync] AI settings refresh failed:", e),
     );
   });
+
+  onMount(observeSessionCleanupStatus);
 
   onMount(() => {
     const stopObservingViewport = layout.observeViewport();

@@ -32,7 +32,7 @@ it("keeps the window retry control usable after a terminal pane is destroyed", a
   expect(close.mock.calls).toEqual([["session-1"], ["session-1"]]);
 });
 
-it("removes a failed notice when backend cleanup succeeds without reissuing close", async () => {
+it("removes a failed cleanup when the backend confirms it without reissuing close", async () => {
   vi.resetModules();
   vi.useFakeTimers();
   const store = await import("./session-cleanup.svelte.ts");
@@ -40,7 +40,6 @@ it("removes a failed notice when backend cleanup succeeds without reissuing clos
   const scope = store.sessionCleanupScope("tab:aws", "Production EC2");
   scope.requestClose("session-1", close);
   await expect(scope.wait()).rejects.toThrow("temporary AWS failure");
-  store.hideSessionCleanup("session-1");
   invoke.mockResolvedValue(["session-1"]);
   stopObservers.push(store.observeSessionCleanupStatus());
   await vi.advanceTimersByTimeAsync(4999);
@@ -48,13 +47,12 @@ it("removes a failed notice when backend cleanup succeeds without reissuing clos
   await vi.advanceTimersByTimeAsync(1);
   expect(invoke).toHaveBeenCalledWith("session_cleanup_status", { sessionIds: ["session-1"] });
   expect(store.failedSessionCleanups()).toEqual([]);
-  expect(store.hiddenSessionCleanupCount()).toBe(0);
   expect(close).toHaveBeenCalledTimes(1);
   await vi.advanceTimersByTimeAsync(15_000);
   expect(invoke).toHaveBeenCalledTimes(1);
 });
 
-it("keeps the original failure after status errors and stops checking when notices unmount", async () => {
+it("keeps the original failure after status errors and stops checking when the window unmounts", async () => {
   vi.resetModules();
   vi.useFakeTimers();
   const store = await import("./session-cleanup.svelte.ts");
@@ -101,24 +99,36 @@ it("ignores unrequested IDs and a status response arriving during a foreground r
   expect(store.failedSessionCleanups().map(item => item.sessionId).sort()).toEqual(["session-1", "session-2"]);
 });
 
-it("acknowledges only the same failure while retaining manual retry and surfacing a new error", async () => {
+it("notifies once per failed attempt with its name, localized error and retry location", async () => {
   vi.resetModules();
+  vi.useFakeTimers();
   const store = await import("./session-cleanup.svelte.ts");
+  const { toast } = await import("./toast.svelte.ts");
+  const { setLocale, t } = await import("../i18n/index.svelte.ts");
+  setLocale("en");
+  const notify = vi.spyOn(toast, "error");
   const scope = store.sessionCleanupScope("tab:aws", "Production EC2");
-  const close = vi.fn().mockRejectedValueOnce(new Error("failure A"))
-    .mockRejectedValueOnce(new Error("failure A")).mockRejectedValueOnce(new Error("failure B"));
+  const error = '__rssh_err__|{"code":"session_not_found"}';
+  const close = vi.fn().mockRejectedValue(error);
   scope.requestClose("session-1", close);
-  await expect(scope.wait()).rejects.toThrow("failure A");
-  store.hideSessionCleanup("session-1");
-  expect(store.sessionCleanupNotices()).toEqual([]);
-  expect(store.hiddenSessionCleanupCount()).toBe(1);
-  await store.retrySessionCleanup("session-1");
-  expect(store.sessionCleanupNotices()).toEqual([]);
+  await expect(scope.wait()).rejects.toBe(error);
+  expect(notify).toHaveBeenCalledTimes(1);
+  const [message] = notify.mock.calls[0];
+  expect(message).toContain("Production EC2");
+  expect(message).toContain(t("error.session_not_found"));
+  expect(message).toContain(t("settings.section.connection_list"));
+  expect(message).not.toContain("__rssh_err__");
+  stopObservers.push(store.observeSessionCleanupStatus());
+  invoke.mockResolvedValue([]);
+  const other = store.sessionCleanupScope("tab:other", "Other EC2");
+  other.requestClose("session-2", async () => {});
+  await other.wait();
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(notify).toHaveBeenCalledTimes(1);
   expect(store.failedSessionCleanups()).toHaveLength(1);
   await store.retrySessionCleanup("session-1");
-  expect(store.sessionCleanupNotices()[0].error).toEqual(new Error("failure B"));
-  expect(store.hiddenSessionCleanupCount()).toBe(0);
-  expect(close).toHaveBeenCalledTimes(3);
+  expect(notify).toHaveBeenCalledTimes(2);
+  expect(notify).toHaveBeenLastCalledWith(message);
 });
 
 it("checks every failed session in bounded batches even when the first batch fails", async () => {
@@ -140,7 +150,7 @@ it("checks every failed session in bounded batches even when the first batch fai
   expect(close).toHaveBeenCalledTimes(257);
 });
 
-it("ignores a status response after the notice UI unmounts and resumes with a fresh check", async () => {
+it("ignores a status response after the window unmounts and resumes with a fresh check", async () => {
   vi.resetModules();
   vi.useFakeTimers();
   const store = await import("./session-cleanup.svelte.ts");

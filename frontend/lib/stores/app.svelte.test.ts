@@ -884,12 +884,11 @@ describe("command block split mode", () => {
 
     await expect(app.loadCommandBlockSplitMode()).resolves.toBe("enter");
 
-    const { dismiss, toasts } = await import("./toast.svelte.ts");
+    const { toasts } = await import("./toast.svelte.ts");
     expect(toasts()).toContainEqual(expect.objectContaining({
       kind: "error",
       message: "settings unavailable",
     }));
-    for (const item of [...toasts()]) dismiss(item.id);
   });
 
   it("persists a supported mode through the shared settings command", async () => {

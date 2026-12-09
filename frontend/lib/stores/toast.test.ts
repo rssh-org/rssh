@@ -28,16 +28,6 @@ describe("toast store", () => {
     ]);
   });
 
-  it("dismisses only the requested toast", async () => {
-    const { dismiss, toast, toasts } = await loadToastModule();
-
-    toast.error("boom");
-    toast.success("done");
-    dismiss(0);
-
-    expect(toasts()).toEqual([{ id: 1, kind: "success", message: "done" }]);
-  });
-
   it("auto-removes toast items after the default TTL", async () => {
     const { toast, toasts } = await loadToastModule();
 
@@ -47,14 +37,5 @@ describe("toast store", () => {
 
     vi.advanceTimersByTime(1);
     expect(toasts()).toEqual([]);
-  });
-
-  it("ignores dismiss calls for unknown ids", async () => {
-    const { dismiss, toast, toasts } = await loadToastModule();
-
-    toast.info("keep me");
-    dismiss(999);
-
-    expect(toasts()).toEqual([{ id: 0, kind: "info", message: "keep me" }]);
   });
 });
