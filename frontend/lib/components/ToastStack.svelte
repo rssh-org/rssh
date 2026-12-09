@@ -1,5 +1,8 @@
 <script lang="ts">
     import { toasts } from "../stores/toast.svelte.ts";
+
+    // Toast 默认只显示文字并自动消失。按钮暂时只允许用于鸿蒙 USB 串口关闭失败后的重试。
+    // 现有重试入口在「设置 → 连接清单」。其他场景要在 toast 上加按钮，须先与项目负责人确认。
 </script>
 
 <div class="toast-stack" role="status" aria-atomic="false" aria-relevant="additions">
