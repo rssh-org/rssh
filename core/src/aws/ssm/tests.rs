@@ -7,6 +7,7 @@ struct MockService {
     url: String,
     first_resume_url: Option<String>,
     starts: AtomicUsize,
+    start_requests: Mutex<Vec<Value>>,
     resumes: AtomicUsize,
     terminates: AtomicUsize,
     fail_terminate: AtomicUsize,
@@ -21,6 +22,7 @@ impl MockService {
             url,
             first_resume_url: None,
             starts: AtomicUsize::new(0),
+            start_requests: Mutex::default(),
             resumes: AtomicUsize::new(0),
             terminates: AtomicUsize::new(0),
             fail_terminate: AtomicUsize::new(0),
@@ -40,7 +42,8 @@ impl MockService {
 
 #[async_trait::async_trait]
 impl Service for MockService {
-    async fn start(&self, _: &str) -> AppResult<SessionInfo> {
+    async fn start(&self, request: Value) -> AppResult<SessionInfo> {
+        self.start_requests.lock().unwrap().push(request);
         self.starts.fetch_add(1, Ordering::SeqCst);
         self.start_entered.notify_one();
         if let Some(release) = &self.start_release {
@@ -100,6 +103,7 @@ impl Service for MockService {
 
 fn connector() -> ConnectorSpec {
     ConnectorSpec::AwsNative {
+        ssh: None,
         source_id: uuid::Uuid::new_v4().to_string(),
         region: "us-east-1".into(),
         instance_id: "i-0123456789abcdef0".into(),
@@ -329,9 +333,259 @@ async fn websocket_shell_orders_output_preserves_bytes_and_terminates_once() {
     assert_eq!(capture.submit().unwrap().output, "firstsecond");
     handle.control.close().await.unwrap();
     handle.control.close().await.unwrap();
-    assert_eq!(service.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *service.start_requests.lock().unwrap(),
+        [json!({"Target":"i-0123456789abcdef0"})]
+    );
     assert_eq!(service.terminates.load(Ordering::SeqCst), 1);
     assert!(handle.write(b"closed").is_err());
+    server.await.unwrap();
+}
+
+async fn port_handshake(socket: &mut Socket, port: u16) {
+    let action = json!({
+        "ActionType":"SessionType",
+        "ActionParameters":{"SessionType":"Port","Properties":{"portNumber":port.to_string()}}
+    });
+    let request = json!({"AgentVersion":"3.3.0.0","RequestedClientActions":[action]});
+    output_frame(
+        socket,
+        0,
+        HANDSHAKE_REQUEST,
+        serde_json::to_vec(&request).unwrap(),
+    )
+    .await;
+    assert_eq!(read_frame(socket).await.message_type, "acknowledge");
+    let response = read_frame(socket).await;
+    assert_eq!(response.payload_type, HANDSHAKE_RESPONSE);
+    ack_input(socket, &response).await;
+    output_frame(
+        socket,
+        1,
+        HANDSHAKE_COMPLETE,
+        br#"{"CustomerMessage":"Not part of the SSH stream"}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(read_frame(socket).await.message_type, "acknowledge");
+}
+
+// Stand in for the agent's stdio forwarding to the instance's sshd. Only
+// payload type Output is a byte stream; a terminal resize would corrupt it.
+async fn bridge_ssh_port(mut socket: Socket, mut ssh: DuplexStream, port: u16) {
+    port_handshake(&mut socket, port).await;
+    let mut seq = 2;
+    let mut buffer = vec![0; INPUT_CHUNK];
+    loop {
+        tokio::select! {
+            message = socket.next() => match message {
+                Some(Ok(Message::Binary(bytes))) => {
+                    let frame = Frame::decode(&bytes).unwrap();
+                    if frame.message_type == "acknowledge" { continue; }
+                    assert_eq!(frame.message_type, "input_stream_data");
+                    assert_eq!(frame.payload_type, OUTPUT);
+                    ssh.write_all(&frame.payload).await.unwrap();
+                    ack_input(&mut socket, &frame).await;
+                }
+                Some(Ok(Message::Ping(bytes))) => socket.send(Message::Pong(bytes)).await.unwrap(),
+                _ => break,
+            },
+            n = ssh.read(&mut buffer) => {
+                let n = n.unwrap();
+                if n == 0 { break; }
+                output_frame(&mut socket, seq, OUTPUT, buffer[..n].to_vec()).await;
+                seq += 1;
+            },
+        }
+    }
+}
+
+#[tokio::test]
+async fn ssh_port_authenticates_with_key_and_exchanges_shell_data() {
+    use crate::commands::{lifecycle, session};
+    use crate::models::Profile;
+    use crate::ssh::{client, test_support};
+    use crate::state::{SessionKind, SessionOwner};
+
+    for (document, parameter) in [
+        ("AWS-StartSSHSession", Some(2222)),
+        ("ssh-session-mgmt", None),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let service = Arc::new(MockService::new(format!(
+            "ws://{}",
+            listener.local_addr().unwrap()
+        )));
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts = dir.path().join("known_hosts");
+        let host = "i-0123456789abcdef0.us-east-1.123456789012.ssm";
+        let port = parameter.unwrap_or(22);
+        let (sshd, proxy) = tokio::io::duplex(65_536);
+        let ssh_server = test_support::serve_echo_ssh(sshd, &known_hosts, host, port);
+        let aws_server = tokio::spawn(async move {
+            bridge_ssh_port(accept(&listener, "start-token").await, proxy, port).await;
+        });
+        let (app, mut events) = test_support::headless_host();
+        let state = app.state();
+        let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
+        let id = uuid::Uuid::new_v4().to_string();
+        let reservation =
+            lifecycle::reserve_resource(state, &id, SessionKind::Ssh, owner.clone()).unwrap();
+        let operation = reservation.pending_operation().unwrap();
+        let target = "i-0123456789abcdef0";
+        let credential = test_support::echo_ssh_credential();
+        let params = client::ConnectParams {
+            session_id: id.clone(),
+            profile: Profile {
+                id: target.into(),
+                name: target.into(),
+                host: host.into(),
+                port,
+                credential_id: credential.id.clone(),
+                bastion_profile_id: None,
+                init_command: None,
+                group_id: None,
+                algorithms: Default::default(),
+                terminal_encoding: Default::default(),
+            },
+            credential,
+            app: app.clone(),
+            owner: owner.clone(),
+            cols: 80,
+            rows: 24,
+            bastion_chain: vec![],
+            log_session_id: None,
+            prompt_session_id: None,
+            recording_path: None,
+            known_hosts_path: known_hosts,
+            timeout_secs: 5,
+        };
+        let (stream, control) =
+            open_port_with_service(service.clone(), target, document, parameter, &operation)
+                .await
+                .unwrap();
+        let connected =
+            client::connect_with_stream(params, Some((stream, CleanupHandle::new(control))))
+                .await
+                .unwrap();
+        operation
+            .finish_open(Ok((id.clone(), connected.handle)))
+            .await
+            .unwrap()
+            .activate(|id, handle| {
+                reservation.activate_returned(id, lifecycle::ReadySession::Ssh(handle))
+            })
+            .await
+            .unwrap();
+        let text = b"hello over native SSM\r\n";
+        session::ssh_write(&owner, state, id.clone(), text.to_vec())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some((event, payload)) = events.recv().await {
+                if event == format!("ssh:data:{id}") {
+                    assert_eq!(STANDARD.decode(payload.as_str().unwrap()).unwrap(), text);
+                    return;
+                }
+            }
+            panic!("SSH channel closed before echo");
+        })
+        .await
+        .unwrap();
+        session::ssh_write(&owner, state, id.clone(), b"exit\n".to_vec())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            aws_server.await.unwrap();
+            ssh_server.await.unwrap();
+            while service.terminates.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(service.terminates.load(Ordering::SeqCst), 1);
+        let mut request = json!({"Target":target,"DocumentName":document});
+        if let Some(port) = parameter {
+            request["Parameters"] = json!({"portNumber":[port.to_string()]});
+        }
+        assert_eq!(*service.start_requests.lock().unwrap(), [request]);
+    }
+}
+
+#[tokio::test]
+async fn port_rejects_a_shell_document_or_multiplexed_port_before_ssh() {
+    for (session_type, properties) in [
+        ("Standard_Stream", json!({})),
+        ("Port", json!({"type":"LocalPortForwarding"})),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let service = Arc::new(MockService::new(format!(
+            "ws://{}",
+            listener.local_addr().unwrap()
+        )));
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener, "start-token").await;
+            let request = json!({"RequestedClientActions":[{"ActionType":"SessionType",
+                "ActionParameters":{"SessionType":session_type,"Properties":properties}}]});
+            output_frame(
+                &mut socket,
+                0,
+                HANDSHAKE_REQUEST,
+                serde_json::to_vec(&request).unwrap(),
+            )
+            .await;
+        });
+        let (operation, _pending) = PendingOperation::new();
+        let result = open_port_with_service(
+            service.clone(),
+            "i-test",
+            "custom-document",
+            None,
+            &operation,
+        )
+        .await;
+        let err = result
+            .err()
+            .expect("wrong document must fail before handing a stream to SSH");
+        assert_eq!(err.code(), "aws_ssm_protocol_error");
+        assert!(operation.finish_open::<()>(Err(err)).await.is_err());
+        assert_eq!(service.terminates.load(Ordering::SeqCst), 1);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn closing_port_while_ssh_reader_is_backpressured_terminates_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = Arc::new(MockService::new(format!(
+        "ws://{}",
+        listener.local_addr().unwrap()
+    )));
+    let (blocked, wait_for_block) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut socket = accept(&listener, "start-token").await;
+        port_handshake(&mut socket, 22).await;
+        output_frame(&mut socket, 2, OUTPUT, vec![1; MAX_WRITE + 1]).await;
+        assert_eq!(read_frame(&mut socket).await.message_type, "acknowledge");
+        blocked.send(()).unwrap();
+        while let Some(Ok(_)) = socket.next().await {}
+    });
+    let (operation, _pending) = PendingOperation::new();
+    let (_stream, control) = open_port_with_service(
+        service.clone(),
+        "i-test",
+        "ssh-session-mgmt",
+        None,
+        &operation,
+    )
+    .await
+    .unwrap();
+    wait_for_block.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), control.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(service.terminates.load(Ordering::SeqCst), 1);
     server.await.unwrap();
 }
 
@@ -613,6 +867,14 @@ async fn encrypted_exit_code_must_authenticate_before_it_is_accepted() {
     let service = MockService::new(String::new());
     let (sink, _) = event_sink();
     let (output, _) = broadcast::channel(1);
+    let mut channel = SessionChannel::Shell {
+        id: "id".into(),
+        cols: 80,
+        rows: 24,
+        input: mpsc::channel(1).1,
+        output,
+        sink,
+    };
     let valid = Frame::input(0, EXIT_CODE, agent.encrypt(b"0").unwrap());
     let mut tampered = valid.clone();
     *tampered.payload.last_mut().unwrap() ^= 1;
@@ -622,9 +884,7 @@ async fn encrypted_exit_code_must_authenticate_before_it_is_accepted() {
         &service,
         "aws-session",
         "i-test",
-        "id",
-        &sink,
-        &output
+        &mut channel
     )
     .await
     .is_err());
@@ -634,9 +894,7 @@ async fn encrypted_exit_code_must_authenticate_before_it_is_accepted() {
         &service,
         "aws-session",
         "i-test",
-        "id",
-        &sink,
-        &output,
+        &mut channel,
     )
     .await
     .unwrap();
@@ -1041,6 +1299,7 @@ async fn assert_source_change_keeps_connected_shell(change: SourceChange) {
         name: "SSM fixture".into(),
         enabled: true,
         config: DynamicDiscoveryConfig::AwsNative {
+            ssh: None,
             region: "us-east-1".into(),
             only_ssm_available: false,
         },

@@ -21,6 +21,87 @@ pub(crate) mod test_support {
     use crate::emitter::Host;
     use crate::state::AppState;
 
+    fn client_key() -> russh::keys::PrivateKey {
+        russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[11; 32]).into()
+    }
+
+    pub fn echo_ssh_credential() -> crate::models::Credential {
+        crate::models::Credential {
+            id: "echo-key".into(),
+            name: "EC2 test key".into(),
+            username: "ec2-user".into(),
+            credential_type: crate::models::CredentialType::Key,
+            secret: Some(
+                client_key()
+                    .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                    .unwrap()
+                    .to_string(),
+            ),
+            save_to_remote: false,
+        }
+    }
+
+    pub fn serve_echo_ssh(
+        stream: tokio::io::DuplexStream,
+        known_hosts: &std::path::Path,
+        host: &str,
+        port: u16,
+    ) -> tokio::task::JoinHandle<()> {
+        use russh::server::{self, Session};
+        struct Echo;
+        impl server::Handler for Echo {
+            type Error = russh::Error;
+
+            async fn auth_publickey(
+                &mut self,
+                user: &str,
+                key: &russh::keys::PublicKey,
+            ) -> Result<server::Auth, Self::Error> {
+                Ok(if user == "ec2-user" && key == client_key().public_key() {
+                    server::Auth::Accept
+                } else {
+                    server::Auth::reject()
+                })
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _: russh::Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _: &mut Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn data(
+                &mut self,
+                id: russh::ChannelId,
+                bytes: &[u8],
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                if bytes == b"exit\n" {
+                    session.close(id)
+                } else {
+                    session.data(id, bytes.to_vec())
+                }
+            }
+        }
+
+        let key: russh::keys::PrivateKey =
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[22; 32]).into();
+        russh::keys::known_hosts::learn_known_hosts_path(host, port, key.public_key(), known_hosts)
+            .unwrap();
+        tokio::spawn(async move {
+            let config = Arc::new(server::Config {
+                keys: vec![key],
+                ..Default::default()
+            });
+            let running = server::run_stream(config, stream, Echo).await.unwrap();
+            let _ = running.await;
+        })
+    }
+
     pub fn headless_host() -> (
         Host,
         tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>,

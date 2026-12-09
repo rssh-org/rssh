@@ -979,6 +979,7 @@ pub struct VerifiedSshIdentity {
 #[derive(Clone)]
 pub struct SessionHandle {
     pub(crate) output: OutputTap,
+    pub(crate) tunnel_cleanup: Option<crate::resource::CleanupHandle>,
     tx: mpsc::UnboundedSender<SessionCmd>,
     ssh_handle: SshHandle,
     terminal_encoding: TerminalEncoding,
@@ -1133,6 +1134,13 @@ pub struct ConnectParams {
 /// All inputs are owned, so the returned future carries no caller borrows and
 /// remains Send across both the Tauri and headless adapters.
 pub async fn connect(params: ConnectParams) -> AppResult<ConnectResult> {
+    connect_with_stream(params, None).await
+}
+
+pub(crate) async fn connect_with_stream(
+    params: ConnectParams,
+    tunnel: Option<(tokio::io::DuplexStream, crate::resource::CleanupHandle)>,
+) -> AppResult<ConnectResult> {
     // Both GUI and headless adapters send the init command after connect but
     // before lifecycle activation. Reject it here before opening any shell.
     if let Some(command) = params.profile.init_command.as_deref() {
@@ -1176,16 +1184,35 @@ pub async fn connect(params: ConnectParams) -> AppResult<ConnectResult> {
 
     let verified_key = Arc::new(StdMutex::new(None));
     let username = credential.username.clone();
-    let (mut handle, _fwd) = establish_via_chain(
-        bastion_chain,
-        profile.clone(),
-        known_hosts_path,
-        timeout_secs,
-        log.clone(),
-        ctx.as_ref(),
-        Some(verified_key.clone()),
-    )
-    .await?;
+    let (mut handle, tunnel_cleanup) = match tunnel {
+        Some((stream, cleanup)) => {
+            log(format!("SSH handshake over SSM with {} ...", profile.name));
+            let mut dial = dial_ctx_for_profile(
+                &profile,
+                &known_hosts_path,
+                timeout_secs,
+                &log,
+                ctx.as_ref(),
+            );
+            dial.verified_key = Some(verified_key.clone());
+            let (handle, _) =
+                ssh_connect_stream(dial, stream, profile.host.clone(), profile.port).await?;
+            (handle, Some(cleanup))
+        }
+        None => {
+            let (handle, _) = establish_via_chain(
+                bastion_chain,
+                profile.clone(),
+                known_hosts_path,
+                timeout_secs,
+                log.clone(),
+                ctx.as_ref(),
+                Some(verified_key.clone()),
+            )
+            .await?;
+            (handle, None)
+        }
+    };
 
     let identity = VerifiedSshIdentity {
         host: profile.host.clone(),
@@ -1238,9 +1265,10 @@ pub async fn connect(params: ConnectParams) -> AppResult<ConnectResult> {
     let output = OutputTap::default();
     let reader_output = output.clone();
     let terminal_encoding = profile.terminal_encoding;
+    let tunnel_state = tunnel_cleanup.as_ref().map(|_| app.weak_state());
     tokio::spawn(async move {
         session_task(
-            reader_session_id,
+            reader_session_id.clone(),
             channel,
             rx,
             app,
@@ -1249,6 +1277,15 @@ pub async fn connect(params: ConnectParams) -> AppResult<ConnectResult> {
             reader_output,
         )
         .await;
+        // Exiting the remote shell also ends the AWS tunnel, even when no
+        // frontend is left to receive the close event.
+        if let Some(state) = tunnel_state.and_then(|state| state.upgrade()) {
+            if let Err(error) =
+                crate::commands::lifecycle::close_ssh_tree(&state, &reader_session_id, &owner)
+            {
+                log::warn!("Failed to close SSH over SSM session: {error}");
+            }
+        }
         drop(activity);
     });
 
@@ -1256,6 +1293,7 @@ pub async fn connect(params: ConnectParams) -> AppResult<ConnectResult> {
         session_id,
         handle: SessionHandle {
             output,
+            tunnel_cleanup,
             tx,
             ssh_handle,
             terminal_encoding,

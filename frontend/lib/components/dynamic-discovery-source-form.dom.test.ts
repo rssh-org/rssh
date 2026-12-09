@@ -95,3 +95,16 @@ it.each(["docker", "k8s"] as const)("preserves the executable Shell setting for 
   button("Save").click();
   expect(save).toHaveBeenCalledWith({ ...containerSource, shell: "bash" });
 });
+
+it("keeps the card's SSH connection default when editing the AWS source", async () => {
+  const native: DynamicDiscoverySource = {
+    id: "native", name: "Native AWS", enabled: true, platform: "aws_native",
+    region: "ap-northeast-1", only_ssm_available: false,
+    ssh: { credential_id: "cred1", document_name: "ssh-session-mgmt" },
+  };
+  await render(native);
+  input("Only show SSM-available instances").click();
+  await settle();
+  button("Save").click();
+  expect(save).toHaveBeenCalledWith({ ...native, only_ssm_available: true });
+});

@@ -19,6 +19,7 @@
   import { homeHoverScroll } from "./home-hover-scroll.ts";
   import { forwardDetail } from "./connection-list.ts";
   import AppIcon from "./AppIcon.svelte";
+  import AwsConnectionDialog from "./AwsConnectionDialog.svelte";
   import {
     connectionIconName,
     dynamicPlatformIconName,
@@ -48,6 +49,8 @@
   let serialProfiles = $state<SerialProfile[]>([]);
   let telnetProfiles = $state<TelnetProfile[]>([]);
   let dynamicTargets = $derived(discovery.targets());
+  let methodTarget = $state<DynamicDiscoveredTarget | null>(null);
+  let methodButton: HTMLButtonElement | null = null;
   let query = $state("");
   let viewPreferences = $state<HomeViewPreferences>(loadHomeViewPreferences());
 
@@ -112,6 +115,7 @@
     icon: AppIconName;
     iconClass: string;
     pinProfileId: string | null;
+    awsTarget?: DynamicDiscoveredTarget;
     open: () => void;
   }
 
@@ -165,11 +169,14 @@
         kind: target.connector_spec.type,
         id: `dynamic:${target.source_id}:${target.id}`,
         name: target.name,
-        sub: `${target.source_name} · ${target.sub}`,
+        sub: target.connector_spec.type === "aws_native"
+          ? `${target.connector_spec.ssh ? "SSH over SSM" : "SSM Shell"} · ${target.source_name} · ${target.sub}`
+          : `${target.source_name} · ${target.sub}`,
         icon: presentation.icon,
         iconClass: presentation.iconClass,
         groupId: null,
         pinProfileId: null,
+        awsTarget: target.connector_spec.type === "aws_native" ? target : undefined,
         open: () => app.connectDynamicTarget(target, paneId),
       };
     }),
@@ -324,6 +331,19 @@
     it.open();
   }
 
+  function closeMethodDialog() {
+    methodTarget = null;
+    methodButton?.focus();
+    methodButton = null;
+  }
+
+  function connectWithMethod(ssh: app.AwsSsmSshOptions | null) {
+    const target = methodTarget;
+    if (!target) return;
+    closeMethodDialog();
+    app.connectDynamicTarget(target, paneId, ssh);
+  }
+
   function toggleProfilePin(profileId: string) {
     if (app.isProfilePinned(profileId)) app.unpinProfile(profileId);
     else app.pinProfile(profileId);
@@ -434,6 +454,8 @@
               <button
                 class="card-btn surface-raised"
                 class:selected={navIdx === section.offset + i}
+                class:has-method={!!it.awsTarget}
+                onfocus={() => { navIdx = section.offset + i; }}
                 onclick={() => activate(it)}
               >
                 <div class="card-icon {it.iconClass}"><AppIcon name={it.icon} size={20} /></div>
@@ -442,7 +464,14 @@
                   <div class="card-sub"><span class="card-text">{it.sub}</span></div>
                 </div>
               </button>
-              {#if it.pinProfileId}
+              {#if it.awsTarget}
+                <button
+                  type="button" class="method-btn" aria-haspopup="dialog"
+                  aria-label={t("aws.connection_method_for", { name: it.name })}
+                  title={t("aws.connection_method")}
+                  onclick={e => { methodButton = e.currentTarget; methodTarget = it.awsTarget ?? null; }}
+                ><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+              {:else if it.pinProfileId}
                 <button
                   class="pin-btn"
                   class:pinned={app.isProfilePinned(it.pinProfileId)}
@@ -467,6 +496,11 @@
     </div>
   {/if}
 </div>
+
+{#if methodTarget?.connector_spec.type === "aws_native" && app.activeTabId() === paneId && !app.settingsActive()}
+  <AwsConnectionDialog name={methodTarget.name} spec={methodTarget.connector_spec} {credentials}
+    onClose={closeMethodDialog} onConnect={connectWithMethod} />
+{/if}
 
 <style>
   .home { padding: 24px; flex: 1; overflow-y: auto; min-height: 0; min-width: 0; }
@@ -521,6 +555,14 @@
   }
 
   .card-wrap { position: relative; min-width: 0; }
+  .card-btn.has-method { padding-right: 48px; }
+  .method-btn {
+    position: absolute; inset: 0 0 0 auto; width: 44px;
+    display: grid; place-content: center;
+    border: 0; border-inline-start: 1px solid var(--divider); border-radius: 0 var(--radius) var(--radius) 0;
+    background: transparent; color: var(--text-sub); cursor: pointer;
+  }
+  .method-btn:hover, .method-btn:focus-visible { background: var(--accent-soft); color: var(--accent); }
   .pin-btn {
     position: absolute; top: 6px; right: 6px;
     display: grid; place-items: center;

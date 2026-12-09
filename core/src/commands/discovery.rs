@@ -323,11 +323,14 @@ fn validate_sources(sources: &[DynamicDiscoverySource]) -> AppResult<()> {
         }
         validate_name(&source.name)?;
         match &source.config {
-            DynamicDiscoveryConfig::AwsNative { region, .. } => {
+            DynamicDiscoveryConfig::AwsNative { region, ssh, .. } => {
                 if uuid::Uuid::parse_str(&source.id).is_err() {
                     return Err(crate::aws::api::failure("aws_source_invalid"));
                 }
                 crate::aws::api::validate_region(region)?;
+                if let Some(options) = ssh {
+                    options.validate()?;
+                }
             }
             DynamicDiscoveryConfig::Docker { context, shell } => {
                 validate_arg("context", context)?;
@@ -1256,6 +1259,7 @@ mod tests {
                 config: DynamicDiscoveryConfig::AwsNative {
                     region: "us-east-1".into(),
                     only_ssm_available: false,
+                    ssh: None,
                 },
             })
             .collect();
@@ -1325,6 +1329,7 @@ mod tests {
             config: DynamicDiscoveryConfig::AwsNative {
                 region: "us-east-1".into(),
                 only_ssm_available: false,
+                ssh: None,
             },
         };
         let first = source("First");
@@ -1455,6 +1460,7 @@ mod tests {
                     config: DynamicDiscoveryConfig::AwsNative {
                         region: "us-east-1".into(),
                         only_ssm_available: false,
+                        ssh: None,
                     },
                 })
                 .collect();

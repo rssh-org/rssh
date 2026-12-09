@@ -151,16 +151,22 @@ function invalidateSources(changed: ReadonlySet<string>): void {
   };
 }
 
+// Sources are JSON objects. The SSH default is nested and arrives as a fresh
+// object each time preferences are loaded from another window or host.
+function sameSourceFields(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  return Object.keys(left).length === Object.keys(right).length
+    && Object.entries(left).every(([key, value]) => sameSourceFields(value, Reflect.get(right, key)));
+}
+
 /** Called after saving sources. Invalidate every window's cached results without
  * triggering discovery; notifications carry source IDs, never discovered data. */
 export function sourcesChanged(previous: DynamicDiscoverySource[], next: DynamicDiscoverySource[], changedAuthorizations: string[] = []): void {
   const updated = new Map(next.map((source) => [source.id, source]));
-  const changed = new Set([...changedAuthorizations, ...previous.filter((source) => {
-    const replacement = updated.get(source.id);
-    return !replacement
-      || Object.keys(source).length !== Object.keys(replacement).length
-      || Object.entries(source).some(([key, value]) => Reflect.get(replacement, key) !== value);
-  }).map((source) => source.id)]);
+  const changed = new Set([...changedAuthorizations, ...previous
+    .filter((source) => !sameSourceFields(source, updated.get(source.id)))
+    .map((source) => source.id)]);
   if (changed.size === 0 && previous.length === next.length) return;
   // Additions also invalidate in-flight discovery, even without cached IDs to remove.
   invalidateSourceResults(changed);

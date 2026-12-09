@@ -5,6 +5,23 @@ use crate::emitter::Host;
 use crate::error::{locked, AppError, AppResult};
 use crate::state::{AppState, SessionKind, SessionOwner, SessionPhase};
 
+pub(super) fn validate_target(region: &str, instance_id: &str, account_id: &str) -> AppResult<()> {
+    crate::aws::api::validate_region(region)?;
+    if !instance_id.starts_with("i-")
+        || instance_id.len() > 32
+        || !instance_id[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        || instance_id.len() <= 2
+        || account_id.len() != 12
+        || !account_id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(AppError::config(
+            "aws_ssm_protocol_error",
+            serde_json::json!({"reason":"invalid target identity"}),
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn aws_ssm_open(
     host: Host,
@@ -18,19 +35,7 @@ pub async fn aws_ssm_open(
     rows: u16,
     session_id: Option<String>,
 ) -> AppResult<String> {
-    crate::aws::api::validate_region(&region)?;
-    if !instance_id.starts_with("i-")
-        || instance_id.len() > 32
-        || !instance_id[2..].bytes().all(|b| b.is_ascii_hexdigit())
-        || instance_id.len() <= 2
-        || account_id.len() != 12
-        || !account_id.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(AppError::config(
-            "aws_ssm_protocol_error",
-            serde_json::json!({"reason":"invalid target identity"}),
-        ));
-    }
+    validate_target(&region, &instance_id, &account_id)?;
     let id = super::lifecycle::resolve_session_id(session_id)?;
     let reservation =
         super::lifecycle::reserve_resource(state, &id, SessionKind::Ssm, owner.clone())?;

@@ -111,6 +111,7 @@
   const finalSource = $derived<DynamicDiscoverySource>(
     formPlatform === "aws_native"
       ? { id: formId, name: formName.trim(), enabled: formEnabled, platform: "aws_native",
+          ...(source.platform === "aws_native" && source.ssh ? { ssh: source.ssh } : {}),
           region: formRegion.trim(), only_ssm_available: formOnlySsmAvailable }
       : formPlatform === "aws_ssm"
       ? {

@@ -12,6 +12,31 @@ fn owner(window: &tauri::Window) -> SessionOwner {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn aws_ssh_connect(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    state: State<'_, Arc<AppState>>,
+    target: rssh_core::commands::session::AwsSshTarget,
+    log_session_id: Option<String>,
+    cols: u32,
+    rows: u32,
+    session_id: Option<String>,
+) -> AppResult<String> {
+    rssh_core::commands::session::ssh_connect(
+        crate::tauri_host::host(app),
+        owner(&window),
+        state.inner(),
+        rssh_core::commands::session::SshTarget::Aws(target),
+        log_session_id,
+        cols,
+        rows,
+        session_id,
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn aws_signin_status(
     state: State<'_, Arc<AppState>>,
     source_id: String,

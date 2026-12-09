@@ -173,6 +173,21 @@ it("opens native AWS without a local PTY and routes input, output, errors, and c
   expect(mocks.invoke.mock.calls.some(([command]) => command.startsWith("pty_"))).toBe(false);
 });
 
+it("opens SSH over SSM with the selected credential and uses SSH events and input", async () => {
+  const previous = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command, args) => command === "aws_ssh_connect" ? args.sessionId : previous(command, args));
+  const awsTarget = { source_id: "source", region: "us-east-1", instance_id: "i-0123",
+    account_id: "123456789012", credential_id: "cred", document_name: "ssh-session-mgmt" };
+  const id = "ssh:aws-instance";
+  app.addTab({ id, type: "ssh", label: "EC2", meta: { awsSshTarget: JSON.stringify(awsTarget) } });
+  await vi.waitFor(() => expect(app.terminalConnectionStatus(id)).toBe("connected"));
+  const sessionId = app.sessionIdForTab(id)!;
+  expect(mocks.invoke).toHaveBeenCalledWith("aws_ssh_connect", { target: awsTarget, logSessionId: id, cols: 80, rows: 24, sessionId });
+  expect(mocks.listen).toHaveBeenCalledWith(`ssh:host_key_prompt:${sessionId}`, expect.any(Function));
+  mocks.Terminal.instances[mocks.Terminal.instances.length - 1]!.input("pwd\r");
+  expect(mocks.invoke).toHaveBeenCalledWith("ssh_write", { sessionId, data: [112, 119, 100, 13] });
+});
+
 describe("native terminal selection handle context menus", () => {
   it("reads the clipboard on a native paste request and preserves bracketed paste", async () => {
     vi.spyOn(runtime, "capabilities").mockReturnValue({ ...runtime.capabilities(), nativeClipboard: true });

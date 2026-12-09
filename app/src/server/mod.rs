@@ -827,6 +827,17 @@ async fn dispatch_async(
             optional_string_arg(&args, "sessionId")?,
         )
         .await),
+        "aws_ssh_connect" => ok(crate::commands::session::ssh_connect(
+            headless_host(state, tx),
+            owner.clone(),
+            state,
+            crate::commands::session::SshTarget::Aws(arg(&args, "target")?),
+            optional_string_arg(&args, "logSessionId")?,
+            u32::from(checked_u16_arg(&args, "cols", 80)?),
+            u32::from(checked_u16_arg(&args, "rows", 24)?),
+            optional_string_arg(&args, "sessionId")?,
+        )
+        .await),
         "aws_ssm_write" => ok(crate::commands::aws_ssm::aws_ssm_write(
             owner.clone(),
             state,
@@ -1114,27 +1125,29 @@ async fn dispatch_async(
                 .map_err(err_value)?;
             Ok(json!(id))
         }
-        "ssh_write" => {
-            let sid: String = arg(&args, "sessionId")?;
-            let data: Vec<u8> = arg(&args, "data")?;
-            ssh_session(state, &sid)?
-                .write(&data)
-                .map(|_| Value::Null)
-                .map_err(err_value)
-        }
+        "ssh_write" => ok(crate::commands::session::ssh_write(
+            owner,
+            state,
+            arg(&args, "sessionId")?,
+            arg(&args, "data")?,
+        )
+        .await),
         "ssh_resize" => {
             let sid: String = arg(&args, "sessionId")?;
             let cols = args.get("cols").and_then(Value::as_u64).unwrap_or(80) as u32;
             let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(24) as u32;
-            ssh_session(state, &sid)?
-                .resize(cols, rows)
-                .map(|_| Value::Null)
-                .map_err(err_value)
+            ok(crate::commands::session::ssh_resize(owner, state, sid, cols, rows).await)
         }
         "ssh_disconnect" => {
             let sid: String = arg(&args, "sessionId")?;
-            crate::commands::lifecycle::close_resource(state, &sid, SessionKind::Ssh, owner)
-                .map_err(err_value)?;
+            crate::commands::lifecycle::close_resource_and_wait(
+                state,
+                &sid,
+                SessionKind::Ssh,
+                owner,
+            )
+            .await
+            .map_err(err_value)?;
             if let Some(tid) = args.get("tabId").and_then(Value::as_str) {
                 if tid != sid {
                     let _ = waiter_cancel_owned(&state.auth_waiters, tid, owner);
@@ -1663,14 +1676,6 @@ fn take_waiter_owned<T>(
         .remove(prompt_id)
         .expect("waiter was validated")
         .sender)
-}
-
-fn ssh_session(state: &AppState, sid: &str) -> Result<crate::ssh::client::SessionHandle, Value> {
-    locked(&state.sessions)
-        .map_err(err_value)?
-        .get(sid)
-        .cloned()
-        .ok_or_else(|| json!("session_not_found"))
 }
 
 /// Build an engine host whose event sink pushes `{type:"event",..}` frames
@@ -2427,6 +2432,51 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.as_str().unwrap().contains("aws_login_cancelled"));
+
+        let ssh_session = uuid::Uuid::new_v4().to_string();
+        let error = dispatch_async(
+            &state,
+            &owner,
+            "aws_ssh_connect",
+            json!({
+                "target": {
+                    "source_id":source_id, "region":"ap-southeast-1", "instance_id":"i-0123456789abcdef0",
+                    "account_id":"123456789012", "credential_id":"missing-credential",
+                    "document_name":"ssh-session-mgmt"
+                },
+                "sessionId":ssh_session, "cols":80, "rows":24
+            }),
+            &tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.as_str().unwrap().contains("profile_cred_not_found"),
+            "{error}"
+        );
+        assert!(state.sessions.lock().unwrap().is_empty());
+        for (command, input) in [
+            ("ssh_write", json!({"sessionId":ssh_session, "data":[0]})),
+            (
+                "ssh_resize",
+                json!({"sessionId":ssh_session, "cols":80, "rows":24}),
+            ),
+        ] {
+            let error = dispatch_async(&state, &other, command, input.clone(), &tx)
+                .await
+                .unwrap_err();
+            assert!(
+                error.as_str().unwrap().contains("session_owner_mismatch"),
+                "{error}"
+            );
+            let error = dispatch_async(&state, &owner, command, input, &tx)
+                .await
+                .unwrap_err();
+            assert!(
+                error.as_str().unwrap().contains("session_not_found"),
+                "{error}"
+            );
+        }
 
         let session_id = uuid::Uuid::new_v4().to_string();
         let error = dispatch_async(

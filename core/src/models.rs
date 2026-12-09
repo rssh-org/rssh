@@ -395,6 +395,37 @@ fn default_container_shell() -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwsSsmSshOptions {
+    pub credential_id: String,
+    pub document_name: String,
+    /// None leaves Parameters out of StartSession for fixed-port documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_number: Option<u16>,
+}
+
+impl AwsSsmSshOptions {
+    pub const STANDARD_DOCUMENT: &'static str = "AWS-StartSSHSession";
+
+    pub fn validate(&self) -> AppResult<()> {
+        if self.credential_id.trim().is_empty()
+            || self.credential_id.chars().any(char::is_control)
+            || !(3..=128).contains(&self.document_name.len())
+            || !self
+                .document_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.:/".contains(&b))
+            || self.port_number == Some(0)
+        {
+            return Err(AppError::config(
+                "aws_ssh_options_invalid",
+                serde_json::json!({}),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "platform", rename_all = "snake_case")]
 pub enum DynamicDiscoveryConfig {
     Docker {
@@ -421,6 +452,8 @@ pub enum DynamicDiscoveryConfig {
         region: String,
         #[serde(default)]
         only_ssm_available: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssh: Option<AwsSsmSshOptions>,
     },
 }
 
@@ -492,6 +525,8 @@ pub enum ConnectorSpec {
         region: String,
         instance_id: String,
         account_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssh: Option<AwsSsmSshOptions>,
     },
 }
 
