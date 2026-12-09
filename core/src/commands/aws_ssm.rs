@@ -43,7 +43,7 @@ pub async fn aws_ssm_open(
     let sink: SsmSink = Arc::new(move |id, event| match event {
         SsmOut::Data(bytes) => {
             if host.emit_bytes(&format!("ssm:data:{id}"), &bytes).is_err() {
-                // A detached browser/window must not leave the AWS session open.
+                // Release the local transport when its window disappears.
                 let _ =
                     super::lifecycle::close_resource(host.state(), id, SessionKind::Ssm, &owner);
             }
@@ -53,8 +53,7 @@ pub async fn aws_ssm_open(
         }
         SsmOut::Close => {
             let _ = host.emit(&format!("ssm:close:{id}"), ());
-            // The actor has acknowledged exit before this event. Registry-owned
-            // cleanup terminates the remote session and retries API failures.
+            // The actor has released the local transport before this event.
             if let Err(error) =
                 super::lifecycle::close_resource(host.state(), id, SessionKind::Ssm, &owner)
             {

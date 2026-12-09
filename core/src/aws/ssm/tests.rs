@@ -10,7 +10,10 @@ struct MockService {
     start_requests: Mutex<Vec<Value>>,
     resumes: AtomicUsize,
     terminates: AtomicUsize,
-    fail_terminate: AtomicUsize,
+    deny_start: bool,
+    deny_terminate: bool,
+    terminate_called: Notify,
+    terminate_release: Option<Notify>,
     start_entered: Notify,
     start_release: Option<Notify>,
     data_key_challenges: Mutex<Vec<Option<String>>>,
@@ -25,12 +28,22 @@ impl MockService {
             start_requests: Mutex::default(),
             resumes: AtomicUsize::new(0),
             terminates: AtomicUsize::new(0),
-            fail_terminate: AtomicUsize::new(0),
+            deny_start: false,
+            deny_terminate: false,
+            terminate_called: Notify::new(),
+            terminate_release: None,
             start_entered: Notify::new(),
             start_release: None,
             data_key_challenges: Mutex::new(Vec::new()),
         }
     }
+    async fn expect_one_termination(&self) {
+        tokio::time::timeout(Duration::from_secs(3), self.terminate_called.notified())
+            .await
+            .expect("no TerminateSession request");
+        assert_eq!(self.terminates.load(Ordering::SeqCst), 1);
+    }
+
     fn info(&self, token: &str) -> SessionInfo {
         SessionInfo {
             id: "aws-session".into(),
@@ -42,12 +55,19 @@ impl MockService {
 
 #[async_trait::async_trait]
 impl Service for MockService {
-    async fn start(&self, request: Value) -> AppResult<SessionInfo> {
+    async fn start(
+        &self,
+        request: Value,
+        _cancelled: watch::Receiver<bool>,
+    ) -> AppResult<SessionInfo> {
         self.start_requests.lock().unwrap().push(request);
         self.starts.fetch_add(1, Ordering::SeqCst);
         self.start_entered.notify_one();
         if let Some(release) = &self.start_release {
             release.notified().await;
+        }
+        if self.deny_start {
+            return Err(error("aws_api_failed"));
         }
         Ok(self.info("start-token"))
     }
@@ -65,12 +85,12 @@ impl Service for MockService {
     async fn terminate(&self, id: &str) -> AppResult<()> {
         assert_eq!(id, "aws-session");
         self.terminates.fetch_add(1, Ordering::SeqCst);
-        if self
-            .fail_terminate
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            return Err(error("aws_ssm_connect_failed"));
+        self.terminate_called.notify_one();
+        if let Some(release) = &self.terminate_release {
+            release.notified().await;
+        }
+        if self.deny_terminate {
+            return Err(error("aws_api_failed"));
         }
         Ok(())
     }
@@ -337,7 +357,7 @@ async fn websocket_shell_orders_output_preserves_bytes_and_terminates_once() {
         *service.start_requests.lock().unwrap(),
         [json!({"Target":"i-0123456789abcdef0"})]
     );
-    assert_eq!(service.terminates.load(Ordering::SeqCst), 1);
+    service.expect_one_termination().await;
     assert!(handle.write(b"closed").is_err());
     server.await.unwrap();
 }
@@ -497,13 +517,10 @@ async fn ssh_port_authenticates_with_key_and_exchanges_shell_data() {
         tokio::time::timeout(Duration::from_secs(5), async {
             aws_server.await.unwrap();
             ssh_server.await.unwrap();
-            while service.terminates.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
         })
         .await
         .unwrap();
-        assert_eq!(service.terminates.load(Ordering::SeqCst), 1);
+        service.expect_one_termination().await;
         let mut request = json!({"Target":target,"DocumentName":document});
         if let Some(port) = parameter {
             request["Parameters"] = json!({"portNumber":[port.to_string()]});
@@ -549,7 +566,7 @@ async fn port_rejects_a_shell_document_or_multiplexed_port_before_ssh() {
             .expect("wrong document must fail before handing a stream to SSH");
         assert_eq!(err.code(), "aws_ssm_protocol_error");
         assert!(operation.finish_open::<()>(Err(err)).await.is_err());
-        assert_eq!(service.terminates.load(Ordering::SeqCst), 1);
+        service.expect_one_termination().await;
         server.await.unwrap();
     }
 }
@@ -557,10 +574,10 @@ async fn port_rejects_a_shell_document_or_multiplexed_port_before_ssh() {
 #[tokio::test]
 async fn closing_port_while_ssh_reader_is_backpressured_terminates_session() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let service = Arc::new(MockService::new(format!(
-        "ws://{}",
-        listener.local_addr().unwrap()
-    )));
+    let service = Arc::new(MockService {
+        terminate_release: Some(Notify::new()),
+        ..MockService::new(format!("ws://{}", listener.local_addr().unwrap()))
+    });
     let (blocked, wait_for_block) = oneshot::channel();
     let server = tokio::spawn(async move {
         let mut socket = accept(&listener, "start-token").await;
@@ -571,7 +588,7 @@ async fn closing_port_while_ssh_reader_is_backpressured_terminates_session() {
         while let Some(Ok(_)) = socket.next().await {}
     });
     let (operation, _pending) = PendingOperation::new();
-    let (_stream, control) = open_port_with_service(
+    let (mut stream, control) = open_port_with_service(
         service.clone(),
         "i-test",
         "ssh-session-mgmt",
@@ -580,13 +597,24 @@ async fn closing_port_while_ssh_reader_is_backpressured_terminates_session() {
     )
     .await
     .unwrap();
-    wait_for_block.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), wait_for_block)
+        .await
+        .expect("port stream never encountered backpressure")
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(3), control.close())
         .await
-        .unwrap()
+        .expect("port close waited for AWS termination")
         .unwrap();
-    assert_eq!(service.terminates.load(Ordering::SeqCst), 1);
-    server.await.unwrap();
+    service.expect_one_termination().await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        // The SSH side can observe EOF and the WebSocket server has lost its peer
+        // while AWS still has not replied to TerminateSession.
+        stream.read_to_end(&mut Vec::new()).await.unwrap();
+        server.await.unwrap();
+    })
+    .await
+    .expect("local port endpoint or WebSocket was retained");
+    service.terminate_release.as_ref().unwrap().notify_one();
 }
 
 #[tokio::test]
@@ -596,9 +624,6 @@ async fn confirmed_remote_close_completes_cleanup_without_terminating_again() {
         "ws://{}",
         listener.local_addr().unwrap()
     )));
-    // A repeated termination would fail, as can happen after AWS has already
-    // closed the session. Its authenticated notification is sufficient.
-    service.fail_terminate.store(1, Ordering::SeqCst);
     let (end_session, ended) = oneshot::channel();
     let server = tokio::spawn(async move {
         let mut socket = accept(&listener, "start-token").await;
@@ -690,7 +715,7 @@ async fn unbound_remote_close_cannot_bypass_termination() {
             );
         }
         handle.control.close().await.unwrap();
-        assert_eq!(service.terminates.load(Ordering::SeqCst), 1);
+        service.expect_one_termination().await;
         server.await.unwrap();
     }
 }
@@ -729,15 +754,16 @@ async fn retransmission_reuses_frame_identity_and_ack_cannot_remove_another_fram
 }
 
 #[tokio::test]
-async fn lifecycle_reconcile_terminates_ssm_and_enforces_write_owner() {
+async fn reconcile_releases_local_shell_before_aws_responds_and_enforces_owner() {
     use crate::commands::{aws_ssm, lifecycle};
     use crate::state::{SessionKind, SessionOwner, SessionPhase};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let service = Arc::new(MockService::new(format!(
-        "ws://{}",
-        listener.local_addr().unwrap()
-    )));
+    let service = Arc::new(MockService {
+        terminate_release: Some(Notify::new()),
+        deny_terminate: true,
+        ..MockService::new(format!("ws://{}", listener.local_addr().unwrap()))
+    });
     let server = tokio::spawn(async move {
         let mut socket = accept(&listener, "start-token").await;
         handshake(&mut socket, false).await;
@@ -792,18 +818,32 @@ async fn lifecycle_reconcile_terminates_ssm_and_enforces_write_owner() {
         0
     );
     assert_eq!(
-        lifecycle::reconcile_owner(state, &owner, vec![])
-            .await
-            .unwrap(),
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            lifecycle::reconcile_owner(state, &owner, vec![])
+        )
+        .await
+        .expect("reconcile waited for an AWS response")
+        .unwrap(),
         1
     );
-    assert_eq!(service.terminates.load(Ordering::SeqCst), 1);
+    service.expect_one_termination().await;
     assert!(!state.ssm_sessions.lock().unwrap().contains_key(&id));
     assert_eq!(
         state.lifecycle_sessions.lock().unwrap()[&id].phase(),
         SessionPhase::Closed
     );
-    server.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("local WebSocket was retained")
+        .unwrap();
+    service.terminate_release.as_ref().unwrap().notify_one();
+    assert_eq!(
+        lifecycle::reconcile_owner(state, &owner, vec![])
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -1122,11 +1162,50 @@ async fn unacknowledged_input_exhausts_one_resend_budget_across_live_connections
     );
     assert!(handle.write(b"closed").is_err());
     handle.control.close().await.unwrap();
-    assert_eq!(service.terminates.load(Ordering::SeqCst), 1);
+    service.expect_one_termination().await;
 }
 
 #[tokio::test]
-async fn cancelled_opener_retains_late_start_response_until_termination() {
+async fn cancelling_before_dispatch_skips_start_and_termination() {
+    let service = Arc::new(MockService::new("ws://127.0.0.1:1".into()));
+    let (operation, pending) = PendingOperation::new();
+    let cleanup = crate::resource::ResourceCleanup::pending(pending);
+    let (sink, _) = event_sink();
+    let opened = open_with_service(
+        service.clone(),
+        uuid::Uuid::new_v4().to_string(),
+        connector(),
+        80,
+        24,
+        sink,
+        operation,
+    )
+    .await;
+    assert_eq!(opened.err().unwrap().code(), "aws_ssm_open_cancelled");
+    cleanup.finish().await.unwrap();
+    assert_eq!(service.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(service.terminates.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn cancelling_during_credential_lookup_skips_the_aws_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = isolated_state(dir.path());
+    let service = AwsService::new(
+        state.aws_auth.clone(),
+        &uuid::Uuid::new_v4().to_string(),
+        "us-east-1",
+        "123456789012",
+    );
+    let (cancel, cancelled) = watch::channel(false);
+    let mut start = service.start(json!({"Target":"i-test"}), cancelled);
+    assert!(futures_util::poll!(&mut start).is_pending());
+    cancel.send_replace(true);
+    assert_eq!(start.await.err().unwrap().code(), "aws_ssm_open_cancelled");
+}
+
+#[tokio::test]
+async fn cancelled_opener_releases_locally_before_late_start_response() {
     let service = Arc::new(MockService {
         start_release: Some(Notify::new()),
         ..MockService::new("ws://127.0.0.1:1".into())
@@ -1146,46 +1225,56 @@ async fn cancelled_opener_retains_late_start_response_until_termination() {
         )
         .await
     });
-    service.start_entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(3), service.start_entered.notified())
+        .await
+        .expect("StartSession was not dispatched");
     let cleanup = crate::resource::ResourceCleanup::pending(pending);
     opener.abort();
     assert!(matches!(opener.await, Err(error) if error.is_cancelled()));
-    let cleanup_task = tokio::spawn(async move { cleanup.finish().await });
-    tokio::task::yield_now().await;
+    tokio::time::timeout(Duration::from_secs(3), cleanup.finish())
+        .await
+        .expect("local cleanup waited for the cancelled StartSession request")
+        .unwrap();
+    assert!(cleanup.is_finished());
     assert_eq!(service.terminates.load(Ordering::SeqCst), 0);
     service.start_release.as_ref().unwrap().notify_one();
-    tokio::time::timeout(Duration::from_secs(3), cleanup_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
     assert_eq!(service.starts.load(Ordering::SeqCst), 1);
-    assert_eq!(service.terminates.load(Ordering::SeqCst), 1);
+    service.expect_one_termination().await;
 }
 
 #[tokio::test]
-async fn failed_termination_is_retained_for_retry() {
-    let service = Arc::new(MockService::new("ws://127.0.0.1:1".into()));
-    service.fail_terminate.store(1, Ordering::SeqCst);
-    let (operation, pending) = PendingOperation::new();
-    let (sink, _) = event_sink();
-    assert!(open_with_service(
-        service.clone(),
-        uuid::Uuid::new_v4().to_string(),
-        connector(),
-        80,
-        24,
-        sink,
-        operation
-    )
-    .await
-    .is_err());
-    let cleanup = crate::resource::ResourceCleanup::pending(pending);
-    assert!(cleanup.finish().await.is_err());
-    assert!(!cleanup.is_finished());
-    cleanup.finish().await.unwrap();
-    assert!(cleanup.is_finished());
-    assert_eq!(service.terminates.load(Ordering::SeqCst), 2);
+async fn failed_open_preserves_original_error_and_releases_locally() {
+    for deny_start in [true, false] {
+        let service = Arc::new(MockService {
+            deny_start,
+            deny_terminate: true,
+            ..MockService::new("ws://127.0.0.1:1".into())
+        });
+        let (operation, pending) = PendingOperation::new();
+        let (sink, _) = event_sink();
+        let error = open_with_service(
+            service.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            connector(),
+            80,
+            24,
+            sink,
+            operation,
+        )
+        .await
+        .err()
+        .expect("session must not open");
+        let cleanup = crate::resource::ResourceCleanup::pending(pending);
+        cleanup.finish().await.unwrap();
+        assert!(cleanup.is_finished());
+        if deny_start {
+            assert_eq!(error.code(), "aws_api_failed");
+            assert_eq!(service.terminates.load(Ordering::SeqCst), 0);
+        } else {
+            assert_eq!(error.code(), "aws_ssm_connect_failed");
+            service.expect_one_termination().await;
+        }
+    }
 }
 
 #[test]
@@ -1410,7 +1499,7 @@ async fn assert_source_change_keeps_connected_shell(change: SourceChange) {
     assert_eq!(next_data(&mut events).await, b"still connected");
     assert_eq!(service.terminates.load(Ordering::SeqCst), 0);
     aws_ssm::aws_ssm_close(owner, &state, id).await.unwrap();
-    assert_eq!(service.terminates.load(Ordering::SeqCst), 1);
+    service.expect_one_termination().await;
     server.await.unwrap();
 }
 

@@ -40,6 +40,7 @@ const MAX_OUT_OF_ORDER: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(90);
+const REMOTE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(90);
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(60);
 const RETRANSMIT_AFTER: Duration = Duration::from_secs(2);
@@ -119,7 +120,11 @@ struct DataKey {
 /// remote cleanup can be exercised against an actual local WebSocket server.
 #[async_trait::async_trait]
 trait Service: Send + Sync {
-    async fn start(&self, request: Value) -> AppResult<SessionInfo>;
+    async fn start(
+        &self,
+        request: Value,
+        cancelled: watch::Receiver<bool>,
+    ) -> AppResult<SessionInfo>;
     async fn resume(&self, previous: &SessionInfo) -> AppResult<SessionInfo>;
     async fn terminate(&self, id: &str) -> AppResult<()>;
     async fn data_key(
@@ -208,8 +213,24 @@ fn data_key_request(key: &str, session: &str, target: &str, challenge: Option<&s
 
 #[async_trait::async_trait]
 impl Service for AwsService {
-    async fn start(&self, request: Value) -> AppResult<SessionInfo> {
-        let response = self.request("AmazonSSM.StartSession", request).await?;
+    async fn start(
+        &self,
+        request: Value,
+        mut cancelled: watch::Receiver<bool>,
+    ) -> AppResult<SessionInfo> {
+        let credentials = tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|closed| *closed) => return Err(error("aws_ssm_open_cancelled")),
+            result = self.credentials() => result?,
+        };
+        let response = api::json_request(
+            &credentials,
+            &self.region,
+            "ssm",
+            "AmazonSSM.StartSession",
+            &request,
+        )
+        .await?;
         SessionInfo::from_response(response, None)
     }
 
@@ -328,9 +349,6 @@ enum Input {
 struct Control {
     cancel: watch::Sender<bool>,
     done: watch::Receiver<bool>,
-    remote_id: Mutex<Option<String>>,
-    terminated: tokio::sync::Mutex<bool>,
-    service: Arc<dyn Service>,
 }
 
 impl Cleanup for Control {
@@ -343,15 +361,6 @@ impl Cleanup for Control {
                     break;
                 }
             }
-            let mut terminated = self.terminated.lock().await;
-            if *terminated {
-                return Ok(());
-            }
-            let remote_id = locked(&self.remote_id)?.clone();
-            if let Some(id) = remote_id {
-                self.service.terminate(&id).await?;
-            }
-            *terminated = true;
             Ok(())
         })
     }
@@ -623,19 +632,11 @@ async fn start_actor(
 ) -> AppResult<Arc<Control>> {
     let (cancel, mut cancelled) = watch::channel(false);
     let (finished, done) = watch::channel(false);
-    let control = Arc::new(Control {
-        cancel,
-        done,
-        remote_id: Mutex::new(None),
-        terminated: tokio::sync::Mutex::new(false),
-        service,
-    });
-    // Register before spawning: even an abandoned StartSession must eventually
-    // record its remote ID and terminate it through the same cleanup owner.
+    let control = Arc::new(Control { cancel, done });
+    // Register before dispatch so a dropped opener can still cancel the transport.
     operation.retain_cleanup(CleanupHandle::new(control.clone()))?;
     let (ready, readiness) = oneshot::channel();
-    let actor_control = control.clone();
-    tokio::spawn(async move {
+    let actor = async move {
         let mut exit = ActorExit {
             finished,
             shell: match &channel {
@@ -645,32 +646,68 @@ async fn start_actor(
             emit_close: false,
         };
         let mut ready = Some(ready);
-        let result = async {
-            // Let an in-flight StartSession finish so cleanup always has the ID.
-            let info = actor_control.service.start(channel.start_request(&target)).await?;
-            *locked(&actor_control.remote_id)? = Some(info.id.clone());
-            tokio::select! {
-                biased;
-                _ = cancelled.changed() => Ok(()),
-                result = run_actor(&actor_control, &target, info, &mut channel, &mut ready) => result,
-            }
-        }.await;
+        let mut pending_start = None;
+        let mut terminate_id = None;
+        let cancel_before_dispatch = cancelled.clone();
+        let result = tokio::select! {
+            biased;
+            _ = cancelled.changed() => Ok(()),
+            result = async {
+                // Keep an already dispatched StartSession future if cancellation
+                // wins, so its late session ID can still be terminated.
+                let request = channel.start_request(&target);
+                let response = pending_start.insert(service.start(request, cancel_before_dispatch)).await;
+                pending_start = None;
+                let info = response?;
+                terminate_id = Some(info.id.clone());
+                run_actor(service.as_ref(), &target, info, &mut channel, &mut ready, &mut terminate_id).await
+            } => result,
+        };
         exit.emit_close = ready.is_none();
         if let Some(ready) = ready.take() {
             let _ = ready.send(result.clone().and_then(|_| Err(error("aws_ssm_closed"))));
         }
         if let Err(error) = result {
-            if !*actor_control.cancel.borrow() {
+            if !*cancelled.borrow() {
                 if let Some((id, sink)) = &exit.shell {
                     sink(id, SsmOut::Error(error));
                 }
             }
         }
-    });
+
+        // Closing the local session releases the port/shell and its UI owner.
+        // Only the AWS request may outlive this point.
+        drop(channel);
+        drop(exit);
+        if let Some(start) = pending_start {
+            match tokio::time::timeout(OPEN_TIMEOUT, start).await {
+                Ok(Ok(info)) => terminate_id = Some(info.id),
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    log::warn!("SSM StartSession response timed out after local close");
+                    return;
+                }
+            }
+        }
+        if let Some(id) = terminate_id {
+            match tokio::time::timeout(REMOTE_CLEANUP_TIMEOUT, service.terminate(&id)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::warn!(
+                    "SSM remote termination failed after local close: {}",
+                    error.code()
+                ),
+                Err(_) => log::warn!("SSM remote termination timed out after local close"),
+            }
+        }
+    };
+    let open = async {
+        tokio::spawn(actor);
+        readiness.await
+    };
     tokio::select! {
         biased;
         _ = operation.cancelled() => Err(error("aws_ssm_open_cancelled")),
-        result = tokio::time::timeout(OPEN_TIMEOUT, readiness) => match result {
+        result = tokio::time::timeout(OPEN_TIMEOUT, open) => match result {
             Ok(Ok(Ok(()))) => Ok(control),
             Ok(Ok(Err(error))) => Err(error),
             Ok(Err(_)) => Err(error("aws_ssm_closed")),
@@ -853,14 +890,15 @@ async fn connect(service: &dyn Service, info: &SessionInfo, client_id: &str) -> 
 }
 
 async fn run_actor(
-    control: &Control,
+    service: &dyn Service,
     target: &str,
     mut info: SessionInfo,
     channel: &mut SessionChannel,
     ready: &mut Option<oneshot::Sender<AppResult<()>>>,
+    terminate_id: &mut Option<String>,
 ) -> AppResult<()> {
     let client_id = uuid::Uuid::new_v4().to_string();
-    let mut socket = connect(control.service.as_ref(), &info, &client_id).await?;
+    let mut socket = connect(service, &info, &client_id).await?;
     let mut protocol = Protocol::default();
     let mut retries = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -881,7 +919,7 @@ async fn run_actor(
                 Some(Ok(Message::Binary(bytes))) => {
                     received = Instant::now();
                     peer_responded = true;
-                    process_frame(&mut protocol, &mut socket, &bytes, control.service.as_ref(), &info.id, target, channel).await
+                    process_frame(&mut protocol, &mut socket, &bytes, service, &info.id, target, channel).await
                 },
                 Some(Ok(Message::Ping(bytes))) => { received = Instant::now(); peer_responded = true; send(&mut socket, Message::Pong(bytes)).await.map(|_| ChannelStep::Continue) },
                 Some(Ok(Message::Pong(_))) => { received = Instant::now(); peer_responded = true; Ok(ChannelStep::Continue) },
@@ -890,7 +928,7 @@ async fn run_actor(
                     // opcode. The protocol remains the same binary envelope.
                     received = Instant::now();
                     peer_responded = true;
-                    process_frame(&mut protocol, &mut socket, bytes.as_bytes(), control.service.as_ref(), &info.id, target, channel).await
+                    process_frame(&mut protocol, &mut socket, bytes.as_bytes(), service, &info.id, target, channel).await
                 },
                 Some(Ok(Message::Frame(_))) => Ok(ChannelStep::Continue),
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => Err(error("aws_ssm_connect_failed")),
@@ -945,9 +983,9 @@ async fn run_actor(
             Ok(ChannelStep::Close) => {
                 // Only a channel_closed naming this exact remote session proves
                 // it ended. Legacy notifications without an ID still close the
-                // stream, but cleanup must confirm termination through the API.
+                // stream and leave the best-effort termination request enabled.
                 if protocol.remote_ended {
-                    *control.terminated.lock().await = true;
+                    *terminate_id = None;
                 }
                 break;
             }
@@ -968,9 +1006,8 @@ async fn run_actor(
                     retries += 1;
                     let attempt = async {
                         tokio::time::sleep(Duration::from_millis(500 * (1 << (retries - 1)))).await;
-                        let resumed = control.service.resume(&info).await?;
-                        let socket =
-                            connect(control.service.as_ref(), &resumed, &client_id).await?;
+                        let resumed = service.resume(&info).await?;
+                        let socket = connect(service, &resumed, &client_id).await?;
                         Ok((socket, resumed))
                     };
                     match attempt.await {
@@ -993,7 +1030,6 @@ async fn run_actor(
             Err(error) => return Err(error),
         }
     }
-    // Lifecycle cleanup terminates after exit unless AWS already confirmed it.
     let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
     Ok(())
 }
