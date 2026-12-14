@@ -57,11 +57,12 @@ afterEach(async () => {
 });
 
 describe("shared discovery refresh controls", () => {
+  const instance = { source_id: "native", region: "us-east-1", account_id: "123456789012", instance_id: "i-0123456789abcdef0" };
+  const source = { id: "native", name: "AWS", platform: "aws_native", region: instance.region, enabled: true, only_ssm_available: false };
+  const aws = { ...target, id: "ec2", source_id: "native", name: "My EC2", platform: "aws_native",
+    connector_spec: { type: "aws_native", ...instance } };
+
   it("opens native AWS as a shell by default and configures standard or fixed-port SSH on the card", async () => {
-    const instance = { source_id: "native", region: "us-east-1", account_id: "123456789012", instance_id: "i-0123456789abcdef0" };
-    const source = { id: "native", name: "AWS", platform: "aws_native", region: instance.region, enabled: true, only_ssm_available: false };
-    const aws = { ...target, id: "ec2", source_id: "native", name: "My EC2", platform: "aws_native",
-      connector_spec: { type: "aws_native", ...instance } };
     let saved: app.AwsSsmSshOptions | null = null;
     let savedElsewhere = false;
     invokeMock.mockImplementation(async (command, args) => {
@@ -134,6 +135,63 @@ describe("shared discovery refresh controls", () => {
     expect(app.activeTab()?.type).toBe("aws_native");
     expect(saved).toBeNull();
     closeTab();
+  });
+
+  it("asks for a replacement when the default SSH credential no longer exists", async () => {
+    const ssh = { credential_id: "deleted", document_name: "ssh-session-mgmt" };
+    invokeMock.mockImplementation(async (command) => {
+      if (command === "discover_dynamic_targets") return { targets: [{ ...aws, connector_spec: { ...aws.connector_spec, ssh } }], errors: [] };
+      if (command === "list_credentials") return [{ id: "replacement", name: "Ops", username: "ec2-user" }];
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    home.querySelector<HTMLButtonElement>(".card-btn")!.click();
+    await settle();
+    expect(app.activeTabId()).toBe("home");
+    expect(home.querySelector<HTMLInputElement>('input[value="ssh"]')?.checked).toBe(true);
+    expect(home.querySelector('[role="alert"]')?.textContent).toContain(t("error.cred_not_found"));
+    const connect = home.querySelector<HTMLButtonElement>(".modal-actions .btn-accent")!;
+    expect(connect.disabled).toBe(true);
+    home.querySelector<HTMLButtonElement>(".rssh-select button")!.click();
+    await settle();
+    home.querySelector<HTMLButtonElement>(".rssh-select-option")!.click();
+    await settle();
+    expect(home.querySelector('[role="alert"]')).toBeNull();
+    connect.click();
+    await settle();
+    expect(JSON.parse(app.activeTab()!.meta!.awsSshTarget)).toEqual({ ...instance, ...ssh, credential_id: "replacement" });
+    app.closeTab(app.activeTabId());
+  });
+
+  it("blocks one-off connections if discovery drops the target or changes its AWS account", async () => {
+    let account = instance.account_id;
+    invokeMock.mockImplementation(async (command) => command === "discover_dynamic_targets"
+      ? { targets: [{ ...aws, connector_spec: { ...aws.connector_spec, account_id: account } }], errors: [] } : []);
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    home.querySelector<HTMLButtonElement>(".method-btn")!.click();
+    await settle();
+    const connect = home.querySelector<HTMLButtonElement>(".modal-actions .btn-accent")!;
+    await discovery.refresh();
+    await settle();
+    expect(connect.disabled).toBe(false);
+    account = "999999999999";
+    await discovery.refresh();
+    await settle();
+    expect(connect.disabled).toBe(true);
+    expect(home.querySelector('[role="alert"]')?.textContent).toContain(t("error.dynamic_discovery_sources_changed"));
+    account = instance.account_id;
+    await discovery.refresh();
+    await settle();
+    expect(connect.disabled).toBe(false);
+    discovery.invalidateSourceResults(new Set([source.id]));
+    await settle();
+    expect(connect.disabled).toBe(true);
+    connect.click();
+    expect(app.activeTabId()).toBe("home");
   });
 
   it("offers native AWS on cloud-only mobile hosts without probing desktop CLIs", async () => {

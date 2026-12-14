@@ -30,9 +30,14 @@
   onMount(() => firstChoice.focus());
   onDestroy(() => { alive = false; });
 
+  let targetAvailable = $derived(discovery.targets().some(({ connector_spec: current }) =>
+    current.type === "aws_native" && current.source_id === spec.source_id && current.region === spec.region
+    && current.account_id === spec.account_id && current.instance_id === spec.instance_id));
   let options = $derived(credentials.map(c => ({ value: c.id, label: `${c.name} (${c.username})` })));
-  let valid = $derived(mode === "shell" || (options.some(c => c.value === credentialId)
-    && !!documentName.trim() && (port === undefined || (Number.isInteger(port) && port >= 1 && port <= 65535))));
+  let hasCredential = $derived(options.some(c => c.value === credentialId));
+  let validSsh = $derived(hasCredential && !!documentName.trim()
+    && (port === undefined || (Number.isInteger(port) && port >= 1 && port <= 65535)));
+  let valid = $derived(targetAvailable && (mode === "shell" || validSsh));
 
   function changeDocument(value: string) {
     // A custom document may have a fixed port and reject an undeclared portNumber.
@@ -52,7 +57,7 @@
       message = "";
       try {
         const previous = await app.loadDynamicDiscoverySources();
-        if (!alive) return;
+        if (!alive || !targetAvailable) return;
         const source = previous.find(s => s.id === spec.source_id);
         if (source?.platform !== "aws_native" || !source.enabled || source.region !== spec.region
           || source.ssh?.credential_id !== initial?.credential_id
@@ -63,8 +68,11 @@
         }
         const next = previous.map(s => s.id === source.id ? { ...source, ssh } : s);
         await app.saveDynamicDiscoverySources(next, undefined, previous);
+        // Saving our own default invalidates this source's discovery results.
+        const stillAvailable = targetAvailable;
         discovery.sourcesChanged(previous, next);
         void discovery.refresh().catch(e => toast.error(errMsg(e)));
+        if (!stillAvailable) return;
       } catch (e) {
         message = errMsg(e);
         return;
@@ -101,7 +109,13 @@
     </details>
   {/if}
   <label class="remember"><input type="checkbox" bind:checked={remember} disabled={saving} />{t("aws.remember_method")}</label>
-  {#if message}<p class="form-error" role="alert">{message}</p>{/if}
+  {#if !targetAvailable}
+    <p class="form-error" role="alert">{t("error.dynamic_discovery_sources_changed")}</p>
+  {:else if mode === "ssh" && credentialId && !hasCredential}
+    <p class="form-error" role="alert">{t("error.cred_not_found")}</p>
+  {:else if message}
+    <p class="form-error" role="alert">{message}</p>
+  {/if}
   <div class="modal-actions">
     <button type="button" class="btn btn-sm" disabled={saving} onclick={onClose}>{t("common.cancel")}</button>
     <button type="button" class="btn btn-accent btn-sm" disabled={!valid || saving} onclick={connect}>{t("home.connect")}</button>

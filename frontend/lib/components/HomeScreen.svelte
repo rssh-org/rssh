@@ -327,7 +327,14 @@
     viewPreferences = updateHomeViewPreferences(viewPreferences, { sorting });
   }
 
-  function activate(it: HomeItem) {
+  function activate(it: HomeItem, button: HTMLButtonElement | null = null) {
+    const spec = it.awsTarget?.connector_spec;
+    const ssh = spec?.type === "aws_native" && spec.ssh;
+    if (ssh && !credentials.some(c => c.id === ssh.credential_id)) {
+      methodButton = button;
+      methodTarget = it.awsTarget ?? null;
+      return;
+    }
     it.open();
   }
 
@@ -456,7 +463,7 @@
                 class:selected={navIdx === section.offset + i}
                 class:has-method={!!it.awsTarget}
                 onfocus={() => { navIdx = section.offset + i; }}
-                onclick={() => activate(it)}
+                onclick={e => activate(it, e.currentTarget)}
               >
                 <div class="card-icon {it.iconClass}"><AppIcon name={it.icon} size={20} /></div>
                 <div class="card-body">
