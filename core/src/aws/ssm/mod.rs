@@ -6,7 +6,7 @@ mod crypto;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -537,11 +537,14 @@ async fn open_port_with_service(
     operation: &PendingOperation,
 ) -> AppResult<(DuplexStream, Arc<Control>)> {
     let (client, stream) = tokio::io::duplex(MAX_WRITE);
+    let (reader, writer) = tokio::io::split(stream);
     let channel = SessionChannel::Port {
         document: document_name.to_owned(),
         port: port_number,
-        stream,
+        reader,
+        writer,
         buffer: vec![0; INPUT_CHUNK],
+        output: VecDeque::new(),
     };
     let control = start_actor(service, target.to_owned(), channel, operation).await?;
     Ok((client, control))
@@ -559,8 +562,10 @@ enum SessionChannel {
     Port {
         document: String,
         port: Option<u16>,
-        stream: DuplexStream,
+        reader: tokio::io::ReadHalf<DuplexStream>,
+        writer: tokio::io::WriteHalf<DuplexStream>,
         buffer: Vec<u8>,
+        output: VecDeque<u8>,
     },
 }
 
@@ -594,17 +599,42 @@ impl SessionChannel {
         }
     }
 
-    async fn read(&mut self) -> AppResult<Option<Input>> {
-        match self {
-            Self::Shell { input, .. } => Ok(input.recv().await),
-            Self::Port { stream, buffer, .. } => {
-                let n = stream
-                    .read(buffer)
-                    .await
-                    .map_err(|_| error("aws_ssm_closed"))?;
-                Ok((n > 0).then(|| Input::Write(buffer[..n].to_vec())))
+    async fn pump(&mut self, protocol: &mut Protocol, can_read: bool) -> AppResult<ChannelStep> {
+        let command = match self {
+            Self::Shell { input, .. } => input.recv().await,
+            Self::Port {
+                reader,
+                writer,
+                buffer,
+                output,
+                ..
+            } => tokio::select! {
+                // russh can be flushing its own packets before it polls reads.
+                // Keep draining that direction even if its receive buffer is full.
+                // write_all_buf advances the deque across cancelled select branches.
+                result = writer.write_all_buf(output), if !output.is_empty() => {
+                    result.map_err(|_| error("aws_ssm_closed"))?;
+                    return Ok(ChannelStep::Continue);
+                }
+                result = reader.read(buffer), if can_read => {
+                    let n = result.map_err(|_| error("aws_ssm_closed"))?;
+                    (n > 0).then(|| Input::Write(buffer[..n].to_vec()))
+                }
+            },
+        };
+        match command {
+            Some(Input::Write(bytes)) => {
+                for chunk in bytes.chunks(INPUT_CHUNK) {
+                    protocol.queue(OUTPUT, chunk.to_vec())?;
+                }
             }
+            Some(Input::Resize(cols, rows)) => protocol.queue(
+                SIZE,
+                serde_json::to_vec(&json!({"cols":cols,"rows":rows})).unwrap(),
+            )?,
+            None => return Ok(ChannelStep::Close),
         }
+        Ok(ChannelStep::Continue)
     }
 
     async fn write(&mut self, data: Vec<u8>) -> AppResult<()> {
@@ -614,14 +644,28 @@ impl SessionChannel {
             } => {
                 let _ = output.send(data.clone());
                 sink(id, SsmOut::Data(data));
-                Ok(())
             }
-            Self::Port { stream, .. } => stream
-                .write_all(&data)
-                .await
-                .map_err(|_| error("aws_ssm_closed")),
+            Self::Port { writer, output, .. } => {
+                // Keep processing WebSocket ACKs while SSH is busy writing.
+                // Apply backpressure only when the next frame would exceed the limit.
+                if output.len() + data.len() > MAX_QUEUED_BYTES {
+                    flush_port_output(writer, output).await?;
+                }
+                output.extend(data);
+            }
         }
+        Ok(())
     }
+}
+
+async fn flush_port_output(
+    writer: &mut tokio::io::WriteHalf<DuplexStream>,
+    output: &mut VecDeque<u8>,
+) -> AppResult<()> {
+    tokio::time::timeout(SILENCE_TIMEOUT, writer.write_all_buf(output))
+        .await
+        .map_err(|_| error("aws_ssm_buffer_full"))?
+        .map_err(|_| error("aws_ssm_closed"))
 }
 
 async fn start_actor(
@@ -912,6 +956,10 @@ async fn run_actor(
     };
     loop {
         let mut peer_responded = false;
+        let can_read = protocol.handshake_complete
+            && protocol.queued_bytes() < MAX_QUEUED_BYTES - MAX_WRITE - 8192;
+        let pending_output =
+            matches!(channel, SessionChannel::Port { output, .. } if !output.is_empty());
         // Fair polling keeps a continuously ready output stream from starving
         // terminal input and retransmission timers.
         let mut result: AppResult<ChannelStep> = tokio::select! {
@@ -933,16 +981,7 @@ async fn run_actor(
                 Some(Ok(Message::Frame(_))) => Ok(ChannelStep::Continue),
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => Err(error("aws_ssm_connect_failed")),
             },
-            command = channel.read(), if protocol.handshake_complete && protocol.queued_bytes() < MAX_QUEUED_BYTES - MAX_WRITE - 8192 => {
-                match command? {
-                    Some(Input::Write(bytes)) => {
-                        for chunk in bytes.chunks(INPUT_CHUNK) { protocol.queue(OUTPUT, chunk.to_vec())?; }
-                    },
-                    Some(Input::Resize(cols, rows)) => protocol.queue(SIZE, serde_json::to_vec(&json!({"cols":cols,"rows":rows})).unwrap())?,
-                    None => break,
-                }
-                Ok(ChannelStep::Continue)
-            },
+            step = channel.pump(&mut protocol, can_read), if can_read || pending_output => step,
             _ = tick.tick() => {
                 if !protocol.handshake_complete && opened.elapsed() >= HANDSHAKE_TIMEOUT {
                     return Err(error("aws_ssm_open_timeout"));
@@ -1031,6 +1070,11 @@ async fn run_actor(
         }
     }
     let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
+    // A channel_closed frame can follow the last data frame before SSH has
+    // read it. Keep the buffered bytes available until drained or cancelled.
+    if let SessionChannel::Port { writer, output, .. } = channel {
+        flush_port_output(writer, output).await?;
+    }
     Ok(())
 }
 

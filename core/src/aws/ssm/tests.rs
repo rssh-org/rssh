@@ -572,6 +572,68 @@ async fn port_rejects_a_shell_document_or_multiplexed_port_before_ssh() {
 }
 
 #[tokio::test]
+async fn ssh_port_drains_writes_while_ssh_reader_is_backpressured() {
+    const UPLOAD: usize = MAX_QUEUED_BYTES + MAX_WRITE;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = Arc::new(MockService::new(format!(
+        "ws://{}",
+        listener.local_addr().unwrap()
+    )));
+    let (blocked, wait_for_block) = oneshot::channel();
+    let (closed, wait_for_close) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut socket = accept(&listener, "start-token").await;
+        port_handshake(&mut socket, 22).await;
+        output_frame(&mut socket, 2, OUTPUT, vec![1; MAX_WRITE]).await;
+        assert_eq!(read_frame(&mut socket).await.message_type, "acknowledge");
+        output_frame(&mut socket, 3, OUTPUT, vec![2; INPUT_CHUNK]).await;
+        assert_eq!(read_frame(&mut socket).await.message_type, "acknowledge");
+        blocked.send(()).unwrap();
+        let mut received = Vec::new();
+        while received.len() < UPLOAD {
+            let frame = read_frame(&mut socket).await;
+            assert_eq!(frame.payload_type, OUTPUT);
+            received.extend_from_slice(&frame.payload);
+            ack_input(&mut socket, &frame).await;
+        }
+        assert_eq!(received, vec![3; UPLOAD]);
+        let mut end = Frame::input(0, 0, br#"{"SessionId":"aws-session"}"#.to_vec());
+        end.message_type = "channel_closed".into();
+        send(&mut socket, Message::Binary(end.encode().unwrap().into()))
+            .await
+            .unwrap();
+        assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+        closed.send(()).unwrap();
+    });
+    let (operation, _pending) = PendingOperation::new();
+    let (mut stream, control) = open_port_with_service(
+        service.clone(),
+        "i-test",
+        "ssh-session-mgmt",
+        None,
+        &operation,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        wait_for_block.await.unwrap();
+        // russh flushes its outgoing SSH packets before polling reads again.
+        // This exceeds the unacknowledged queue, so ACKs must also progress.
+        stream.write_all(&vec![3; UPLOAD]).await.unwrap();
+        wait_for_close.await.unwrap();
+        let mut output = Vec::new();
+        stream.read_to_end(&mut output).await.unwrap();
+        assert_eq!(output[..MAX_WRITE], vec![1; MAX_WRITE]);
+        assert_eq!(output[MAX_WRITE..], vec![2; INPUT_CHUNK]);
+    })
+    .await
+    .expect("SSH writes stalled behind a full read buffer");
+    server.await.unwrap();
+    control.close().await.unwrap();
+    assert_eq!(service.terminates.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn closing_port_while_ssh_reader_is_backpressured_terminates_session() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let service = Arc::new(MockService {
