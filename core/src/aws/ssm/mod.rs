@@ -611,8 +611,7 @@ impl SessionChannel {
             } => tokio::select! {
                 // russh can be flushing its own packets before it polls reads.
                 // Keep draining that direction even if its receive buffer is full.
-                // write_all_buf advances the deque across cancelled select branches.
-                result = writer.write_all_buf(output), if !output.is_empty() => {
+                result = writer.write_buf(output), if !output.is_empty() => {
                     result.map_err(|_| error("aws_ssm_closed"))?;
                     return Ok(ChannelStep::Continue);
                 }
@@ -637,7 +636,7 @@ impl SessionChannel {
         Ok(ChannelStep::Continue)
     }
 
-    async fn write(&mut self, data: Vec<u8>) -> AppResult<()> {
+    fn write(&mut self, data: Vec<u8>) {
         match self {
             Self::Shell {
                 id, sink, output, ..
@@ -645,27 +644,9 @@ impl SessionChannel {
                 let _ = output.send(data.clone());
                 sink(id, SsmOut::Data(data));
             }
-            Self::Port { writer, output, .. } => {
-                // Keep processing WebSocket ACKs while SSH is busy writing.
-                // Apply backpressure only when the next frame would exceed the limit.
-                if output.len() + data.len() > MAX_QUEUED_BYTES {
-                    flush_port_output(writer, output).await?;
-                }
-                output.extend(data);
-            }
+            Self::Port { output, .. } => output.extend(data),
         }
-        Ok(())
     }
-}
-
-async fn flush_port_output(
-    writer: &mut tokio::io::WriteHalf<DuplexStream>,
-    output: &mut VecDeque<u8>,
-) -> AppResult<()> {
-    tokio::time::timeout(SILENCE_TIMEOUT, writer.write_all_buf(output))
-        .await
-        .map_err(|_| error("aws_ssm_buffer_full"))?
-        .map_err(|_| error("aws_ssm_closed"))
 }
 
 async fn start_actor(
@@ -826,6 +807,17 @@ impl Protocol {
         self.outgoing.values().map(|m| m.bytes.len()).sum()
     }
 
+    fn reorder_buffer_full(&self, additional: usize) -> bool {
+        self.incoming.len() >= MAX_OUT_OF_ORDER
+            || self
+                .incoming
+                .values()
+                .map(|f| f.payload.len())
+                .sum::<usize>()
+                + additional
+                > MAX_QUEUED_BYTES
+    }
+
     fn queue(&mut self, payload_type: u32, mut payload: Vec<u8>) -> AppResult<()> {
         if payload_type == OUTPUT {
             if let Some(encryption) = &self.encryption {
@@ -967,7 +959,7 @@ async fn run_actor(
                 Some(Ok(Message::Binary(bytes))) => {
                     received = Instant::now();
                     peer_responded = true;
-                    process_frame(&mut protocol, &mut socket, &bytes, service, &info.id, target, channel).await
+                    process_frame(&mut protocol, &mut socket, &bytes, &info.id, channel).await
                 },
                 Some(Ok(Message::Ping(bytes))) => { received = Instant::now(); peer_responded = true; send(&mut socket, Message::Pong(bytes)).await.map(|_| ChannelStep::Continue) },
                 Some(Ok(Message::Pong(_))) => { received = Instant::now(); peer_responded = true; Ok(ChannelStep::Continue) },
@@ -976,7 +968,7 @@ async fn run_actor(
                     // opcode. The protocol remains the same binary envelope.
                     received = Instant::now();
                     peer_responded = true;
-                    process_frame(&mut protocol, &mut socket, bytes.as_bytes(), service, &info.id, target, channel).await
+                    process_frame(&mut protocol, &mut socket, bytes.as_bytes(), &info.id, channel).await
                 },
                 Some(Ok(Message::Frame(_))) => Ok(ChannelStep::Continue),
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => Err(error("aws_ssm_connect_failed")),
@@ -999,6 +991,7 @@ async fn run_actor(
             retries = 0;
         }
         if matches!(result, Ok(ChannelStep::Continue)) {
+            deliver_pending(&mut protocol, service, &info.id, target, channel).await?;
             if protocol.handshake_complete {
                 if let Some((cols, rows)) = initial_size.take() {
                     protocol.queue(
@@ -1072,20 +1065,30 @@ async fn run_actor(
     let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
     // A channel_closed frame can follow the last data frame before SSH has
     // read it. Keep the buffered bytes available until drained or cancelled.
-    if let SessionChannel::Port { writer, output, .. } = channel {
-        flush_port_output(writer, output).await?;
-    }
-    Ok(())
+    tokio::time::timeout(SILENCE_TIMEOUT, async {
+        loop {
+            deliver_pending(&mut protocol, service, &info.id, target, channel).await?;
+            match channel {
+                SessionChannel::Port { writer, output, .. } if !output.is_empty() => {
+                    writer
+                        .write_all_buf(output)
+                        .await
+                        .map_err(|_| error("aws_ssm_closed"))?;
+                }
+                _ => return Ok(()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| error("aws_ssm_buffer_full"))?
 }
 
 async fn process_frame(
     protocol: &mut Protocol,
     socket: &mut Socket,
     bytes: &[u8],
-    service: &dyn Service,
     remote_id: &str,
-    target: &str,
-    channel: &mut SessionChannel,
+    channel: &SessionChannel,
 ) -> AppResult<ChannelStep> {
     let frame = Frame::decode(bytes)?;
     match frame.message_type.as_str() {
@@ -1119,42 +1122,54 @@ async fn process_frame(
     if frame.sequence < 0 {
         return Err(protocol_error("invalid output sequence"));
     }
-    if frame.sequence > protocol.expected {
-        if protocol.incoming.len() >= MAX_OUT_OF_ORDER
-            || protocol
-                .incoming
-                .values()
-                .map(|f| f.payload.len())
-                .sum::<usize>()
-                + frame.payload.len()
-                > MAX_QUEUED_BYTES
-        {
-            return Err(protocol_error("output reorder buffer exceeded"));
+    let duplicate =
+        frame.sequence < protocol.expected || protocol.incoming.contains_key(&frame.sequence);
+    // Always admit the next missing frame so a full reorder buffer can drain.
+    if !duplicate
+        && frame.sequence > protocol.expected
+        && protocol.reorder_buffer_full(frame.payload.len())
+    {
+        if matches!(channel, SessionChannel::Port { .. }) {
+            // Leave unstored frames unacknowledged for retransmission. The
+            // same socket must keep carrying ACKs for the opposite direction.
+            return Ok(ChannelStep::Continue);
         }
-        // ACK only after storing: acknowledging an unstored message loses data.
-        let ack = frame.acknowledgement().encode()?;
-        protocol.incoming.entry(frame.sequence).or_insert(frame);
-        send(socket, Message::Binary(ack.into())).await?;
-        return Ok(ChannelStep::Continue);
+        return Err(protocol_error("output reorder buffer exceeded"));
     }
-    send(
-        socket,
-        Message::Binary(frame.acknowledgement().encode()?.into()),
-    )
-    .await?;
-    if frame.sequence < protocol.expected {
-        return Ok(ChannelStep::Continue);
+    let ack = frame.acknowledgement().encode()?;
+    if !duplicate {
+        protocol.incoming.insert(frame.sequence, frame);
     }
-    let mut next = Some(frame);
-    while let Some(frame) = next {
+    send(socket, Message::Binary(ack.into())).await?;
+    Ok(ChannelStep::Continue)
+}
+
+async fn deliver_pending(
+    protocol: &mut Protocol,
+    service: &dyn Service,
+    remote_id: &str,
+    target: &str,
+    channel: &mut SessionChannel,
+) -> AppResult<()> {
+    while let Some(entry) = protocol.incoming.first_entry() {
+        if *entry.key() != protocol.expected {
+            break;
+        }
+        // Never wait for the SSH reader in the WebSocket receive path. The
+        // pump retries delivery as space opens, including after a partial write.
+        if matches!(channel, SessionChannel::Port { output, .. }
+            if output.len() + entry.get().payload.len() > MAX_QUEUED_BYTES)
+        {
+            break;
+        }
+        let frame = entry.remove();
         process_payload(protocol, frame, service, remote_id, target, channel).await?;
         protocol.expected = protocol
             .expected
             .checked_add(1)
             .ok_or_else(|| protocol_error("output sequence exhausted"))?;
-        next = protocol.incoming.remove(&protocol.expected);
     }
-    Ok(ChannelStep::Continue)
+    Ok(())
 }
 
 async fn process_payload(
@@ -1242,7 +1257,7 @@ async fn process_payload(
                 .as_str()
                 .filter(|s| !s.is_empty() && matches!(channel, SessionChannel::Shell { .. }))
             {
-                channel.write(format!("{message}\r\n").into_bytes()).await?;
+                channel.write(format!("{message}\r\n").into_bytes());
             }
         }
         CHALLENGE_REQUEST => {
@@ -1277,7 +1292,7 @@ async fn process_payload(
             if matches!(channel, SessionChannel::Port { .. }) && frame.payload_type != OUTPUT {
                 return Err(protocol_error("unexpected port stream error"));
             }
-            channel.write(frame.payload).await?;
+            channel.write(frame.payload);
         }
         EXIT_CODE => {} // channel_closed terminates the stream after final output.
         _ => return Err(protocol_error("unsupported payload type")),

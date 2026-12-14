@@ -574,6 +574,7 @@ async fn port_rejects_a_shell_document_or_multiplexed_port_before_ssh() {
 #[tokio::test]
 async fn ssh_port_drains_writes_while_ssh_reader_is_backpressured() {
     const UPLOAD: usize = MAX_QUEUED_BYTES + MAX_WRITE;
+    const DOWNLOAD: usize = MAX_WRITE + MAX_QUEUED_BYTES + INPUT_CHUNK;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let service = Arc::new(MockService::new(format!(
         "ws://{}",
@@ -584,10 +585,17 @@ async fn ssh_port_drains_writes_while_ssh_reader_is_backpressured() {
     let server = tokio::spawn(async move {
         let mut socket = accept(&listener, "start-token").await;
         port_handshake(&mut socket, 22).await;
-        output_frame(&mut socket, 2, OUTPUT, vec![1; MAX_WRITE]).await;
-        assert_eq!(read_frame(&mut socket).await.message_type, "acknowledge");
-        output_frame(&mut socket, 3, OUTPUT, vec![2; INPUT_CHUNK]).await;
-        assert_eq!(read_frame(&mut socket).await.message_type, "acknowledge");
+        // Fill the duplex stream and output queue, then send one more frame.
+        for i in 0..DOWNLOAD / INPUT_CHUNK {
+            output_frame(
+                &mut socket,
+                2 + i as i64,
+                OUTPUT,
+                vec![i as u8; INPUT_CHUNK],
+            )
+            .await;
+            assert_eq!(read_frame(&mut socket).await.message_type, "acknowledge");
+        }
         blocked.send(()).unwrap();
         let mut received = Vec::new();
         while received.len() < UPLOAD {
@@ -623,14 +631,56 @@ async fn ssh_port_drains_writes_while_ssh_reader_is_backpressured() {
         wait_for_close.await.unwrap();
         let mut output = Vec::new();
         stream.read_to_end(&mut output).await.unwrap();
-        assert_eq!(output[..MAX_WRITE], vec![1; MAX_WRITE]);
-        assert_eq!(output[MAX_WRITE..], vec![2; INPUT_CHUNK]);
+        assert_eq!(output.len(), DOWNLOAD);
+        for (i, chunk) in output.chunks(INPUT_CHUNK).enumerate() {
+            assert!(chunk.iter().all(|byte| *byte == i as u8), "frame {i}");
+        }
     })
     .await
     .expect("SSH writes stalled behind a full read buffer");
     server.await.unwrap();
     control.close().await.unwrap();
     assert_eq!(service.terminates.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn full_port_reorder_buffer_only_acknowledges_retained_frames() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = Arc::new(MockService::new(format!(
+        "ws://{}",
+        listener.local_addr().unwrap()
+    )));
+    let (operation, _pending) = PendingOperation::new();
+    let (opened, mut socket) = tokio::join!(
+        open_port_with_service(service, "i-test", "ssh-session-mgmt", None, &operation),
+        async {
+            let mut socket = accept(&listener, "start-token").await;
+            port_handshake(&mut socket, 22).await;
+            socket
+        }
+    );
+    let (mut stream, control) = opened.unwrap();
+    // Withhold sequence 2 until the reorder buffer is full.
+    let overflow = 3 + MAX_OUT_OF_ORDER as i64;
+    for seq in 3..overflow {
+        output_frame(&mut socket, seq, OUTPUT, vec![seq as u8]).await;
+        assert_eq!(read_frame(&mut socket).await.message_type, "acknowledge");
+    }
+    output_frame(&mut socket, overflow, OUTPUT, vec![overflow as u8]).await;
+    // A duplicate already in the buffer can be ACKed. The overflow frame cannot.
+    for seq in [3, 2, overflow, overflow, overflow + 1] {
+        output_frame(&mut socket, seq, OUTPUT, vec![seq as u8]).await;
+        let ack = read_frame(&mut socket).await;
+        let body: Value = serde_json::from_slice(&ack.payload).unwrap();
+        assert_eq!(body["AcknowledgedMessageSequenceNumber"], seq);
+    }
+    let mut data = vec![0; overflow as usize];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut data))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(data, (2..=overflow as u8 + 1).collect::<Vec<_>>());
+    control.close().await.unwrap();
 }
 
 #[tokio::test]
