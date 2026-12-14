@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use crate::error::{locked, AppError, AppResult};
-use crate::models::{Credential, Profile};
+use crate::models::{AwsSsmSshOptions, Credential, Profile};
 use crate::secret::cred_secret_key;
 use crate::ssh::client;
 use crate::state::{AppState, SessionKind, SessionOwner};
@@ -12,13 +12,108 @@ fn load_secrets(state: &AppState, c: &mut Credential) -> AppResult<()> {
     Ok(())
 }
 
-/// 经 profile_id 建立 SSH 连接（自动带堡垒机链）。
+#[derive(serde::Deserialize)]
+pub struct AwsSshTarget {
+    source_id: String,
+    region: String,
+    instance_id: String,
+    account_id: String,
+    #[serde(flatten)]
+    options: AwsSsmSshOptions,
+}
+
+impl AwsSshTarget {
+    /// The logical host is used for known_hosts and transfer identity only;
+    /// the SSM document selects the actual destination.
+    fn profile(&self) -> AppResult<Profile> {
+        super::aws_ssm::validate_target(&self.region, &self.instance_id, &self.account_id)?;
+        self.options.validate()?;
+        // Custom documents can choose an unknown fixed port. Keep their
+        // default endpoint distinct from an explicit port on the same document.
+        let scope = if self.options.port_number.is_none()
+            && self.options.document_name != AwsSsmSshOptions::STANDARD_DOCUMENT
+        {
+            "document-default"
+        } else {
+            "port"
+        };
+        let host = format!(
+            "{}.{}.{}.{}.{}.ssm",
+            self.instance_id, self.region, self.account_id, self.options.document_name, scope
+        );
+        let port = self.options.port_number.unwrap_or(22);
+        Ok(Profile {
+            id: format!("aws:{host}:{port}:{}", self.options.credential_id),
+            name: self.instance_id.clone(),
+            host,
+            port,
+            credential_id: self.options.credential_id.clone(),
+            bastion_profile_id: None,
+            init_command: None,
+            group_id: None,
+            terminal_encoding: Default::default(),
+            algorithms: Default::default(),
+        })
+    }
+
+    async fn connect(
+        self,
+        params: client::ConnectParams,
+        operation: &crate::resource::PendingOperation,
+    ) -> AppResult<(String, client::SessionHandle)> {
+        let (stream, cleanup) = crate::aws::ssm::open_port_stream(
+            params.app.state().aws_auth.clone(),
+            &self.source_id,
+            &self.region,
+            &self.instance_id,
+            &self.account_id,
+            &self.options.document_name,
+            self.options.port_number,
+            operation,
+        )
+        .await
+        .map_err(|error| match error {
+            AppError::Other(mut details)
+                if details.code == "aws_api_failed" && details.params["service"] == "ssm" =>
+            {
+                details.code = "aws_ssh_document_failed";
+                details.params["document"] = self.options.document_name.into();
+                AppError::Other(details)
+            }
+            other => other,
+        })?;
+        // The worker may be waiting for a host key or passphrase. Cancel its
+        // future when the owner closes the session or disconnects mid-invoke.
+        let (_guard, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let username = params.credential.username.clone();
+        let connect = client::run_blocking_ssh(move || async move {
+            tokio::select! {
+                _ = cancelled => Err(AppError::ssh("ssh_task_cancelled", json!({}))),
+                result = client::connect_with_stream(params, Some((stream, cleanup))) => result,
+            }
+        });
+        tokio::select! {
+            biased;
+            _ = operation.cancelled() => Err(AppError::ssh("ssh_task_cancelled", json!({}))),
+            result = connect => result.map(|r| (r.session_id, r.handle)).map_err(|error| match error.code() {
+                "ssh_auth_rejected" => AppError::ssh("aws_ssh_auth_rejected", json!({"username": username})),
+                _ => error,
+            }),
+        }
+    }
+}
+
+pub enum SshTarget {
+    Profile(String),
+    Aws(AwsSshTarget),
+}
+
 #[allow(clippy::too_many_arguments)] // Flat fields preserve the existing invoke wire contract.
 pub async fn ssh_connect(
     app: crate::emitter::Host,
     owner: crate::state::SessionOwner,
     state: &AppState,
-    profile_id: String,
+    target: SshTarget,
     // 前端 tab ID，用于发送连接日志
     log_session_id: Option<String>,
     cols: u32,
@@ -33,7 +128,10 @@ pub async fn ssh_connect(
         SessionKind::Ssh,
         owner.clone(),
     )?;
-    let profile = crate::db::profile::get(&state.db, &profile_id)?;
+    let profile = match &target {
+        SshTarget::Profile(id) => crate::db::profile::get(&state.db, id)?,
+        SshTarget::Aws(target) => target.profile()?,
+    };
     let mut credential =
         crate::db::credential::get(&state.db, &profile.credential_id).map_err(|e| match e {
             AppError::NotFound(_) => AppError::not_found("profile_cred_not_found", json!({})),
@@ -78,25 +176,35 @@ pub async fn ssh_connect(
 
     let known_hosts_path = crate::ssh::known_hosts::path_for(&state.data_dir);
     let init_command = profile.init_command.clone();
-    let result = client::run_blocking_ssh(move || async move {
-        client::connect(client::ConnectParams {
-            session_id,
-            profile,
-            credential,
-            bastion_chain: chain,
-            cols,
-            rows,
-            app: app,
-            owner,
-            recording_path,
-            log_session_id: effective_log_id,
-            prompt_session_id,
-            known_hosts_path,
-            timeout_secs,
-        })
-        .await
-    })
-    .await?;
+    let params = client::ConnectParams {
+        session_id,
+        profile,
+        credential,
+        bastion_chain: chain,
+        cols,
+        rows,
+        app,
+        owner,
+        recording_path,
+        log_session_id: effective_log_id,
+        prompt_session_id,
+        known_hosts_path,
+        timeout_secs,
+    };
+
+    if let SshTarget::Aws(target) = target {
+        let operation = reservation.pending_operation()?;
+        let open = target.connect(params, &operation).await;
+        return operation
+            .finish_open(open)
+            .await?
+            .activate(|id, handle| {
+                reservation.activate_returned(id, super::lifecycle::ReadySession::Ssh(handle))
+            })
+            .await;
+    }
+
+    let result = client::run_blocking_ssh(move || client::connect(params)).await?;
 
     // 执行初始命令（shell 已就绪，直接写入）
     if let Some(ref cmd) = init_command {
@@ -114,17 +222,23 @@ pub async fn ssh_connect(
     Ok(session_id)
 }
 
-pub async fn ssh_write(state: &AppState, session_id: String, data: Vec<u8>) -> AppResult<()> {
-    get_session(&state, &session_id)?.write(&data)
+pub async fn ssh_write(
+    owner: &SessionOwner,
+    state: &AppState,
+    session_id: String,
+    data: Vec<u8>,
+) -> AppResult<()> {
+    owned_session(owner, state, &session_id)?.write(&data)
 }
 
 pub async fn ssh_resize(
+    owner: &SessionOwner,
     state: &AppState,
     session_id: String,
     cols: u32,
     rows: u32,
 ) -> AppResult<()> {
-    get_session(&state, &session_id)?.resize(cols, rows)
+    owned_session(owner, state, &session_id)?.resize(cols, rows)
 }
 
 /// `tab_id` 只为未预留 session id 的旧客户端保留；新客户端的 prompt waiter
@@ -135,7 +249,13 @@ pub async fn ssh_disconnect(
     session_id: String,
     tab_id: Option<String>,
 ) -> AppResult<()> {
-    crate::commands::lifecycle::close_resource(&state, &session_id, SessionKind::Ssh, &owner)?;
+    crate::commands::lifecycle::close_resource_and_wait(
+        state,
+        &session_id,
+        SessionKind::Ssh,
+        &owner,
+    )
+    .await?;
 
     // New callers were cleaned with the resource above. `tab_id` is only a
     // compatibility fallback for clients that connected without pre-reserving.
@@ -264,9 +384,57 @@ fn remove_owned_waiter<T>(
     Ok(())
 }
 
-fn get_session(state: &AppState, session_id: &str) -> AppResult<client::SessionHandle> {
+fn owned_session(
+    owner: &SessionOwner,
+    state: &AppState,
+    session_id: &str,
+) -> AppResult<client::SessionHandle> {
+    let registry = locked(&state.lifecycle_sessions)?;
+    let record = registry
+        .get(session_id)
+        .ok_or_else(|| AppError::not_found("session_not_found", json!({})))?;
+    if &record.owner != owner {
+        return Err(AppError::config(
+            "session_owner_mismatch",
+            json!({"id":session_id}),
+        ));
+    }
     locked(&state.sessions)?
         .get(session_id)
         .cloned()
         .ok_or_else(|| AppError::not_found("session_not_found", json!({})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssm_host_identity_tracks_the_document_account_region_and_endpoint() {
+        let mut target: AwsSshTarget = serde_json::from_value(json!({
+            "source_id":uuid::Uuid::new_v4(), "instance_id":"i-0123456789abcdef0",
+            "region":"ap-northeast-1", "account_id":"123456789012",
+            "document_name":"ssh-session-mgmt", "credential_id":"ec2-key",
+        }))
+        .unwrap();
+        let identity = |target: &AwsSshTarget| {
+            let profile = target.profile().unwrap();
+            (profile.host, profile.port)
+        };
+        let fixed_port = identity(&target);
+        target.options.port_number = Some(22);
+        assert_ne!(identity(&target), fixed_port);
+        target.options.document_name = AwsSsmSshOptions::STANDARD_DOCUMENT.into();
+        let standard = identity(&target);
+        target.options.port_number = None;
+        assert_eq!(identity(&target), standard);
+        target.options.port_number = Some(2222);
+        assert_ne!(identity(&target), standard);
+        target.options.port_number = Some(22);
+        target.region = "us-east-1".into();
+        assert_ne!(identity(&target), standard);
+        target.region = "ap-northeast-1".into();
+        target.account_id = "210987654321".into();
+        assert_ne!(identity(&target), standard);
+    }
 }

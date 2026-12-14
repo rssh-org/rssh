@@ -7,7 +7,7 @@ import * as runtime from "../stores/runtime.svelte.ts";
 import { isMac } from "../stores/keymap.svelte.ts";
 import { setLocale, t } from "../i18n/index.svelte.ts";
 import { installInputTracking } from "../input.ts";
-import { toasts, dismiss } from "../stores/toast.svelte.ts";
+import { toast } from "../stores/toast.svelte.ts";
 
 const mocks = vi.hoisted(() => {
   const disposable = () => ({ dispose() {} });
@@ -89,6 +89,8 @@ async function settle() {
 }
 
 beforeEach(async () => {
+  vi.spyOn(toast, "error").mockImplementation(() => {});
+  vi.spyOn(toast, "success").mockImplementation(() => {});
   stopInputTracking = installInputTracking();
   mocks.Terminal.instances = [];
   rejectConnection = undefined;
@@ -142,7 +144,6 @@ afterEach(async () => {
   for (const tab of app.workspaceTabs()) app.closeTab(tab.id);
   await settle();
   document.body.innerHTML = "";
-  for (const item of toasts()) dismiss(item.id);
 });
 
 it("opens native AWS without a local PTY and routes input, output, errors, and close by session", async () => {
@@ -166,11 +167,26 @@ it("opens native AWS without a local PTY and routes input, output, errors, and c
   receive("ssm:data", btoa("/home/ssm-user\r\n"));
   await vi.waitFor(() => expect(terminal.output.textContent).toContain("/home/ssm-user"));
   receive("ssm:error", '__rssh_err__|{"code":"aws_ssm_connect_failed","params":{}}');
-  expect(toasts().some(item => item.message.startsWith("Could not connect to the SSM session"))).toBe(true);
+  expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/^Could not connect to the SSM session/));
   receive("ssm:close");
   await vi.waitFor(() => expect(app.terminalConnectionStatus(nativeId)).toBe("disconnected"));
   expect(mocks.invoke).toHaveBeenCalledWith("aws_ssm_close", { sessionId });
   expect(mocks.invoke.mock.calls.some(([command]) => command.startsWith("pty_"))).toBe(false);
+});
+
+it("opens SSH over SSM with the selected credential and uses SSH events and input", async () => {
+  const previous = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command, args) => command === "aws_ssh_connect" ? args.sessionId : previous(command, args));
+  const awsTarget = { source_id: "source", region: "us-east-1", instance_id: "i-0123",
+    account_id: "123456789012", credential_id: "cred", document_name: "ssh-session-mgmt" };
+  const id = "ssh:aws-instance";
+  app.addTab({ id, type: "ssh", label: "EC2", meta: { awsSshTarget: JSON.stringify(awsTarget) } });
+  await vi.waitFor(() => expect(app.terminalConnectionStatus(id)).toBe("connected"));
+  const sessionId = app.sessionIdForTab(id)!;
+  expect(mocks.invoke).toHaveBeenCalledWith("aws_ssh_connect", { target: awsTarget, logSessionId: id, cols: 80, rows: 24, sessionId });
+  expect(mocks.listen).toHaveBeenCalledWith(`ssh:host_key_prompt:${sessionId}`, expect.any(Function));
+  mocks.Terminal.instances[mocks.Terminal.instances.length - 1]!.input("pwd\r");
+  expect(mocks.invoke).toHaveBeenCalledWith("ssh_write", { sessionId, data: [112, 119, 100, 13] });
 });
 
 describe("native terminal selection handle context menus", () => {
@@ -223,7 +239,7 @@ describe("native terminal selection handle context menus", () => {
     const sessionId = app.sessionIdForTab(rootId)!;
     mocks.invoke.mockClear();
     host.dispatchEvent(new CustomEvent(`terminal:paste:${sessionId}`, { detail: { readClipboard: true } }));
-    await vi.waitFor(() => expect(toasts().some(item => item.message.includes("Clipboard access denied"))).toBe(true));
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("Clipboard access denied")));
     expect(mocks.invoke.mock.calls.some(([command]) => command === "ssh_write")).toBe(false);
   });
 
@@ -284,7 +300,7 @@ describe("native terminal selection handle context menus", () => {
     const sessionId = app.sessionIdForTab(rootId)!;
     mocks.invoke.mockClear();
     host.dispatchEvent(new CustomEvent(`terminal:paste:${sessionId}`, { detail: { error: "Access denied" } }));
-    expect(toasts().some(item => item.message === t("error.window_clipboard_failed", { op: "read", err: "Access denied" }))).toBe(true);
+    expect(toast.error).toHaveBeenCalledWith(t("error.window_clipboard_failed", { op: "read", err: "Access denied" }));
     expect(mocks.invoke).not.toHaveBeenCalled();
   });
 
@@ -321,7 +337,7 @@ describe("native terminal selection handle context menus", () => {
     })));
     expect(focus).toHaveBeenCalled();
     expect(target.querySelector(".ctx-menu")).toBeNull();
-    expect(toasts().some(item => item.message === t("report.added", { name: "Response timing", preview: "request response" }))).toBe(true);
+    expect(toast.success).toHaveBeenCalledWith(t("report.added", { name: "Response timing", preview: "request response" }));
   });
 
   it("opens snippets for the right-clicked terminal after a workspace shortcut", async () => {

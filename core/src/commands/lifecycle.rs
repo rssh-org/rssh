@@ -625,6 +625,7 @@ impl ReadySession {
 
     fn cleanup(&self) -> Option<CleanupHandle> {
         match self {
+            Self::Ssh(handle) => handle.tunnel_cleanup.clone(),
             Self::Ssm(handle) => Some(handle.cleanup()),
             #[cfg(any(windows, macos, linux, ohos))]
             Self::Serial(handle) => crate::terminal::serial::cleanup(handle),
@@ -1118,7 +1119,10 @@ pub async fn close_resource_and_wait(
     expected_owner: &SessionOwner,
 ) -> AppResult<()> {
     if expected_kind == SessionKind::Ssh {
-        return close_ssh_tree(state, session_id, expected_owner);
+        for cleanup in start_closing_ssh_tree(state, session_id, expected_owner)? {
+            cleanup.finish().await?;
+        }
+        return Ok(());
     }
     let (removed, cleanup) =
         take_closed_resource(state, session_id, expected_kind, expected_owner)?;
@@ -1178,13 +1182,12 @@ fn begin_resource_close(
                 )
             })?;
             handle.close_command_output();
-            match handle.cleanup() {
-                Some(cleanup) => Some(ResourceCleanup::ready(cleanup)),
-                None => {
-                    record.state = ResourceState::Closed;
-                    return Ok((Some(handle), None));
-                }
-            }
+            let cleanup = handle.cleanup().map(ResourceCleanup::ready);
+            record.state = match &cleanup {
+                Some(cleanup) => ResourceState::Closing(cleanup.clone()),
+                None => ResourceState::Closed,
+            };
+            return Ok((Some(handle), cleanup));
         }
         ResourceState::Closed => None,
     };
@@ -1200,9 +1203,17 @@ pub fn close_ssh_tree(
     session_id: &str,
     expected_owner: &SessionOwner,
 ) -> AppResult<()> {
+    start_closing_ssh_tree(state, session_id, expected_owner).map(drop)
+}
+
+fn start_closing_ssh_tree(
+    state: &AppState,
+    session_id: &str,
+    expected_owner: &SessionOwner,
+) -> AppResult<Vec<Arc<ResourceCleanup>>> {
     let mut registry = locked(&state.lifecycle_sessions)?;
     let Some(parent) = registry.get(session_id) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     if parent.kind != SessionKind::Ssh {
         return Err(AppError::config(
@@ -1243,11 +1254,11 @@ pub fn close_ssh_tree(
     }
     drop(registry);
     close_removed(removed);
-    for cleanup in cleanups {
+    for cleanup in &cleanups {
         cleanup.start();
     }
     close_waiters_for_resource(state, session_id, expected_owner)?;
-    Ok(())
+    Ok(cleanups)
 }
 
 fn remove_owned_resources(

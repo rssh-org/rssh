@@ -343,6 +343,7 @@ pub fn run_with(
             commands::aws::aws_signin_cancel,
             commands::aws::aws_signin_logout,
             commands::aws::aws_ssm_open,
+            commands::aws::aws_ssh_connect,
             commands::aws::aws_ssm_write,
             commands::aws::aws_ssm_resize,
             commands::aws::aws_ssm_close,

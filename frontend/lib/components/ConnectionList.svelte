@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { failedSessionCleanups, retrySessionCleanup } from "../stores/session-cleanup.svelte.ts";
   import { invoke } from "@tauri-apps/api/core";
   import * as app from "../stores/app.svelte.ts";
   import type {
@@ -11,7 +12,7 @@
     TelnetProfile,
   } from "../stores/app.svelte.ts";
   import { toast } from "../stores/toast.svelte.ts";
-  import { errMsg, t } from "../i18n/index.svelte.ts";
+  import { errCoded, errMsg, t } from "../i18n/index.svelte.ts";
   import { pickTextFile } from "../pick-file.ts";
   import { saveTextFile, fileStamp } from "../save-file.ts";
   import {
@@ -30,9 +31,10 @@
   let loading = $state(true);
   let deletingKey = $state<string | null>(null);
   let importing = $state(false);
-  let msg = $state("");
+  let importReport = $state("");
 
   let items = $derived(buildConnectionItems({ profiles, forwards, serialProfiles, telnetProfiles }));
+  let failedCleanups = $derived(failedSessionCleanups());
   let sections = $derived(groupConnectionItems(groups, items, t("profile.ungrouped")));
 
   onMount(refresh);
@@ -63,12 +65,6 @@
       .catch((e) => toast.error(errMsg(e)));
   }
 
-  // Partial import errors list each failure and need longer to read.
-  function clearMsgLater() {
-    const ttl = msg.includes("\n") ? 15000 : 4000;
-    setTimeout(() => (msg = ""), ttl);
-  }
-
   async function doExport() {
     try {
       const json = await invoke<string>("export_config");
@@ -76,30 +72,33 @@
         defaultName: `rssh-config-${fileStamp()}.json`,
         filters: [{ name: "JSON", extensions: ["json"] }],
       });
-      msg = path ? t("import_export.exported_to", { path }) : "";
-    } catch (e) { msg = `${t("toast.error.export")}: ${errMsg(e)}`; }
-    clearMsgLater();
+      if (path) toast.success(t("import_export.exported_to", { path }));
+    } catch (e) { toast.error(`${t("toast.error.export")}: ${errMsg(e)}`); }
   }
 
   async function doImport() {
     importing = true;
     try {
       const f = await pickTextFile({ accept: ".json,application/json" });
-      if (!f) {
-        msg = "";
-        return;
-      }
+      if (!f) return;
+      importReport = "";
       try {
         await invoke("import_config", { json: f.text });
-        msg = t("import_export.imported_from", { path: f.name });
+        toast.success(t("import_export.imported_from", { path: f.name }));
       } finally {
         // Partial imports can save entries before reporting an error.
         await refresh();
       }
-    } catch (e) { msg = `${t("toast.error.import")}: ${errMsg(e)}`; }
-    finally {
+    } catch (e) {
+      const failure = errCoded(e);
+      if (failure?.code === "import_partial_failed") {
+        importReport = errMsg(e);
+        toast.error(t("import_export.partial_failure_count", failure.params));
+      } else {
+        toast.error(`${t("toast.error.import")}: ${errMsg(e)}`);
+      }
+    } finally {
       importing = false;
-      clearMsgLater();
     }
   }
 
@@ -155,8 +154,25 @@
     </button>
   </div>
 
-  {#if msg}
-    <div class="toast" role="status">{msg}</div>
+  {#if failedCleanups.length}
+    <section aria-label={t("session.cleanup_pending")}>
+      <h2 class="group-head group-name">{t("session.cleanup_pending")}</h2>
+      {#each failedCleanups as failure (failure.sessionId)}
+        <div class="card item-row">
+          <div class="item-info">
+            <strong>{failure.label}</strong>
+            <div class="cleanup-error">{errMsg(failure.error)}</div>
+          </div>
+          <button type="button" class="btn btn-sm" onclick={() => void retrySessionCleanup(failure.sessionId)}>
+            {t("common.retry")}
+          </button>
+        </div>
+      {/each}
+    </section>
+  {/if}
+
+  {#if importReport}
+    <p class="import-report">{importReport}</p>
   {/if}
 
   {#if loading}
@@ -221,18 +237,8 @@
 
 <style>
   .page { padding: 24px; }
+  .import-report { white-space: pre-line; overflow-wrap: anywhere; color: var(--error); }
   .toolbar { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-bottom: 16px; }
-  .toast {
-    padding: 8px 14px;
-    margin-bottom: 16px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    border-radius: var(--radius-sm);
-    font-size: 12px;
-    font-weight: 500;
-    white-space: pre-line;
-    overflow-wrap: anywhere;
-  }
   .group-head {
     display: flex;
     align-items: center;
@@ -271,6 +277,8 @@
     font-weight: 700;
   }
   .item-info { min-width: 0; }
+  section .item-info { overflow-wrap: anywhere; }
+  .cleanup-error { color: var(--error); white-space: pre-line; }
   .item-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .item-name { overflow: hidden; font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
   .item-kind {

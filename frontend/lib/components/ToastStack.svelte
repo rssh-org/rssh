@@ -1,34 +1,14 @@
 <script lang="ts">
-    import { onMount } from "svelte";
-    import { toasts, dismiss } from "../stores/toast.svelte.ts";
-    import { sessionCleanupNotices, retrySessionCleanup, hiddenSessionCleanupCount, hideSessionCleanup, showSessionCleanupNotices, observeSessionCleanupStatus } from "../stores/session-cleanup.svelte.ts";
-    import { errMsg, t } from "../i18n/index.svelte.ts";
+    import { toasts } from "../stores/toast.svelte.ts";
 
-    onMount(observeSessionCleanupStatus);
+    // Toast 默认只显示文字并自动消失。按钮暂时只允许用于鸿蒙 USB 串口关闭失败后的重试。
+    // 现有重试入口在「设置 → 连接清单」。其他场景要在 toast 上加按钮，须先与项目负责人确认。
 </script>
 
-<div class="toast-stack">
-    {#each toasts() as item (item.id)}
-        <button class="toast toast-{item.kind} surface-raised" onclick={() => dismiss(item.id)}>
-            {item.message}
-        </button>
+<div class="toast-stack" role="status" aria-atomic="false" aria-relevant="additions">
+    {#each [...toasts()].reverse() as item (item.id)}
+        <div class="toast toast-{item.kind} surface-raised">{item.message}</div>
     {/each}
-    {#each sessionCleanupNotices() as item (item.sessionId)}
-        <div class="toast toast-error cleanup-notice surface-raised">
-            <div role="alert">
-                <strong>{t("session.cleanup_failed")}: {item.label}</strong>
-                <p>{errMsg(item.error)}</p>
-            </div>
-            <button class="btn" onclick={() => void retrySessionCleanup(item.sessionId)}>{t("common.retry")}</button>
-            <button class="btn btn-icon" aria-label={t("session.cleanup_hide")} title={t("session.cleanup_hide")}
-                onclick={() => hideSessionCleanup(item.sessionId)}>×</button>
-        </div>
-    {/each}
-    {#if hiddenSessionCleanupCount() > 0}
-        <button class="toast toast-error surface-raised" onclick={showSessionCleanupNotices}>
-            {t("session.cleanup_pending", { count: hiddenSessionCleanupCount() })}
-        </button>
-    {/if}
 </div>
 
 <style>
@@ -40,14 +20,13 @@
         display: flex;
         flex-direction: column;
         gap: 8px;
-        max-width: min(420px, calc(100vw - 32px));
+        max-width: min(420px, calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
         max-height: calc(100dvh - 32px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
-        overflow-y: auto;
+        overflow: hidden;
         pointer-events: none;
     }
     .toast {
         padding: calc(10px * var(--density)) calc(14px * var(--density));
-        border: none;
         border-radius: var(--radius-sm);
         background: var(--bg);
         box-shadow: var(--raised);
@@ -55,19 +34,17 @@
         font-family: inherit;
         font-size: 13px;
         text-align: left;
-        pointer-events: auto;
-        cursor: pointer;
         animation: slide-in 0.15s ease-out;
-        word-break: break-word;
+        overflow-wrap: anywhere;
+        white-space: pre-line;
         flex-shrink: 0;
     }
-    .cleanup-notice { display: flex; align-items: center; gap: 8px; cursor: default; }
-    .cleanup-notice > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-    .cleanup-notice p { margin: 4px 0 0; color: var(--text-sub); }
-    .cleanup-notice button { flex-shrink: 0; }
     .toast-error { border-left: 3px solid var(--error); }
     .toast-success { border-left: 3px solid var(--success); }
     .toast-info { border-left: 3px solid var(--accent); }
+    @media (prefers-reduced-motion: reduce) {
+        .toast { animation: none; }
+    }
     @keyframes slide-in {
         from { transform: translateX(16px); opacity: 0; }
         to { transform: translateX(0); opacity: 1; }

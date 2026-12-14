@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import ShellSettings from "./ShellSettings.svelte";
 import * as app from "../stores/app.svelte.ts";
-import { dismiss, toasts } from "../stores/toast.svelte.ts";
+import { toast } from "../stores/toast.svelte.ts";
 import { setLocale, t } from "../i18n/index.svelte.ts";
 
 const invokeMock = vi.hoisted(() => vi.fn());
@@ -52,7 +52,7 @@ beforeEach(async () => {
 afterEach(async () => {
   if (component) await unmount(component);
   component = undefined;
-  for (const item of [...toasts()]) dismiss(item.id);
+  vi.restoreAllMocks();
   document.body.innerHTML = "";
 });
 
@@ -91,14 +91,13 @@ describe("split Home setting", () => {
 
   it("restores the checked state and reports a failed save", async () => {
     const { toggle } = await renderSettings();
+    const errorToast = vi.spyOn(toast, "error").mockImplementation(() => {});
     savePreference = async () => { throw new Error("settings unavailable"); };
 
     toggle.click();
     await vi.waitFor(() => {
       flushSync();
-      expect(toasts()).toContainEqual(expect.objectContaining({
-        kind: "error", message: "settings unavailable",
-      }));
+      expect(errorToast).toHaveBeenCalledWith("settings unavailable");
       expect(toggle.disabled).toBe(false);
     });
 

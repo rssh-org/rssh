@@ -148,6 +148,7 @@ pub async fn discover(
     let DynamicDiscoveryConfig::AwsNative {
         region,
         only_ssm_available,
+        ..
     } = &source.config
     else {
         return Err(failure("aws_source_invalid"));
@@ -179,22 +180,18 @@ pub async fn discover(
     } else {
         None
     };
-    targets(
-        source,
-        region,
-        &credentials.account_id,
-        rows,
-        online.as_ref(),
-    )
+    targets(source, &credentials.account_id, rows, online.as_ref())
 }
 
 fn targets(
     source: &DynamicDiscoverySource,
-    region: &str,
     account_id: &str,
     rows: Vec<Reservation>,
     online: Option<&HashSet<String>>,
 ) -> AppResult<Vec<DynamicDiscoveredTarget>> {
+    let DynamicDiscoveryConfig::AwsNative { region, ssh, .. } = &source.config else {
+        return Err(failure("aws_source_invalid"));
+    };
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
     for reservation in rows {
@@ -240,9 +237,10 @@ fn targets(
                 sub: details.join(" · "),
                 connector_spec: ConnectorSpec::AwsNative {
                     source_id: source.id.clone(),
-                    region: region.into(),
+                    region: region.clone(),
                     instance_id: instance.instance_id,
                     account_id: account_id.into(),
+                    ssh: ssh.clone(),
                 },
             });
         }
@@ -264,6 +262,7 @@ mod tests {
             config: DynamicDiscoveryConfig::AwsNative {
                 region: "us-east-1".into(),
                 only_ssm_available: false,
+                ssh: None,
             },
         }
     }
@@ -287,7 +286,7 @@ mod tests {
         .await
         .unwrap();
         assert!(calls.lock().unwrap()[1].contains(&("NextToken".into(), "second&page".into())));
-        let targets = targets(&source(), "us-east-1", "123456789012", rows, None).unwrap();
+        let targets = targets(&source(), "123456789012", rows, None).unwrap();
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[0].name, "dev & staging");
         assert!(targets[1].sub.contains("stopped"));
@@ -297,6 +296,33 @@ mod tests {
     async fn repeated_page_token_fails_instead_of_looping_or_returning_partial_results() {
         let error=ec2_pages(|_|async {Ok("<DescribeInstancesResponse><nextToken>same</nextToken></DescribeInstancesResponse>".into())}).await.err().unwrap();
         assert_eq!(error.code(), "aws_pagination_invalid");
+    }
+
+    #[test]
+    fn aws_targets_inherit_only_explicit_ssh_defaults() {
+        let legacy = serde_json::to_value(source()).unwrap();
+        let mut configured = legacy.clone();
+        configured["ssh"] = json!({"credential_id":"cred1", "document_name":"ssh-session-mgmt"});
+        for value in [legacy, configured] {
+            let source: DynamicDiscoverySource = serde_json::from_value(value.clone()).unwrap();
+            let db = crate::db::Db::open_in_memory().unwrap();
+            crate::commands::discovery::save_dynamic_discovery_sources_to_db(&db, vec![source])
+                .unwrap();
+            let sources =
+                crate::commands::discovery::read_dynamic_discovery_sources_from_db(&db).unwrap();
+            let page: Ec2Page = quick_xml::de::from_str(PAGE).unwrap();
+            let rows = targets(
+                &sources[0],
+                "123456789012",
+                page.reservation_set.items,
+                None,
+            )
+            .unwrap();
+            for row in rows {
+                let connector = serde_json::to_value(row.connector_spec).unwrap();
+                assert_eq!(connector.get("ssh"), value.get("ssh"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -341,7 +367,6 @@ mod tests {
         let source = source();
         let rows = targets(
             &source,
-            "us-east-1",
             "123456789012",
             page.reservation_set.items,
             Some(&online),
@@ -358,15 +383,9 @@ mod tests {
     fn account_mismatch_never_creates_a_connector() {
         let page: Ec2Page = quick_xml::de::from_str(PAGE).unwrap();
         assert_eq!(
-            targets(
-                &source(),
-                "us-east-1",
-                "999999999999",
-                page.reservation_set.items,
-                None
-            )
-            .unwrap_err()
-            .code(),
+            targets(&source(), "999999999999", page.reservation_set.items, None)
+                .unwrap_err()
+                .code(),
             "aws_identity_mismatch"
         );
     }

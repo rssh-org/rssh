@@ -1,24 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
+import { errMsg, t } from "../i18n/index.svelte.ts";
 import { createSessionCleanupRegistry, type PendingSessionCleanup } from "../terminal/session-cleanup.ts";
+import { toast } from "./toast.svelte.ts";
 
 const STATUS_INTERVAL_MS = 5000;
 const STATUS_BATCH_SIZE = 256;
 let pending = $state<PendingSessionCleanup[]>([]);
-let acknowledged = $state<Record<string, string>>({});
 let observers = 0;
 let statusTimer: ReturnType<typeof setTimeout> | null = null;
 let statusPending = false;
 let statusGeneration = 0;
-const registry = createSessionCleanupRegistry(() => {
+const registry = createSessionCleanupRegistry((failure) => {
   pending = registry.pending();
-  const ids = new Set(pending.map(item => item.sessionId));
-  for (const id of Object.keys(acknowledged)) if (!ids.has(id)) delete acknowledged[id];
   scheduleStatusCheck();
+  if (failure) toast.error(t("session.cleanup_failed", { label: failure.label, error: errMsg(failure.error) }));
 });
-
-function errorKey(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 /** Each webview owns its cleanup ledger for the lifetime of its session owner. */
 export const sessionCleanupScope = registry.forScope;
@@ -27,24 +23,6 @@ export function failedSessionCleanups() {
   return pending.flatMap((item) => item.status.kind === "failed"
     ? [{ sessionId: item.sessionId, label: item.label, error: item.status.error }]
     : []);
-}
-
-export function sessionCleanupNotices() {
-  return failedSessionCleanups().filter(item => acknowledged[item.sessionId] !== errorKey(item.error));
-}
-
-export function hiddenSessionCleanupCount(): number {
-  return failedSessionCleanups().length - sessionCleanupNotices().length;
-}
-
-/** Acknowledging a notice never releases ownership or removes its retry action. */
-export function hideSessionCleanup(sessionId: string): void {
-  const item = failedSessionCleanups().find(item => item.sessionId === sessionId);
-  if (item) acknowledged[sessionId] = errorKey(item.error);
-}
-
-export function showSessionCleanupNotices(): void {
-  acknowledged = {};
 }
 
 function clearStatusTimer(): void {
@@ -92,7 +70,7 @@ async function checkClosedSessions(): Promise<void> {
   }
 }
 
-/** Observe only while the window's notice UI is mounted; no failed entry expires. */
+/** Each window checks only its own sessions until the backend confirms closure. */
 export function observeSessionCleanupStatus(): () => void {
   observers += 1;
   scheduleStatusCheck();
@@ -112,6 +90,6 @@ export async function retrySessionCleanup(sessionId: string): Promise<void> {
   try {
     await registry.retry(sessionId);
   } catch {
-    // The ledger retains the new error and the persistent retry control.
+    // The registry already reported the failure and retained it for retry.
   }
 }

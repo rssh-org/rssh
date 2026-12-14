@@ -145,16 +145,21 @@ export interface TelnetProfile {
   group_id: string | null;
 }
 export type DynamicPlatform = "docker" | "k8s" | "aws_ssm" | "aws_native";
+export interface AwsSsmSshOptions {
+  credential_id: string;
+  document_name: string;
+  port_number?: number | null;
+}
 export type ConnectorSpec =
   | { type: "docker_exec"; context: string; container_id: string; container_name: string; shell: string }
   | { type: "kubectl_exec"; context: string; namespace: string; pod: string; container: string | null; shell: string }
   | { type: "aws_ssm"; profile: string; region: string; instance_id: string; account_id: string }
-  | { type: "aws_native"; source_id: string; region: string; instance_id: string; account_id: string };
+  | { type: "aws_native"; source_id: string; region: string; instance_id: string; account_id: string; ssh?: AwsSsmSshOptions | null };
 export type DynamicDiscoverySource =
   | { id: string; name: string; enabled: boolean; platform: "docker"; context: string; shell: string }
   | { id: string; name: string; enabled: boolean; platform: "k8s"; context: string; namespace: string | null; shell: string }
   | { id: string; name: string; enabled: boolean; platform: "aws_ssm"; profile: string; region: string; only_ssm_available: boolean }
-  | { id: string; name: string; enabled: boolean; platform: "aws_native"; region: string; only_ssm_available: boolean };
+  | { id: string; name: string; enabled: boolean; platform: "aws_native"; region: string; only_ssm_available: boolean; ssh?: AwsSsmSshOptions | null };
 export interface DynamicDiscoveryContext {
   platform: DynamicPlatform;
   name: string;
@@ -574,6 +579,7 @@ function recordRecentHomeItem(tab: Tab): void {
 
 function homeItemIdForTab(tab: Tab): string | null {
   const meta = tab.meta;
+  if (meta?.sourceId && meta.dynamicTargetId) return `dynamic:${meta.sourceId}:${meta.dynamicTargetId}`;
   switch (tab.type) {
     case "ssh":
       return meta?.profileId ? `ssh:${meta.profileId}` : null;
@@ -587,9 +593,6 @@ function homeItemIdForTab(tab: Tab): string | null {
     case "kubectl_exec":
     case "aws_ssm":
     case "aws_native":
-      return meta?.sourceId && meta.dynamicTargetId
-        ? `dynamic:${meta.sourceId}:${meta.dynamicTargetId}`
-        : null;
     case "home":
     case "local":
     case "edit":
@@ -985,19 +988,27 @@ export function connectTelnetProfile(tp: TelnetProfile, targetPaneId?: string) {
   }, targetPaneId);
 }
 
-export function connectDynamicTarget(target: DynamicDiscoveredTarget, targetPaneId?: string) {
+export function connectDynamicTarget(target: DynamicDiscoveredTarget, targetPaneId?: string, sshOverride?: AwsSsmSshOptions | null) {
   const spec = target.connector_spec;
-  const tabType = connectorTabType(spec);
+  const ssh = spec.type === "aws_native" ? (sshOverride === undefined ? spec.ssh : sshOverride) : null;
+  const tabType = ssh ? "ssh" : connectorTabType(spec);
+  const meta: Record<string, string> = {
+    dynamicTargetId: target.id, sourceId: target.source_id, sourceName: target.source_name,
+  };
+  if (spec.type === "aws_native" && ssh) {
+    meta.awsSshTarget = JSON.stringify({
+      source_id: spec.source_id, region: spec.region, instance_id: spec.instance_id,
+      account_id: spec.account_id, ...ssh,
+    });
+    meta.host = spec.instance_id;
+  } else {
+    meta.connectorSpec = JSON.stringify(spec);
+  }
   openTab({
     id: `${tabType}:${crypto.randomUUID()}`,
     type: tabType,
     label: target.name,
-    meta: {
-      connectorSpec: JSON.stringify(spec),
-      dynamicTargetId: target.id,
-      sourceId: target.source_id,
-      sourceName: target.source_name,
-    },
+    meta,
   }, targetPaneId);
 }
 

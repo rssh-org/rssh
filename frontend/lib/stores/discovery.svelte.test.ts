@@ -489,6 +489,19 @@ describe("dynamic discovery refresh", () => {
     expect(discovery.targets()).toEqual([{ id: "kept" }]);
   });
 
+  it("keeps instance cards with equivalent SSH defaults and invalidates a changed credential", async () => {
+    const native: DynamicDiscoverySource = { id: "native", name: "AWS", enabled: true,
+      platform: "aws_native", region: "us-east-1", only_ssm_available: false,
+      ssh: { credential_id: "key1", document_name: "ssh-session-mgmt" } };
+    invokeMock.mockResolvedValueOnce({ targets: [{ id: "cached", source_id: native.id }], errors: [] });
+    await discovery.refresh();
+    const saved = { ...native, ssh: { document_name: "ssh-session-mgmt", credential_id: "key1" } };
+    discovery.sourcesChanged([native], [saved]);
+    expect(discovery.targets()).toHaveLength(1);
+    discovery.sourcesChanged([saved], [{ ...saved, ssh: { ...saved.ssh, credential_id: "key2" } }]);
+    expect(discovery.targets()).toHaveLength(0);
+  });
+
   it("does not start a queued manual refresh after application teardown", async () => {
     let finish!: (value: typeof snapshot) => void;
     invokeMock.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));

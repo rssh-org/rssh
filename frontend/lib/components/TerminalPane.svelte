@@ -1323,19 +1323,18 @@
             }
         } else {
             try {
-                // GUI 路径下 meta.profileId 永远非空（所有 ssh tab 入口——HomeScreen /
-                // osc handler / AppShell.connectPinned 都从 profile 出发）。直连参数
-                // （host/username/auth_type/secret）的后端 stub 早已是 dead code，
-                // 跟前端 invoke 一起收紧。
-                const opened = await reservedSessionAttempt.open((reservedId) =>
-                    invoke<string>("ssh_connect", {
-                        profileId: meta.profileId,
+                const opened = await reservedSessionAttempt.open((reservedId) => {
+                    const args = {
                         logSessionId: tabId,
                         sessionId: reservedId,
                         cols: terminal.cols,
                         rows: terminal.rows,
-                    }),
-                );
+                    };
+                    if (meta.awsSshTarget) {
+                        return invoke<string>("aws_ssh_connect", { ...args, target: JSON.parse(meta.awsSshTarget) });
+                    }
+                    return invoke<string>("ssh_connect", { ...args, profileId: meta.profileId });
+                });
                 if (opened.kind === "cancelled") return false;
                 sessionId = opened.sessionId;
                 if (!isCurrent()) {

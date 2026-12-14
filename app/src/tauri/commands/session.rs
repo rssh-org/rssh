@@ -5,21 +5,36 @@ use tauri::State;
 
 #[tauri::command]
 pub async fn ssh_write(
+    window: tauri::Window,
     state: State<'_, Arc<AppState>>,
     session_id: String,
     data: Vec<u8>,
 ) -> AppResult<()> {
-    rssh_core::commands::session::ssh_write(state.inner().as_ref(), session_id, data).await
+    rssh_core::commands::session::ssh_write(
+        &rssh_core::state::SessionOwner::Window(window.label().into()),
+        state.inner(),
+        session_id,
+        data,
+    )
+    .await
 }
 
 #[tauri::command]
 pub async fn ssh_resize(
+    window: tauri::Window,
     state: State<'_, Arc<AppState>>,
     session_id: String,
     cols: u32,
     rows: u32,
 ) -> AppResult<()> {
-    rssh_core::commands::session::ssh_resize(state.inner().as_ref(), session_id, cols, rows).await
+    rssh_core::commands::session::ssh_resize(
+        &rssh_core::state::SessionOwner::Window(window.label().into()),
+        state.inner(),
+        session_id,
+        cols,
+        rows,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -144,7 +159,7 @@ pub async fn ssh_connect(
         crate::tauri_host::host(app),
         rssh_core::state::SessionOwner::Window(window.label().to_owned()),
         state.inner().as_ref(),
-        profile_id,
+        rssh_core::commands::session::SshTarget::Profile(profile_id),
         log_session_id,
         cols,
         rows,

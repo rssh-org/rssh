@@ -1,4 +1,4 @@
-//! Native Session Manager shell transport. AWS APIs create the session; the
+//! Native Session Manager shell and SSH port transports. AWS APIs create the session; the
 //! signed WebSocket carries the Session Manager protocol, not a local PTY.
 
 mod codec;
@@ -6,13 +6,14 @@ mod crypto;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
@@ -39,6 +40,7 @@ const MAX_OUT_OF_ORDER: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(90);
+const REMOTE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(90);
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(60);
 const RETRANSMIT_AFTER: Duration = Duration::from_secs(2);
@@ -118,7 +120,11 @@ struct DataKey {
 /// remote cleanup can be exercised against an actual local WebSocket server.
 #[async_trait::async_trait]
 trait Service: Send + Sync {
-    async fn start(&self, target: &str) -> AppResult<SessionInfo>;
+    async fn start(
+        &self,
+        request: Value,
+        cancelled: watch::Receiver<bool>,
+    ) -> AppResult<SessionInfo>;
     async fn resume(&self, previous: &SessionInfo) -> AppResult<SessionInfo>;
     async fn terminate(&self, id: &str) -> AppResult<()>;
     async fn data_key(
@@ -172,6 +178,18 @@ impl CredentialLease {
 }
 
 impl AwsService {
+    fn new(auth: Arc<AwsAuth>, source_id: &str, region: &str, account_id: &str) -> Self {
+        Self {
+            auth,
+            source_id: source_id.to_owned(),
+            region: region.to_owned(),
+            credentials: CredentialLease {
+                account_id: account_id.to_owned(),
+                cached: Mutex::new(None),
+            },
+        }
+    }
+
     async fn credentials(&self) -> AppResult<AwsCredentials> {
         let credentials = self.auth.credentials(&self.source_id).await?;
         self.credentials.remember(credentials)
@@ -195,12 +213,24 @@ fn data_key_request(key: &str, session: &str, target: &str, challenge: Option<&s
 
 #[async_trait::async_trait]
 impl Service for AwsService {
-    async fn start(&self, target: &str) -> AppResult<SessionInfo> {
-        // Omit DocumentName to honor this account's Session Manager preferences,
-        // including RunAs, logging and required KMS encryption.
-        let response = self
-            .request("AmazonSSM.StartSession", json!({"Target": target}))
-            .await?;
+    async fn start(
+        &self,
+        request: Value,
+        mut cancelled: watch::Receiver<bool>,
+    ) -> AppResult<SessionInfo> {
+        let credentials = tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|closed| *closed) => return Err(error("aws_ssm_open_cancelled")),
+            result = self.credentials() => result?,
+        };
+        let response = api::json_request(
+            &credentials,
+            &self.region,
+            "ssm",
+            "AmazonSSM.StartSession",
+            &request,
+        )
+        .await?;
         SessionInfo::from_response(response, None)
     }
 
@@ -319,9 +349,6 @@ enum Input {
 struct Control {
     cancel: watch::Sender<bool>,
     done: watch::Receiver<bool>,
-    remote_id: Mutex<Option<String>>,
-    terminated: tokio::sync::Mutex<bool>,
-    service: Arc<dyn Service>,
 }
 
 impl Cleanup for Control {
@@ -334,15 +361,6 @@ impl Cleanup for Control {
                     break;
                 }
             }
-            let mut terminated = self.terminated.lock().await;
-            if *terminated {
-                return Ok(());
-            }
-            let remote_id = locked(&self.remote_id)?.clone();
-            if let Some(id) = remote_id {
-                self.service.terminate(&id).await?;
-            }
-            *terminated = true;
             Ok(())
         })
     }
@@ -419,16 +437,9 @@ pub async fn open_resource(
     sink: SsmSink,
     operation: PendingOperation,
 ) -> AppResult<OpenedResource<SsmHandle>> {
-    let service = Arc::new(AwsService {
-        auth,
-        source_id: source_id.clone(),
-        region: region.clone(),
-        credentials: CredentialLease {
-            account_id: account_id.clone(),
-            cached: Mutex::new(None),
-        },
-    });
+    let service = Arc::new(AwsService::new(auth, &source_id, &region, &account_id));
     let connector = ConnectorSpec::AwsNative {
+        ssh: None,
         source_id,
         region,
         instance_id,
@@ -464,18 +475,6 @@ async fn open_with_service(
     };
     let (input, commands) = mpsc::channel(32);
     let (output, _) = broadcast::channel(128);
-    let (cancel, cancelled) = watch::channel(false);
-    let (finished, done) = watch::channel(false);
-    let control = Arc::new(Control {
-        cancel,
-        done,
-        remote_id: Mutex::new(None),
-        terminated: tokio::sync::Mutex::new(false),
-        service,
-    });
-    // This precedes spawning or StartSession. Dropping the opening future
-    // leaves the registry owning the actor and its eventual AWS session ID.
-    operation.retain_cleanup(CleanupHandle::new(control.clone()))?;
     let capture = OutputTap::default();
     let reader_capture = capture.clone();
     let sink: SsmSink = Arc::new(move |id, event| match event {
@@ -486,59 +485,265 @@ async fn open_with_service(
         }
         SsmOut::Error(_) => sink(id, event),
     });
-    let handle = SsmHandle {
-        capture,
-        control: control.clone(),
-        input,
+    let channel = SessionChannel::Shell {
+        id: id.clone(),
+        input: commands,
         output: output.clone(),
-        connector: Arc::new(connector),
-        target_key: target_key.into(),
+        sink,
+        cols,
+        rows,
     };
+    let result = start_actor(service, target, channel, &operation)
+        .await
+        .map(|control| {
+            let handle = SsmHandle {
+                capture,
+                control,
+                input,
+                output,
+                connector: Arc::new(connector),
+                target_key: target_key.into(),
+            };
+            (id, handle)
+        });
+    operation.finish_open(result).await
+}
+
+/// Open the AWS stdio port tunnel used by an SSH client. The caller owns the
+/// SSH lifecycle reservation; it must transfer this cleanup to the ready SSH
+/// handle on activation. It is already retained for failed or cancelled opens.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_port_stream(
+    auth: Arc<AwsAuth>,
+    source_id: &str,
+    region: &str,
+    instance_id: &str,
+    account_id: &str,
+    document_name: &str,
+    port_number: Option<u16>,
+    operation: &PendingOperation,
+) -> AppResult<(DuplexStream, CleanupHandle)> {
+    let service = Arc::new(AwsService::new(auth, source_id, region, account_id));
+    let (stream, control) =
+        open_port_with_service(service, instance_id, document_name, port_number, operation).await?;
+    Ok((stream, CleanupHandle::new(control)))
+}
+
+async fn open_port_with_service(
+    service: Arc<dyn Service>,
+    target: &str,
+    document_name: &str,
+    port_number: Option<u16>,
+    operation: &PendingOperation,
+) -> AppResult<(DuplexStream, Arc<Control>)> {
+    let (client, stream) = tokio::io::duplex(MAX_WRITE);
+    let (reader, writer) = tokio::io::split(stream);
+    let channel = SessionChannel::Port {
+        document: document_name.to_owned(),
+        port: port_number,
+        reader,
+        writer,
+        buffer: vec![0; INPUT_CHUNK],
+        output: VecDeque::new(),
+    };
+    let control = start_actor(service, target.to_owned(), channel, operation).await?;
+    Ok((client, control))
+}
+
+enum SessionChannel {
+    Shell {
+        id: String,
+        cols: u16,
+        rows: u16,
+        input: mpsc::Receiver<Input>,
+        output: broadcast::Sender<Vec<u8>>,
+        sink: SsmSink,
+    },
+    Port {
+        document: String,
+        port: Option<u16>,
+        reader: tokio::io::ReadHalf<DuplexStream>,
+        writer: tokio::io::WriteHalf<DuplexStream>,
+        buffer: Vec<u8>,
+        output: VecDeque<u8>,
+    },
+}
+
+impl SessionChannel {
+    fn start_request(&self, target: &str) -> Value {
+        // Omitting DocumentName preserves the account's default shell preferences.
+        let mut request = json!({"Target":target});
+        if let Self::Port { document, port, .. } = self {
+            request["DocumentName"] = json!(document);
+            // A custom document may hard-code a port and declare no parameters.
+            if let Some(port) = port {
+                request["Parameters"] = json!({"portNumber":[port.to_string()]});
+            }
+        }
+        request
+    }
+
+    fn supports(&self, parameters: &Value) -> bool {
+        let kind = parameters["SessionType"].as_str();
+        match self {
+            Self::Shell { .. } => matches!(
+                kind,
+                Some("Standard_Stream" | "InteractiveCommands" | "NonInteractiveCommands")
+            ),
+            // AWS-StartSSHSession uses stdio forwarding. LocalPortForwarding
+            // negotiates a different, multiplexed wire protocol.
+            Self::Port { .. } => {
+                kind == Some("Port")
+                    && parameters["Properties"]["type"].as_str() != Some("LocalPortForwarding")
+            }
+        }
+    }
+
+    async fn pump(&mut self, protocol: &mut Protocol, can_read: bool) -> AppResult<ChannelStep> {
+        let command = match self {
+            Self::Shell { input, .. } => input.recv().await,
+            Self::Port {
+                reader,
+                writer,
+                buffer,
+                output,
+                ..
+            } => tokio::select! {
+                // russh can be flushing its own packets before it polls reads.
+                // Keep draining that direction even if its receive buffer is full.
+                result = writer.write_buf(output), if !output.is_empty() => {
+                    result.map_err(|_| error("aws_ssm_closed"))?;
+                    return Ok(ChannelStep::Continue);
+                }
+                result = reader.read(buffer), if can_read => {
+                    let n = result.map_err(|_| error("aws_ssm_closed"))?;
+                    (n > 0).then(|| Input::Write(buffer[..n].to_vec()))
+                }
+            },
+        };
+        match command {
+            Some(Input::Write(bytes)) => {
+                for chunk in bytes.chunks(INPUT_CHUNK) {
+                    protocol.queue(OUTPUT, chunk.to_vec())?;
+                }
+            }
+            Some(Input::Resize(cols, rows)) => protocol.queue(
+                SIZE,
+                serde_json::to_vec(&json!({"cols":cols,"rows":rows})).unwrap(),
+            )?,
+            None => return Ok(ChannelStep::Close),
+        }
+        Ok(ChannelStep::Continue)
+    }
+
+    fn write(&mut self, data: Vec<u8>) {
+        match self {
+            Self::Shell {
+                id, sink, output, ..
+            } => {
+                let _ = output.send(data.clone());
+                sink(id, SsmOut::Data(data));
+            }
+            Self::Port { output, .. } => output.extend(data),
+        }
+    }
+}
+
+async fn start_actor(
+    service: Arc<dyn Service>,
+    target: String,
+    mut channel: SessionChannel,
+    operation: &PendingOperation,
+) -> AppResult<Arc<Control>> {
+    let (cancel, mut cancelled) = watch::channel(false);
+    let (finished, done) = watch::channel(false);
+    let control = Arc::new(Control { cancel, done });
+    // Register before dispatch so a dropped opener can still cancel the transport.
+    operation.retain_cleanup(CleanupHandle::new(control.clone()))?;
     let (ready, readiness) = oneshot::channel();
-    let actor_id = id.clone();
-    tokio::spawn(async move {
+    let actor = async move {
         let mut exit = ActorExit {
             finished,
-            sink: sink.clone(),
-            id: actor_id.clone(),
+            shell: match &channel {
+                SessionChannel::Shell { id, sink, .. } => Some((id.clone(), sink.clone())),
+                SessionChannel::Port { .. } => None,
+            },
             emit_close: false,
         };
         let mut ready = Some(ready);
-        let result = run_actor(
-            &control, &actor_id, &target, cols, rows, commands, cancelled, output, &sink,
-            &mut ready,
-        )
-        .await;
-        // An unsuccessful opener reports its original error through readiness.
-        // A close event here would cancel the registry's PendingOperation first
-        // and turn a useful auth/protocol failure into "open cancelled".
+        let mut pending_start = None;
+        let mut terminate_id = None;
+        let cancel_before_dispatch = cancelled.clone();
+        let result = tokio::select! {
+            biased;
+            _ = cancelled.changed() => Ok(()),
+            result = async {
+                // Keep an already dispatched StartSession future if cancellation
+                // wins, so its late session ID can still be terminated.
+                let request = channel.start_request(&target);
+                let response = pending_start.insert(service.start(request, cancel_before_dispatch)).await;
+                pending_start = None;
+                let info = response?;
+                terminate_id = Some(info.id.clone());
+                run_actor(service.as_ref(), &target, info, &mut channel, &mut ready, &mut terminate_id).await
+            } => result,
+        };
         exit.emit_close = ready.is_none();
         if let Some(ready) = ready.take() {
             let _ = ready.send(result.clone().and_then(|_| Err(error("aws_ssm_closed"))));
         }
         if let Err(error) = result {
-            if !*control.cancel.borrow() {
-                sink(&actor_id, SsmOut::Error(error));
+            if !*cancelled.borrow() {
+                if let Some((id, sink)) = &exit.shell {
+                    sink(id, SsmOut::Error(error));
+                }
             }
         }
-    });
-    let result = tokio::select! {
+
+        // Closing the local session releases the port/shell and its UI owner.
+        // Only the AWS request may outlive this point.
+        drop(channel);
+        drop(exit);
+        if let Some(start) = pending_start {
+            match tokio::time::timeout(OPEN_TIMEOUT, start).await {
+                Ok(Ok(info)) => terminate_id = Some(info.id),
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    log::warn!("SSM StartSession response timed out after local close");
+                    return;
+                }
+            }
+        }
+        if let Some(id) = terminate_id {
+            match tokio::time::timeout(REMOTE_CLEANUP_TIMEOUT, service.terminate(&id)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::warn!(
+                    "SSM remote termination failed after local close: {}",
+                    error.code()
+                ),
+                Err(_) => log::warn!("SSM remote termination timed out after local close"),
+            }
+        }
+    };
+    let open = async {
+        tokio::spawn(actor);
+        readiness.await
+    };
+    tokio::select! {
         biased;
         _ = operation.cancelled() => Err(error("aws_ssm_open_cancelled")),
-        result = tokio::time::timeout(OPEN_TIMEOUT, readiness) => match result {
-            Ok(Ok(Ok(()))) => Ok((id, handle)),
+        result = tokio::time::timeout(OPEN_TIMEOUT, open) => match result {
+            Ok(Ok(Ok(()))) => Ok(control),
             Ok(Ok(Err(error))) => Err(error),
             Ok(Err(_)) => Err(error("aws_ssm_closed")),
             Err(_) => Err(error("aws_ssm_open_timeout")),
         }
-    };
-    operation.finish_open(result).await
+    }
 }
 
 struct ActorExit {
     finished: watch::Sender<bool>,
-    sink: SsmSink,
-    id: String,
+    shell: Option<(String, SsmSink)>,
     emit_close: bool,
 }
 
@@ -546,7 +751,9 @@ impl Drop for ActorExit {
     fn drop(&mut self) {
         self.finished.send_replace(true);
         if self.emit_close {
-            (self.sink)(&self.id, SsmOut::Close);
+            if let Some((id, sink)) = &self.shell {
+                sink(id, SsmOut::Close);
+            }
         }
     }
 }
@@ -598,6 +805,17 @@ struct Protocol {
 impl Protocol {
     fn queued_bytes(&self) -> usize {
         self.outgoing.values().map(|m| m.bytes.len()).sum()
+    }
+
+    fn reorder_buffer_full(&self, additional: usize) -> bool {
+        self.incoming.len() >= MAX_OUT_OF_ORDER
+            || self
+                .incoming
+                .values()
+                .map(|f| f.payload.len())
+                .sum::<usize>()
+                + additional
+                > MAX_QUEUED_BYTES
     }
 
     fn queue(&mut self, payload_type: u32, mut payload: Vec<u8>) -> AppResult<()> {
@@ -707,31 +925,16 @@ async fn connect(service: &dyn Service, info: &SessionInfo, client_id: &str) -> 
     Ok(socket)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_actor(
-    control: &Control,
-    id: &str,
+    service: &dyn Service,
     target: &str,
-    cols: u16,
-    rows: u16,
-    mut input: mpsc::Receiver<Input>,
-    mut cancelled: watch::Receiver<bool>,
-    output: broadcast::Sender<Vec<u8>>,
-    sink: &SsmSink,
+    mut info: SessionInfo,
+    channel: &mut SessionChannel,
     ready: &mut Option<oneshot::Sender<AppResult<()>>>,
+    terminate_id: &mut Option<String>,
 ) -> AppResult<()> {
-    // Deliberately do not cancel an in-flight StartSession request: its response
-    // is needed to terminate a session created after the UI was cancelled.
-    let mut info = control.service.start(target).await?;
-    *locked(&control.remote_id)? = Some(info.id.clone());
-    if *cancelled.borrow() {
-        return Ok(());
-    }
     let client_id = uuid::Uuid::new_v4().to_string();
-    let mut socket = tokio::select! {
-        _ = cancelled.changed() => return Ok(()),
-        result = connect(control.service.as_ref(), &info, &client_id) => result?,
-    };
+    let mut socket = connect(service, &info, &client_id).await?;
     let mut protocol = Protocol::default();
     let mut retries = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -739,22 +942,24 @@ async fn run_actor(
     let opened = Instant::now();
     let mut received = Instant::now();
     let mut pinged = Instant::now();
-    let mut initial_size_queued = false;
+    let mut initial_size = match channel {
+        SessionChannel::Shell { cols, rows, .. } => Some(((*cols).max(1), (*rows).max(1))),
+        SessionChannel::Port { .. } => None,
+    };
     loop {
-        if *cancelled.borrow() {
-            break;
-        }
         let mut peer_responded = false;
+        let can_read = protocol.handshake_complete
+            && protocol.queued_bytes() < MAX_QUEUED_BYTES - MAX_WRITE - 8192;
+        let pending_output =
+            matches!(channel, SessionChannel::Port { output, .. } if !output.is_empty());
         // Fair polling keeps a continuously ready output stream from starving
-        // terminal input and retransmission timers. Cancellation is checked
-        // before each iteration as well as while waiting below.
+        // terminal input and retransmission timers.
         let mut result: AppResult<ChannelStep> = tokio::select! {
-            _ = cancelled.changed() => break,
             message = socket.next() => match message {
                 Some(Ok(Message::Binary(bytes))) => {
                     received = Instant::now();
                     peer_responded = true;
-                    process_frame(&mut protocol, &mut socket, &bytes, control.service.as_ref(), &info.id, target, id, sink, &output).await
+                    process_frame(&mut protocol, &mut socket, &bytes, &info.id, channel).await
                 },
                 Some(Ok(Message::Ping(bytes))) => { received = Instant::now(); peer_responded = true; send(&mut socket, Message::Pong(bytes)).await.map(|_| ChannelStep::Continue) },
                 Some(Ok(Message::Pong(_))) => { received = Instant::now(); peer_responded = true; Ok(ChannelStep::Continue) },
@@ -763,21 +968,12 @@ async fn run_actor(
                     // opcode. The protocol remains the same binary envelope.
                     received = Instant::now();
                     peer_responded = true;
-                    process_frame(&mut protocol, &mut socket, bytes.as_bytes(), control.service.as_ref(), &info.id, target, id, sink, &output).await
+                    process_frame(&mut protocol, &mut socket, bytes.as_bytes(), &info.id, channel).await
                 },
                 Some(Ok(Message::Frame(_))) => Ok(ChannelStep::Continue),
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => Err(error("aws_ssm_connect_failed")),
             },
-            command = input.recv(), if protocol.handshake_complete && protocol.queued_bytes() < MAX_QUEUED_BYTES - MAX_WRITE - 8192 => {
-                match command {
-                    Some(Input::Write(bytes)) => {
-                        for chunk in bytes.chunks(INPUT_CHUNK) { protocol.queue(OUTPUT, chunk.to_vec())?; }
-                    },
-                    Some(Input::Resize(cols, rows)) => protocol.queue(SIZE, serde_json::to_vec(&json!({"cols":cols,"rows":rows})).unwrap())?,
-                    None => break,
-                }
-                Ok(ChannelStep::Continue)
-            },
+            step = channel.pump(&mut protocol, can_read), if can_read || pending_output => step,
             _ = tick.tick() => {
                 if !protocol.handshake_complete && opened.elapsed() >= HANDSHAKE_TIMEOUT {
                     return Err(error("aws_ssm_open_timeout"));
@@ -795,12 +991,14 @@ async fn run_actor(
             retries = 0;
         }
         if matches!(result, Ok(ChannelStep::Continue)) {
-            if protocol.handshake_complete && !initial_size_queued {
-                protocol.queue(
-                    SIZE,
-                    serde_json::to_vec(&json!({"cols":cols.max(1),"rows":rows.max(1)})).unwrap(),
-                )?;
-                initial_size_queued = true;
+            deliver_pending(&mut protocol, service, &info.id, target, channel).await?;
+            if protocol.handshake_complete {
+                if let Some((cols, rows)) = initial_size.take() {
+                    protocol.queue(
+                        SIZE,
+                        serde_json::to_vec(&json!({"cols":cols,"rows":rows})).unwrap(),
+                    )?;
+                }
             }
             // All writes, including handshake responses and initial resize,
             // pass through the same reconnect path as socket read failures.
@@ -817,9 +1015,9 @@ async fn run_actor(
             Ok(ChannelStep::Close) => {
                 // Only a channel_closed naming this exact remote session proves
                 // it ended. Legacy notifications without an ID still close the
-                // stream, but cleanup must confirm termination through the API.
+                // stream and leave the best-effort termination request enabled.
                 if protocol.remote_ended {
-                    *control.terminated.lock().await = true;
+                    *terminate_id = None;
                 }
                 break;
             }
@@ -840,13 +1038,11 @@ async fn run_actor(
                     retries += 1;
                     let attempt = async {
                         tokio::time::sleep(Duration::from_millis(500 * (1 << (retries - 1)))).await;
-                        let resumed = control.service.resume(&info).await?;
-                        let socket =
-                            connect(control.service.as_ref(), &resumed, &client_id).await?;
+                        let resumed = service.resume(&info).await?;
+                        let socket = connect(service, &resumed, &client_id).await?;
                         Ok((socket, resumed))
                     };
-                    match tokio::select! { _ = cancelled.changed() => return Ok(()), result = attempt => result }
-                    {
+                    match attempt.await {
                         Ok((reconnected, resumed)) => {
                             info = resumed;
                             socket = reconnected;
@@ -866,22 +1062,33 @@ async fn run_actor(
             Err(error) => return Err(error),
         }
     }
-    // Lifecycle cleanup terminates after exit unless AWS already confirmed it.
     let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
-    Ok(())
+    // A channel_closed frame can follow the last data frame before SSH has
+    // read it. Keep the buffered bytes available until drained or cancelled.
+    tokio::time::timeout(SILENCE_TIMEOUT, async {
+        loop {
+            deliver_pending(&mut protocol, service, &info.id, target, channel).await?;
+            match channel {
+                SessionChannel::Port { writer, output, .. } if !output.is_empty() => {
+                    writer
+                        .write_all_buf(output)
+                        .await
+                        .map_err(|_| error("aws_ssm_closed"))?;
+                }
+                _ => return Ok(()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| error("aws_ssm_buffer_full"))?
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn process_frame(
     protocol: &mut Protocol,
     socket: &mut Socket,
     bytes: &[u8],
-    service: &dyn Service,
     remote_id: &str,
-    target: &str,
-    id: &str,
-    sink: &SsmSink,
-    output: &broadcast::Sender<Vec<u8>>,
+    channel: &SessionChannel,
 ) -> AppResult<ChannelStep> {
     let frame = Frame::decode(bytes)?;
     match frame.message_type.as_str() {
@@ -915,57 +1122,63 @@ async fn process_frame(
     if frame.sequence < 0 {
         return Err(protocol_error("invalid output sequence"));
     }
-    if frame.sequence > protocol.expected {
-        if protocol.incoming.len() >= MAX_OUT_OF_ORDER
-            || protocol
-                .incoming
-                .values()
-                .map(|f| f.payload.len())
-                .sum::<usize>()
-                + frame.payload.len()
-                > MAX_QUEUED_BYTES
-        {
-            return Err(protocol_error("output reorder buffer exceeded"));
+    let duplicate =
+        frame.sequence < protocol.expected || protocol.incoming.contains_key(&frame.sequence);
+    // Always admit the next missing frame so a full reorder buffer can drain.
+    if !duplicate
+        && frame.sequence > protocol.expected
+        && protocol.reorder_buffer_full(frame.payload.len())
+    {
+        if matches!(channel, SessionChannel::Port { .. }) {
+            // Leave unstored frames unacknowledged for retransmission. The
+            // same socket must keep carrying ACKs for the opposite direction.
+            return Ok(ChannelStep::Continue);
         }
-        // ACK only after storing: acknowledging an unstored message loses data.
-        let ack = frame.acknowledgement().encode()?;
-        protocol.incoming.entry(frame.sequence).or_insert(frame);
-        send(socket, Message::Binary(ack.into())).await?;
-        return Ok(ChannelStep::Continue);
+        return Err(protocol_error("output reorder buffer exceeded"));
     }
-    send(
-        socket,
-        Message::Binary(frame.acknowledgement().encode()?.into()),
-    )
-    .await?;
-    if frame.sequence < protocol.expected {
-        return Ok(ChannelStep::Continue);
+    let ack = frame.acknowledgement().encode()?;
+    if !duplicate {
+        protocol.incoming.insert(frame.sequence, frame);
     }
-    let mut next = Some(frame);
-    while let Some(frame) = next {
-        process_payload(
-            protocol, frame, service, remote_id, target, id, sink, output,
-        )
-        .await?;
+    send(socket, Message::Binary(ack.into())).await?;
+    Ok(ChannelStep::Continue)
+}
+
+async fn deliver_pending(
+    protocol: &mut Protocol,
+    service: &dyn Service,
+    remote_id: &str,
+    target: &str,
+    channel: &mut SessionChannel,
+) -> AppResult<()> {
+    while let Some(entry) = protocol.incoming.first_entry() {
+        if *entry.key() != protocol.expected {
+            break;
+        }
+        // Never wait for the SSH reader in the WebSocket receive path. The
+        // pump retries delivery as space opens, including after a partial write.
+        if matches!(channel, SessionChannel::Port { output, .. }
+            if output.len() + entry.get().payload.len() > MAX_QUEUED_BYTES)
+        {
+            break;
+        }
+        let frame = entry.remove();
+        process_payload(protocol, frame, service, remote_id, target, channel).await?;
         protocol.expected = protocol
             .expected
             .checked_add(1)
             .ok_or_else(|| protocol_error("output sequence exhausted"))?;
-        next = protocol.incoming.remove(&protocol.expected);
     }
-    Ok(ChannelStep::Continue)
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn process_payload(
     protocol: &mut Protocol,
     mut frame: Frame,
     service: &dyn Service,
     remote_id: &str,
     target: &str,
-    id: &str,
-    sink: &SsmSink,
-    output: &broadcast::Sender<Vec<u8>>,
+    channel: &mut SessionChannel,
 ) -> AppResult<()> {
     // The agent encrypts all three stream-result types. Authenticate exit codes
     // too, even though this shell UI waits for channel_closed to finish.
@@ -992,15 +1205,13 @@ async fn process_payload(
                     .ok_or_else(|| protocol_error("missing handshake action"))?;
                 let parameters = &action["ActionParameters"];
                 let result = match kind {
-                    "SessionType" => match parameters["SessionType"].as_str() {
-                        Some(
-                            "Standard_Stream" | "InteractiveCommands" | "NonInteractiveCommands",
-                        ) => {
-                            protocol.session_type_set = true;
-                            Value::Null
+                    "SessionType" => {
+                        if !channel.supports(parameters) {
+                            return Err(protocol_error("unsupported session type"));
                         }
-                        _ => return Err(protocol_error("unsupported session type")),
-                    },
+                        protocol.session_type_set = true;
+                        Value::Null
+                    }
                     "KMSEncryption" => {
                         if protocol.encryption.is_some() {
                             return Err(protocol_error("duplicate encryption action"));
@@ -1044,11 +1255,9 @@ async fn process_payload(
                 .map_err(|_| protocol_error("invalid handshake completion"))?;
             if let Some(message) = completion["CustomerMessage"]
                 .as_str()
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && matches!(channel, SessionChannel::Shell { .. }))
             {
-                let bytes = format!("{message}\r\n").into_bytes();
-                let _ = output.send(bytes.clone());
-                sink(id, SsmOut::Data(bytes));
+                channel.write(format!("{message}\r\n").into_bytes());
             }
         }
         CHALLENGE_REQUEST => {
@@ -1069,7 +1278,10 @@ async fn process_payload(
             )?;
         }
         OUTPUT | STDERR | ERROR => {
-            if !protocol.handshake_started && frame.payload_type == OUTPUT {
+            if !protocol.handshake_started
+                && frame.payload_type == OUTPUT
+                && matches!(channel, SessionChannel::Shell { .. })
+            {
                 // Old agents begin shell output without a handshake.
                 protocol.handshake_complete = true;
                 protocol.session_type_set = true;
@@ -1077,9 +1289,10 @@ async fn process_payload(
             if !protocol.handshake_complete {
                 return Err(protocol_error("output preceded handshake completion"));
             }
-            let data = frame.payload;
-            let _ = output.send(data.clone());
-            sink(id, SsmOut::Data(data));
+            if matches!(channel, SessionChannel::Port { .. }) && frame.payload_type != OUTPUT {
+                return Err(protocol_error("unexpected port stream error"));
+            }
+            channel.write(frame.payload);
         }
         EXIT_CODE => {} // channel_closed terminates the stream after final output.
         _ => return Err(protocol_error("unsupported payload type")),
