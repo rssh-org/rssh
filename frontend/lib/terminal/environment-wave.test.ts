@@ -54,6 +54,16 @@ describe("group terminal waves", () => {
 });
 
 describe("terminal wave snapshot", () => {
+  it.each(["docker_exec", "kubectl_exec", "aws_ssm", "aws_native", "ssh"] as const)(
+    "retains the discovery tag for cloned %s terminals without loading a profile", async (type) => {
+      const meta = { sourceId: "source", dynamicTargetId: "target", tagColor: "#AB01ef", tagWavesEnabled: "true" };
+      expect(await loadTerminalWaveColor(type, { ...meta })).toBe("#AB01ef");
+      expect(await loadTerminalWaveColor(type, { ...meta, tagWavesEnabled: "false" })).toBeNull();
+      expect(await loadTerminalWaveColor(type, { ...meta, tagColor: "#abc; color:red" })).toBeNull();
+      expect(invokeMock).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(["telnet", "serial"] as const)("keeps the cloned %s target's group when its saved profile is reassigned", async (type) => {
     const profile = { id: "profile-1", group_id: "prod", host: "prod.example", port: "/dev/ttyUSB0" };
     const meta = {

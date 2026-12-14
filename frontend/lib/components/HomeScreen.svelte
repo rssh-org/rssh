@@ -27,7 +27,7 @@
   } from "./app-icon";
   import {
     buildHomeSections,
-    HOME_VIEW_STORAGE_KEY,
+    homeViewStorageKey,
     loadHomeViewPreferences,
     parseHomeViewPreferences,
     updateHomeViewPreferences,
@@ -48,15 +48,44 @@
   let groups = $state<Group[]>([]);
   let serialProfiles = $state<SerialProfile[]>([]);
   let telnetProfiles = $state<TelnetProfile[]>([]);
+  const canDiscover = $derived(app.capabilities().localDiscovery || app.capabilities().cloudDiscovery);
+  let sources = $state<app.DynamicDiscoverySource[]>([]);
+  let tags = $state.raw<discovery.DiscoveryTag[]>([]);
   let dynamicTargets = $derived(discovery.targets());
+  let tagsByName = $state.raw<Map<string, discovery.DiscoveryTag | undefined> | null>(null);
+  let sourceCounts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const target of dynamicTargets) counts.set(target.source_id, (counts.get(target.source_id) ?? 0) + 1);
+    return counts;
+  });
+  const activeSourceKey = "home.source.v1";
+  function lastSource() {
+    try { return localStorage.getItem(activeSourceKey); }
+    catch { return null; }
+  }
+  // An empty string selects saved connections. Only choose a source automatically
+  // when there is no previous choice and no saved connection.
+  let selectedSource = $state(lastSource());
+  let source = $derived(selectedSource === null && !staticItems.length
+    ? sources[0] : sources.find(item => item.id === selectedSource));
+  let sourceId = $derived(source?.id ?? "");
+  let sourceLabel = $derived(source?.name ?? t("settings.section.connection_list"));
+  let sourceError = $derived(discovery.errors().find(error => error.source_id === sourceId)?.message ?? discovery.failure());
   let methodTarget = $state<DynamicDiscoveredTarget | null>(null);
   let methodButton: HTMLButtonElement | null = null;
   let query = $state("");
-  let viewPreferences = $state<HomeViewPreferences>(loadHomeViewPreferences());
+  let viewPreferences = $derived<HomeViewPreferences>(loadHomeViewPreferences(sourceId));
+
+  function selectSource(id: string) {
+    selectedSource = id;
+    query = "";
+    try { localStorage.setItem(activeSourceKey, id); }
+    catch (e) { console.warn("[home] could not save source selection", e); }
+  }
 
   onMount(() => {
     const syncPreferences = (event: StorageEvent) => {
-      if (event.key !== HOME_VIEW_STORAGE_KEY) return;
+      if (event.key !== homeViewStorageKey(sourceId)) return;
       viewPreferences = parseHomeViewPreferences(event.newValue);
     };
     window.addEventListener("storage", syncPreferences);
@@ -72,6 +101,8 @@
         loadedGroups,
         loadedSerial,
         loadedTelnet,
+        loadedSources,
+        loadedTags,
       ] = await Promise.all([
         app.loadProfiles(),
         app.loadCredentials(),
@@ -79,6 +110,8 @@
         app.loadGroups(),
         app.capabilities().serial ? app.loadSerialProfiles() : Promise.resolve([]),
         app.loadTelnetProfiles(),
+        canDiscover ? app.loadDynamicDiscoverySources().catch(e => { toast.error(errMsg(e)); return []; }) : [],
+        canDiscover ? discovery.loadTags().catch(e => { toast.error(errMsg(e)); return []; }) : [],
       ]);
       return {
         loadedProfiles,
@@ -87,6 +120,8 @@
         loadedGroups,
         loadedSerial,
         loadedTelnet,
+        loadedSources,
+        loadedTags,
       };
     },
     applyStatic: (loaded) => {
@@ -96,15 +131,35 @@
       groups = loaded.loadedGroups;
       serialProfiles = loaded.loadedSerial;
       telnetProfiles = loaded.loadedTelnet;
+      sources = loaded.loadedSources.filter(s => s.enabled &&
+        (s.platform === "aws_native" ? app.capabilities().cloudDiscovery : app.capabilities().localDiscovery));
+      // A new rule set invalidates every old color. Background target refreshes
+      // can keep showing names already matched by the same rules.
+      if (JSON.stringify(tags) !== JSON.stringify(loaded.loadedTags)) {
+        tags = loaded.loadedTags;
+        tagsByName = tags.length ? new Map() : null;
+      }
     },
     onError: (error) => toast.error(errMsg(error)),
   });
 
+  $effect(() => {
+    const rules = tags;
+    if (!rules.length || !dynamicTargets.length) return;
+    const names = [...new Set(dynamicTargets.map(target => target.name))];
+    let cancelled = false;
+    discovery.matchTags(rules, names).then(matches => {
+      if (!cancelled) tagsByName = matches;
+    }).catch(error => {
+      if (cancelled) return;
+      tagsByName = null;
+      toast.error(errMsg(error));
+    });
+    return () => { cancelled = true; };
+  });
+
   // One global nav index into the flat (display-order) item list.
   let navIdx = $state(-1);
-  // One grid element per section; all share the same CSS so any one gives the
-  // column count. Plain array (not $state): only read inside the key handler.
-  let gridEls: HTMLDivElement[] = [];
 
   // ── Normalize saved and discovered targets into one shape ──────────────────
   // Static profiles and dynamic connector results share the same HomeItem path.
@@ -134,7 +189,7 @@
     throw new Error(`Unsupported connector spec: ${JSON.stringify(_exhaustive)}`);
   }
 
-  let allItems = $derived<HomeItem[]>([
+  let staticItems = $derived<HomeItem[]>([
     ...profiles.map((p): HomeItem => {
       const cred = credentials.find((c) => c.id === p.credential_id);
       return {
@@ -163,24 +218,28 @@
       icon: connectionIconName("telnet"), iconClass: "telnet", groupId: tp.group_id ?? null,
       pinProfileId: null, open: () => app.connectTelnetProfile(tp, paneId),
     })),
-    ...dynamicTargets.map((target): HomeItem => {
+  ]);
+
+  let allItems = $derived(sourceId ? dynamicTargets
+    .filter(target => target.source_id === sourceId && (!tagsByName || tagsByName.has(target.name)))
+    .map((target): HomeItem => {
+      const tag = tagsByName?.get(target.name);
       const presentation = dynamicTargetPresentation(target);
       return {
         kind: target.connector_spec.type,
         id: `dynamic:${target.source_id}:${target.id}`,
         name: target.name,
         sub: target.connector_spec.type === "aws_native"
-          ? `${target.connector_spec.ssh ? "SSH over SSM" : "SSM Shell"} · ${target.source_name} · ${target.sub}`
-          : `${target.source_name} · ${target.sub}`,
+          ? `${target.connector_spec.ssh ? "SSH over SSM" : "SSM Shell"} · ${target.sub}`
+          : target.sub,
         icon: presentation.icon,
         iconClass: presentation.iconClass,
-        groupId: null,
+        groupId: tag?.id ?? null,
         pinProfileId: null,
         awsTarget: target.connector_spec.type === "aws_native" ? target : undefined,
-        open: () => app.connectDynamicTarget(target, paneId),
+        open: () => app.connectDynamicTarget(target, paneId, undefined, tag),
       };
-    }),
-  ]);
+    }) : staticItems);
 
   // Search filters all item kinds at once (#4): match the name or the sub-line
   // (which carries host / ports / baud), case-insensitive.
@@ -206,37 +265,45 @@
     }
   }
 
-  // Section order is independent from item sorting. Group mode keeps the
-  // configured group order; type mode uses the fixed connection-kind order.
+  // Searching temporarily reveals every matching card without changing saved folds.
+  let collapsed = $derived(new Set(query ? [] : viewPreferences.collapsed));
   let sections = $derived(buildHomeSections({
-    grouping: viewPreferences.grouping,
+    collapsed,
+    grouping: sourceId ? "group" : viewPreferences.grouping,
     sorting: viewPreferences.sorting,
     items: filtered,
-    groups: groups.map((group: Group) => ({
+    groups: sourceId ? tags.map((tag, index) => ({
+      id: tag.id, name: tag.name, color: tag.color, sortOrder: index,
+    })) : groups.map((group: Group) => ({
       id: group.id,
       name: group.name,
       color: group.color,
       sortOrder: group.sort_order,
     })),
     recentItemIds: app.recentHomeItemIds(),
-    ungroupedLabel: t("profile.ungrouped"),
+    ungroupedLabel: t(sourceId ? "home.untagged" : "profile.ungrouped"),
     kindLabel,
     locale: locale(),
   }));
 
+  let summary = $derived(t(
+    sourceId ? "home.tag_count" : viewPreferences.grouping === "type" ? "home.type_count" : "home.group_count",
+    { sections: sections.filter(section => section.key !== "ungrouped").length, count: filtered.length },
+  ));
   // Flat list in display order — what arrow-key nav walks.
-  let navItems = $derived(sections.flatMap((section) => section.items));
+  let visibleSections = $derived(sections.filter(section => section.offset >= 0));
+  let navItems = $derived(visibleSections.flatMap((section) => section.items));
 
   function getCols(): number {
-    const el = gridEls.find(Boolean);
+    const el = homeElement.querySelector(".grid");
     if (!el) return 3;
     return getComputedStyle(el).gridTemplateColumns.split(" ").length;
   }
 
   // Locate which section a global navIdx falls into.
   function findSection(idx: number) {
-    for (let sIdx = 0; sIdx < sections.length; sIdx++) {
-      const s = sections[sIdx];
+    for (let sIdx = 0; sIdx < visibleSections.length; sIdx++) {
+      const s = visibleSections[sIdx];
       if (idx < s.offset + s.items.length) return { s, sIdx, i: idx - s.offset };
     }
     return null;
@@ -274,8 +341,8 @@
       const col = cur.i % cols;
       if (cur.i + cols < cur.s.items.length) {
         navIdx = cur.s.offset + cur.i + cols; // next row within this section
-      } else if (cur.sIdx + 1 < sections.length) {
-        const next = sections[cur.sIdx + 1]; // next section, same column
+      } else if (cur.sIdx + 1 < visibleSections.length) {
+        const next = visibleSections[cur.sIdx + 1]; // next section, same column
         navIdx = next.offset + Math.min(col, next.items.length - 1);
       }
     } else if (e.key === "ArrowUp") {
@@ -286,7 +353,7 @@
       if (cur.i - cols >= 0) {
         navIdx = cur.s.offset + cur.i - cols; // prev row within this section
       } else if (cur.sIdx - 1 >= 0) {
-        const prev = sections[cur.sIdx - 1]; // prev section, last row, same column
+        const prev = visibleSections[cur.sIdx - 1]; // prev section, last row, same column
         const lastRowStart = Math.floor((prev.items.length - 1) / cols) * cols;
         navIdx = prev.offset + Math.min(lastRowStart + col, prev.items.length - 1);
       }
@@ -298,6 +365,7 @@
 
   $effect(() => {
     syncStatus.configurationRevision();
+    discovery.configurationRevision();
     if (app.activeWorkspaceId() !== workspaceId || app.settingsActive()) {
       homeRefresh.cancel();
       return;
@@ -324,7 +392,18 @@
 
   function setSorting(sorting: HomeSorting) {
     if (viewPreferences.sorting === sorting) return;
-    viewPreferences = updateHomeViewPreferences(viewPreferences, { sorting });
+    viewPreferences = updateHomeViewPreferences(viewPreferences, { sorting }, sourceId);
+  }
+
+  function toggleFold(key?: string) {
+    const next = new Set(collapsed);
+    const keys = key ? [key] : sections.map(section => section.key);
+    const expand = key ? next.has(key) : visibleSections.length < sections.length;
+    for (const id of keys) {
+      if (expand) next.delete(id);
+      else next.add(id);
+    }
+    viewPreferences = updateHomeViewPreferences(viewPreferences, { collapsed: [...next] }, sourceId);
   }
 
   function activate(it: HomeItem, button: HTMLButtonElement | null = null) {
@@ -348,7 +427,7 @@
     const target = methodTarget;
     if (!target) return;
     closeMethodDialog();
-    app.connectDynamicTarget(target, paneId, ssh);
+    app.connectDynamicTarget(target, paneId, ssh, tagsByName?.get(target.name));
   }
 
   function toggleProfilePin(profileId: string) {
@@ -409,28 +488,62 @@
       type="search"
       bind:value={query}
       aria-label={t("common.search")}
-      placeholder={`${t("common.search")}...`}
+      placeholder={t("home.search_source", { source: sourceLabel })}
     />
+  </div>
+
+  <nav class="source-tabs" aria-label={t("home.sources")}>
+    <button class="source-tab" data-source="" aria-current={!sourceId ? "page" : undefined}
+      onclick={() => selectSource("")}>
+      <AppIcon name="terminal" size={16} />{t("settings.section.connection_list")}
+      <span class="count">{staticItems.length}</span>
+    </button>
+    {#each sources as item (item.id)}
+      <button class="source-tab" data-source={item.id} aria-current={sourceId === item.id ? "page" : undefined}
+        onclick={() => selectSource(item.id)}>
+        <AppIcon name={dynamicPlatformIconName(item.platform)} size={16} />
+        <span class="source-name" title={item.name}>{item.name}</span>
+        <span class="count">{sourceCounts.get(item.id) ?? 0}</span>
+      </button>
+    {/each}
+    {#if canDiscover}
+      <button class="add-source" onclick={() => app.navigate("dynamic-discovery")}>
+        <AppIcon name="add" size={15} />{t("settings.section.dynamic_discovery")}
+      </button>
+    {/if}
+  </nav>
+
+  <div class="view-bar">
+    <div class="summary">
+      <span>{summary}</span>
+      {#if !query && sections.length}
+        <button class="fold-all" onclick={() => toggleFold()}>
+          {t(visibleSections.length < sections.length ? "home.expand_all" : "home.collapse_all")}
+        </button>
+      {/if}
+    </div>
     <div class="home-controls">
       {#if paneId !== "home" && app.capabilities().localPty}
         <button type="button" class="btn" onclick={openLocal}>
           <AppIcon name="terminal" size={16} />{t("tab.new_terminal")}
         </button>
       {/if}
-      <div class="segmented" role="group" aria-label={t("home.display.aria")}>
-        <button
-          type="button"
-          class:active={viewPreferences.grouping === "group"}
-          aria-pressed={viewPreferences.grouping === "group"}
-          onclick={() => setGrouping("group")}
-        >{t("home.display.group")}</button>
-        <button
-          type="button"
-          class:active={viewPreferences.grouping === "type"}
-          aria-pressed={viewPreferences.grouping === "type"}
-          onclick={() => setGrouping("type")}
-        >{t("home.display.type")}</button>
-      </div>
+      {#if !sourceId}
+        <div class="segmented" role="group" aria-label={t("home.display.aria")}>
+          <button
+            type="button"
+            class:active={viewPreferences.grouping === "group"}
+            aria-pressed={viewPreferences.grouping === "group"}
+            onclick={() => setGrouping("group")}
+          >{t("home.display.group")}</button>
+          <button
+            type="button"
+            class:active={viewPreferences.grouping === "type"}
+            aria-pressed={viewPreferences.grouping === "type"}
+            onclick={() => setGrouping("type")}
+          >{t("home.display.type")}</button>
+        </div>
+      {/if}
       <div class="segmented" role="group" aria-label={t("home.sort.aria")}>
         <button
           type="button"
@@ -448,51 +561,74 @@
     </div>
   </div>
 
+  {#if sourceId && sourceError}
+    <p class="source-error" role="alert">{errMsg(sourceError)}</p>
+  {/if}
   {#if sections.length > 0}
     {#each sections as section, sIdx (section.key)}
       {@const headingId = `home-section-${paneId}-${sIdx}`}
       <section aria-labelledby={headingId}>
-        <h2 id={headingId} class="section-label" style={section.color ? `border-left: 3px solid ${section.color}; padding-left: 8px` : ""}>
-          {section.label}
+        <h2 id={headingId} class="section-label">
+          <button class="section-toggle" aria-expanded={section.offset >= 0} disabled={!!query}
+            onclick={() => toggleFold(section.key)}>
+            {#if !query}
+              <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                <path d="m6 4 4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            {/if}
+            {#if section.color}<span class="marker" style:background={section.color}></span>{/if}
+            {section.label}
+            <span class="count">{section.items.length}</span>
+          </button>
         </h2>
-        <div class="grid" aria-labelledby={headingId} bind:this={gridEls[sIdx]}>
-          {#each section.items as it, i (it.id)}
-            <div class="card-wrap" use:homeHoverScroll={[it.name, it.sub]}>
-              <button
-                class="card-btn surface-raised"
-                class:selected={navIdx === section.offset + i}
-                class:has-method={!!it.awsTarget}
-                onfocus={() => { navIdx = section.offset + i; }}
-                onclick={e => activate(it, e.currentTarget)}
-              >
-                <div class="card-icon {it.iconClass}"><AppIcon name={it.icon} size={20} /></div>
-                <div class="card-body">
-                  <div class="card-name"><span class="card-text">{it.name}</span></div>
-                  <div class="card-sub"><span class="card-text">{it.sub}</span></div>
-                </div>
-              </button>
-              {#if it.awsTarget}
+        {#if section.offset >= 0}
+          <div class="grid" aria-labelledby={headingId}>
+            {#each section.items as it, i (it.id)}
+              <div class="card-wrap" use:homeHoverScroll={[it.name, it.sub]}>
                 <button
-                  type="button" class="method-btn" aria-haspopup="dialog"
-                  aria-label={t("aws.connection_method_for", { name: it.name })}
-                  title={t("aws.connection_method")}
-                  onclick={e => { methodButton = e.currentTarget; methodTarget = it.awsTarget ?? null; }}
-                ><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-              {:else if it.pinProfileId}
-                <button
-                  class="pin-btn"
-                  class:pinned={app.isProfilePinned(it.pinProfileId)}
-                  title={app.isProfilePinned(it.pinProfileId) ? "Unpin" : "Pin to sidebar"}
-                  aria-label={app.isProfilePinned(it.pinProfileId) ? "Unpin" : "Pin to sidebar"}
-                  onclick={(e) => { e.stopPropagation(); if (it.pinProfileId) toggleProfilePin(it.pinProfileId); }}
-                ><AppIcon name="star" size={16} filled={app.isProfilePinned(it.pinProfileId)} /></button>
-              {/if}
-            </div>
-          {/each}
-        </div>
+                  class="card-btn surface-raised"
+                  class:selected={navIdx === section.offset + i}
+                  class:has-method={!!it.awsTarget}
+                  onfocus={() => { navIdx = section.offset + i; }}
+                  onclick={e => activate(it, e.currentTarget)}
+                >
+                  <div class="card-icon {it.iconClass}"><AppIcon name={it.icon} size={20} /></div>
+                  <div class="card-body">
+                    <div class="card-name"><span class="card-text">{it.name}</span></div>
+                    <div class="card-sub"><span class="card-text">{it.sub}</span></div>
+                  </div>
+                </button>
+                {#if it.awsTarget}
+                  <button
+                    type="button" class="method-btn" aria-haspopup="dialog"
+                    aria-label={t("aws.connection_method_for", { name: it.name })}
+                    title={t("aws.connection_method")}
+                    onclick={e => { methodButton = e.currentTarget; methodTarget = it.awsTarget ?? null; }}
+                  ><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+                {:else if it.pinProfileId}
+                  <button
+                    class="pin-btn"
+                    class:pinned={app.isProfilePinned(it.pinProfileId)}
+                    title={app.isProfilePinned(it.pinProfileId) ? "Unpin" : "Pin to sidebar"}
+                    aria-label={app.isProfilePinned(it.pinProfileId) ? "Unpin" : "Pin to sidebar"}
+                    onclick={(e) => { e.stopPropagation(); if (it.pinProfileId) toggleProfilePin(it.pinProfileId); }}
+                  ><AppIcon name="star" size={16} filled={app.isProfilePinned(it.pinProfileId)} /></button>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
       </section>
     {/each}
-  {:else if allItems.length === 0}
+  {:else if sourceId && !allItems.length && sourceCounts.get(sourceId)}
+    <p class="empty-state">{t("dynamic_discovery.refreshing")}</p>
+  {:else if query}
+    <p class="empty-state">{t("home.no_results")}</p>
+  {:else if sourceId}
+    {#if !sourceError}
+      <p class="empty-state">{t(discovery.refreshing() ? "dynamic_discovery.refreshing" : "home.empty_source")}</p>
+    {/if}
+  {:else}
     <div class="empty-state">
       <p>{t("home.empty.title")}</p>
       <p class="cta">{t("home.empty.cta")}</p>
@@ -510,12 +646,34 @@
 {/if}
 
 <style>
-  .home { padding: 24px; flex: 1; overflow-y: auto; min-height: 0; min-width: 0; }
-  .home-header { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 16px; margin-bottom: 20px; }
+  .home { padding: clamp(12px, 3vw, 24px); flex: 1; overflow-y: auto; min-height: 0; min-width: 0; container-type: inline-size; }
+  .home-header { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 16px; margin-bottom: 12px; }
   .logo { display: inline-flex; align-items: center; gap: 6px; font-size: 22px; color: var(--accent); font-weight: 700; white-space: nowrap; }
   /* Keep focus from zooming the iOS viewport and clipping the navigation. */
   .search-input { flex: 1 1 200px; min-width: min(160px, 100%); font-size: 16px; }
-  .home-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .source-tabs, .view-bar, .summary, .home-controls {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  }
+  .source-tabs { gap: 0 6px; border-bottom: 1px solid var(--divider); }
+  .source-tabs button, .fold-all, .section-toggle {
+    display: inline-flex; align-items: center; gap: 7px; max-width: 100%;
+    background: transparent; border: none; cursor: pointer; font: inherit; color: var(--text-sub);
+  }
+  .source-tabs button {
+    padding: 11px 10px; font-size: 13px; font-weight: 600; border-bottom: 2px solid transparent;
+  }
+  .source-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .source-tabs [aria-current="page"] { color: var(--accent); border-color: currentColor; }
+  .source-tabs button:hover, .fold-all:hover, .section-toggle:hover:not(:disabled) { color: var(--accent); }
+  .count {
+    font-size: 12px; font-weight: 500; line-height: 1.5; padding: 0 6px; flex-shrink: 0;
+    border-radius: 6px; background: var(--surface); color: var(--text-sub); font-variant-numeric: tabular-nums;
+  }
+  [aria-current="page"] .count { background: var(--accent-soft); color: var(--accent); }
+  .view-bar { justify-content: space-between; margin: 14px 0 8px; }
+  .summary { font-size: 12px; color: var(--text-sub); }
+  .fold-all { font-weight: 600; padding: 6px; }
+  .source-error { color: var(--error); overflow-wrap: anywhere; }
   .segmented {
     display: inline-flex;
     padding: 2px;
@@ -546,19 +704,21 @@
     outline-offset: 1px;
   }
 
-  /* Override global section-label: move spacing from padding → margin so the
-     group color border-left only covers the text, not the full padded area.
-     The 12px bottom margin clears the card's neumorphism shadow (~10px). */
-  .home :global(.section-label) {
-    margin: 20px 0 12px;
-    padding: 2px 0;
+  .home section + section { border-top: 1px solid var(--divider); }
+  .section-label { padding: 0; font-size: 14px; font-weight: 600; text-transform: none; letter-spacing: normal; }
+  .section-toggle {
+    width: 100%; text-align: left; padding: 13px 0; color: var(--text); overflow-wrap: anywhere;
   }
+  .section-toggle:disabled { cursor: default; opacity: 1; }
+  .section-toggle svg { flex: none; color: var(--text-sub); }
+  .section-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+  .marker { width: 4px; height: 15px; flex: none; border-radius: 3px; }
 
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(190px, 100%), 1fr));
     gap: 14px;
-    margin-bottom: 8px;
+    margin: 2px 0 18px;
   }
 
   .card-wrap { position: relative; min-width: 0; }
@@ -614,9 +774,13 @@
   .empty-state .cta { font-size: 13px; }
   .empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 
-  @media (max-width: 620px) {
-    .logo { width: 100%; }
-    .search-input { flex-basis: 100%; }
-    .home-controls { width: 100%; }
+  @container (max-width: 520px) {
+    .source-tabs { gap: 0; }
+    .source-tabs button { padding: 10px 6px; }
+    .home-controls { gap: 6px; }
+    .segmented button { padding: 5px 8px; }
+  }
+  @media (pointer: coarse) {
+    .source-tabs button, .section-toggle, .segmented button, .fold-all { min-height: 44px; }
   }
 </style>

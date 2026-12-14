@@ -158,6 +158,20 @@ describe("buildHomeSections", () => {
 });
 
 describe("Home view preferences", () => {
+  it("keeps sort and collapsed sections independent by source ID, including the legacy static view", () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => void store.set(key, value),
+    });
+    saveHomeViewPreferences({ grouping: "type", sorting: "name" });
+    updateHomeViewPreferences(loadHomeViewPreferences("one"), { sorting: "recent", collapsed: ["group:ops"] }, "one");
+    expect(loadHomeViewPreferences("one")).toEqual({ grouping: "group", sorting: "recent", collapsed: ["group:ops"] });
+    expect(loadHomeViewPreferences("two")).toEqual({ grouping: "group", sorting: "name" });
+    expect(loadHomeViewPreferences()).toEqual({ grouping: "type", sorting: "name" });
+    expect(parseHomeViewPreferences('{"collapsed":42}').collapsed).toBeUndefined();
+  });
+
   it("falls back safely when persisted JSON is absent or corrupt", () => {
     expect(parseHomeViewPreferences(null)).toEqual({
       grouping: "group",

@@ -32,6 +32,7 @@ function render(component: typeof DynamicDiscoverySettings | typeof HomeScreen) 
 }
 
 beforeEach(async () => {
+  localStorage.clear();
   capabilities.localDiscovery = true;
   capabilities.cloudDiscovery = false;
   setLocale("en");
@@ -57,12 +58,99 @@ afterEach(async () => {
 });
 
 describe("shared discovery refresh controls", () => {
+  it("isolates source tabs, applies tags to names, searches collapsed sections and remembers per-tab controls", async () => {
+    const sources = ["a", "b", "empty", "off"].map(id => ({
+      id, name: id === "a" || id === "b" ? "Team" : id, platform: "docker", enabled: id !== "off",
+    }));
+    const tags = [{ id: "prod", name: "Production", pattern: "^prod-", color: "#123456", terminal_waves_enabled: true }];
+    const targets = ["prod-api", "cache", "prod-db"].map((name, i) => ({
+      ...target, name, id: name, source_id: i === 2 ? "b" : "a", source_name: "Team",
+    }));
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "list_profiles") return [{ id: "static", name: "prod-static", host: "localhost", port: 22 }];
+      if (command === "list_dynamic_discovery_sources") return sources;
+      if (command === "discover_dynamic_targets") return { targets, errors: [] };
+      if (command === "list_discovery_tags") return tags;
+      if (command === "match_discovery_tags") {
+        expect(args.patterns).toEqual(["^prod-"]);
+        return args.names.map((name: string) => name.startsWith("prod-") ? 0 : null);
+      }
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    const click = async (selector: string) => { home.querySelector<HTMLButtonElement>(selector)!.click(); await settle(); };
+    const names = () => [...home.querySelectorAll(".card-name")].map(el => el.textContent);
+    expect(names()).toEqual(["prod-static"]);
+    expect(home.querySelectorAll(".source-tab")).toHaveLength(4);
+    await click(".segmented:first-of-type button:last-child");
+    await click('[data-source="a"]');
+    expect(names()).toEqual(["prod-api", "cache"]);
+    expect(home.querySelectorAll(".segmented")).toHaveLength(1);
+    expect(home.querySelector("h2")?.textContent).toContain("Production");
+    expect(home.querySelector(".summary span")?.textContent).toBe(t("home.tag_count", { sections: 1, count: 2 }));
+    await click(".segmented button:last-child");
+    await click("h2 button");
+    expect(names()).toEqual(["cache"]);
+    const input = home.querySelector<HTMLInputElement>(".search-input")!;
+    input.value = "prod";
+    input.dispatchEvent(new Event("input"));
+    await settle();
+    expect(names()).toEqual(["prod-api"]);
+    await click('[data-source="b"]');
+    expect(input.value).toBe("");
+    expect(names()).toEqual(["prod-db"]);
+    expect(home.querySelector(".segmented .active")?.textContent).toBe("A–Z");
+    await click('[data-source="a"]');
+    expect(home.querySelector(".segmented .active")?.textContent).toBe("Recent");
+    expect(names()).toEqual(["cache"]);
+    await click(".fold-all");
+    expect(names()).toEqual(["prod-api", "cache"]);
+    await click(".fold-all");
+    expect(names()).toEqual([]);
+    await click('[data-source=""]');
+    expect(home.querySelector(".segmented .active")?.textContent).toBe("Types");
+    await click('[data-source="empty"]');
+    expect(names()).toEqual([]);
+    await click(".add-source");
+    expect(app.settingsActive()).toBe(true);
+    expect(app.settingsPage()).toBe("dynamic-discovery");
+  });
+
+  it("does not open a target with an obsolete wave color while a new tag match is pending", async () => {
+    const tag = { id: "tag", name: "Dev", pattern: "container", color: "#123456", terminal_waves_enabled: true };
+    let tags = [tag];
+    let resolve!: (indices: number[]) => void;
+    const pending = new Promise<number[]>(done => { resolve = done; });
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "list_dynamic_discovery_sources") return [{ id: "docker", name: "Development", enabled: true, platform: "docker" }];
+      if (command === "discover_dynamic_targets") return { targets: [target], errors: [] };
+      if (command === "list_discovery_tags") return tags;
+      if (command === "save_discovery_tags") tags = args.tags;
+      if (command === "match_discovery_tags") return tags[0].color === tag.color ? [0] : pending;
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    await vi.waitFor(() => expect(home.querySelector("h2")?.textContent).toContain("Dev"));
+    await discovery.saveTags([{ ...tag, color: "#654321" }], tags);
+    await vi.waitFor(() => expect(home.querySelector(".card-btn")).toBeNull());
+    resolve([0]);
+    await vi.waitFor(() => expect(home.querySelector(".card-btn")).not.toBeNull());
+    home.querySelector<HTMLButtonElement>(".card-btn")!.click();
+    expect(app.activeTab()?.meta).toMatchObject({ tagColor: "#654321", tagWavesEnabled: "true" });
+    app.closeTab(app.activeTabId());
+  });
+
   const instance = { source_id: "native", region: "us-east-1", account_id: "123456789012", instance_id: "i-0123456789abcdef0" };
   const source = { id: "native", name: "AWS", platform: "aws_native", region: instance.region, enabled: true, only_ssm_available: false };
   const aws = { ...target, id: "ec2", source_id: "native", name: "My EC2", platform: "aws_native",
     connector_spec: { type: "aws_native", ...instance } };
 
   it("opens native AWS as a shell by default and configures standard or fixed-port SSH on the card", async () => {
+    capabilities.cloudDiscovery = true;
     let saved: app.AwsSsmSshOptions | null = null;
     let savedElsewhere = false;
     invokeMock.mockImplementation(async (command, args) => {
@@ -138,9 +226,11 @@ describe("shared discovery refresh controls", () => {
   });
 
   it("asks for a replacement when the default SSH credential no longer exists", async () => {
+    capabilities.cloudDiscovery = true;
     const ssh = { credential_id: "deleted", document_name: "ssh-session-mgmt" };
     invokeMock.mockImplementation(async (command) => {
       if (command === "discover_dynamic_targets") return { targets: [{ ...aws, connector_spec: { ...aws.connector_spec, ssh } }], errors: [] };
+      if (command === "list_dynamic_discovery_sources") return [source];
       if (command === "list_credentials") return [{ id: "replacement", name: "Ops", username: "ec2-user" }];
       return [];
     });
@@ -166,9 +256,13 @@ describe("shared discovery refresh controls", () => {
   });
 
   it("blocks one-off connections if discovery drops the target or changes its AWS account", async () => {
+    capabilities.cloudDiscovery = true;
     let account = instance.account_id;
-    invokeMock.mockImplementation(async (command) => command === "discover_dynamic_targets"
-      ? { targets: [{ ...aws, connector_spec: { ...aws.connector_spec, account_id: account } }], errors: [] } : []);
+    invokeMock.mockImplementation(async (command) => {
+      if (command === "list_dynamic_discovery_sources") return [source];
+      if (command === "discover_dynamic_targets") return { targets: [{ ...aws, connector_spec: { ...aws.connector_spec, account_id: account } }], errors: [] };
+      return [];
+    });
     await discovery.refresh();
     const home = render(HomeScreen);
     await settle();
@@ -204,7 +298,7 @@ describe("shared discovery refresh controls", () => {
     });
     const settings = render(DynamicDiscoverySettings);
     await settle();
-    settings.querySelector<HTMLButtonElement>('.toolbar button')!.click();
+    settings.querySelector<HTMLButtonElement>('.toolbar .btn-accent')!.click();
     await settle();
     expect(settings.textContent).toContain("AWS SSM (Native)");
     expect(settings.textContent).toContain("Sign in to AWS");
@@ -214,6 +308,12 @@ describe("shared discovery refresh controls", () => {
   });
 
   it("places manual and automatic controls below New source and publishes manual results to Home", async () => {
+    invokeMock.mockImplementation(async command => {
+      if (command === "list_dynamic_discovery_sources") return [{ id: "docker", name: "Development", enabled: true, platform: "docker", context: "default", shell: "sh" }];
+      if (command === "dynamic_discovery_tool_status") return { available: true, version: "1", error: null };
+      if (command === "discover_dynamic_targets") return { targets: [target], errors: [] };
+      return [];
+    });
     const home = render(HomeScreen);
     const settings = render(DynamicDiscoverySettings);
     await settle();
@@ -225,7 +325,6 @@ describe("shared discovery refresh controls", () => {
     expect(block.querySelector('input[type="number"]')).not.toBeNull();
     const refresh = [...block.querySelectorAll("button")].find((button) => button.textContent === t("dynamic_discovery.manual_refresh"))!;
     expect(refresh).toBeDefined();
-    invokeMock.mockImplementation(async (command) => command === "discover_dynamic_targets" ? { targets: [target], errors: [] } : []);
     refresh.click();
     await settle();
     expect(home.textContent).toContain("refreshed-container");

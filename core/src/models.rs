@@ -469,6 +469,15 @@ impl DynamicDiscoveryConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryTag {
+    pub id: String,
+    pub name: String,
+    pub pattern: String,
+    pub color: String,
+    pub terminal_waves_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicDiscoverySource {
     pub id: String,
     pub name: String,

@@ -10,6 +10,8 @@ export interface DiscoveryRefreshPreferences {
 const SETTING_KEY = "dynamic_discovery_refresh";
 const PREFERENCES_CHANGED_KEY = `${SETTING_KEY}.changed`;
 const SOURCES_CHANGED_KEY = "dynamic_discovery_sources.changed";
+const TAGS_CHANGED_KEY = "dynamic_discovery_tags.changed";
+let _configurationRevision = $state(0);
 let _preferences = $state<DiscoveryRefreshPreferences>({ auto_refresh: true, interval_seconds: 60 });
 let _loaded = $state(false);
 let _snapshot = $state<DynamicDiscoverySnapshot>({ targets: [], errors: [] });
@@ -29,6 +31,44 @@ export function targets() { return _snapshot.targets; }
 export function errors() { return _snapshot.errors; }
 export function refreshing(): boolean { return _refreshing; }
 export function failure(): unknown { return _failure; }
+export function configurationRevision() { return _configurationRevision; }
+
+export interface DiscoveryTag {
+  id: string;
+  name: string;
+  pattern: string;
+  color: string;
+  terminal_waves_enabled: boolean;
+}
+
+export function loadTags(): Promise<DiscoveryTag[]> {
+  return invoke("list_discovery_tags");
+}
+
+export async function saveTags(tags: DiscoveryTag[], expectedTags: DiscoveryTag[]): Promise<void> {
+  await invoke("save_discovery_tags", { tags, expectedTags });
+  _configurationRevision += 1;
+  try {
+    localStorage.setItem(TAGS_CHANGED_KEY, crypto.randomUUID());
+  } catch (error) {
+    console.warn("[dynamic-discovery] tag notification failed:", error);
+  }
+}
+
+// Batch names using the same regex engine that validates saves.
+export async function matchTags(tags: DiscoveryTag[], names: string[]): Promise<Map<string, DiscoveryTag | undefined>> {
+  const indices = await invoke<(number | null)[]>("match_discovery_tags", {
+    patterns: tags.map(tag => tag.pattern), names,
+  });
+  if (indices.length !== names.length || indices.some(i => i !== null && (!Number.isInteger(i) || !tags[i]))) {
+    throw new Error(t("home.tags_failed"));
+  }
+  // A missing key still awaits matching. An undefined value is a known untagged name.
+  return new Map(names.map((name, i) => {
+    const index = indices[i];
+    return [name, index === null ? undefined : tags[index]];
+  }));
+}
 
 function validInterval(value: number): boolean {
   return Number.isInteger(value) && value >= 1 && value <= 86_400;
@@ -62,6 +102,10 @@ export function loadPreferences(): Promise<void> {
 
 function onStorageChanged(event: StorageEvent): void {
   if (!running) return;
+  if (event.key === TAGS_CHANGED_KEY) {
+    _configurationRevision += 1;
+    return;
+  }
   if (event.key === SOURCES_CHANGED_KEY) {
     if (event.newValue === null) return;
     try {
@@ -145,6 +189,7 @@ export function refresh(): Promise<DynamicDiscoverySnapshot> {
 
 function invalidateSources(changed: ReadonlySet<string>): void {
   generation += 1;
+  _configurationRevision += 1;
   _snapshot = {
     targets: _snapshot.targets.filter((target) => !changed.has(target.source_id)),
     errors: _snapshot.errors.filter((error) => !changed.has(error.source_id)),

@@ -29,12 +29,14 @@ export interface HomeSection<T extends HomeLayoutItem> {
   label: string;
   color: string | null;
   items: T[];
+  /** Start in the visible keyboard order. Collapsed sections have no cards in it. */
   offset: number;
 }
 
 export interface HomeViewPreferences {
   grouping: HomeGrouping;
   sorting: HomeSorting;
+  collapsed?: string[];
 }
 
 interface BuildHomeSectionsOptions<T extends HomeLayoutItem> {
@@ -46,9 +48,14 @@ interface BuildHomeSectionsOptions<T extends HomeLayoutItem> {
   ungroupedLabel: string;
   kindLabel: (kind: HomeItemKind) => string;
   locale: string;
+  collapsed?: ReadonlySet<string>;
 }
 
 export const HOME_VIEW_STORAGE_KEY = "home.view.v1";
+
+export function homeViewStorageKey(sourceId: string): string {
+  return sourceId ? `${HOME_VIEW_STORAGE_KEY}.source.${sourceId}` : HOME_VIEW_STORAGE_KEY;
+}
 
 const HOME_KIND_ORDER: readonly HomeItemKind[] = [
   "ssh",
@@ -77,25 +84,29 @@ export function parseHomeViewPreferences(raw: string | null): HomeViewPreference
     const value = parsed as Record<string, unknown>;
     const grouping: HomeGrouping = value.grouping === "type" ? "type" : "group";
     const sorting: HomeSorting = value.sorting === "recent" ? "recent" : "name";
+    const collapsed = value.collapsed;
+    if (Array.isArray(collapsed) && collapsed.every(key => typeof key === "string")) {
+      return { grouping, sorting, collapsed };
+    }
     return { grouping, sorting };
   } catch {
     return defaultHomeViewPreferences();
   }
 }
 
-export function loadHomeViewPreferences(): HomeViewPreferences {
+export function loadHomeViewPreferences(sourceId = ""): HomeViewPreferences {
   if (typeof localStorage === "undefined") return defaultHomeViewPreferences();
   try {
-    return parseHomeViewPreferences(localStorage.getItem(HOME_VIEW_STORAGE_KEY));
+    return parseHomeViewPreferences(localStorage.getItem(homeViewStorageKey(sourceId)));
   } catch {
     return defaultHomeViewPreferences();
   }
 }
 
-export function saveHomeViewPreferences(preferences: HomeViewPreferences): void {
+export function saveHomeViewPreferences(preferences: HomeViewPreferences, sourceId = ""): void {
   if (typeof localStorage === "undefined") return;
   try {
-    localStorage.setItem(HOME_VIEW_STORAGE_KEY, JSON.stringify(preferences));
+    localStorage.setItem(homeViewStorageKey(sourceId), JSON.stringify(preferences));
   } catch {
     // View preferences are best-effort. The in-memory state remains usable.
   }
@@ -104,22 +115,20 @@ export function saveHomeViewPreferences(preferences: HomeViewPreferences): void 
 export function updateHomeViewPreferences(
   current: HomeViewPreferences,
   update: Partial<HomeViewPreferences>,
+  sourceId = "",
 ): HomeViewPreferences {
   let latest = current;
   if (typeof localStorage !== "undefined") {
     try {
-      const raw = localStorage.getItem(HOME_VIEW_STORAGE_KEY);
+      const raw = localStorage.getItem(homeViewStorageKey(sourceId));
       if (raw !== null) latest = parseHomeViewPreferences(raw);
     } catch {
       // Keep the in-memory value when storage is unavailable.
     }
   }
 
-  const next: HomeViewPreferences = {
-    grouping: update.grouping ?? latest.grouping,
-    sorting: update.sorting ?? latest.sorting,
-  };
-  saveHomeViewPreferences(next);
+  const next = { ...latest, ...update };
+  saveHomeViewPreferences(next, sourceId);
   return next;
 }
 
@@ -137,6 +146,10 @@ export function buildHomeSections<T extends HomeLayoutItem>(
 
   let offset = 0;
   for (const section of sections) {
+    if (options.collapsed?.has(section.key)) {
+      section.offset = -1;
+      continue;
+    }
     section.offset = offset;
     offset += section.items.length;
   }

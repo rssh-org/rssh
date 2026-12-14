@@ -14,6 +14,7 @@
     import * as incidentReports from "../stores/incident-reports.svelte.ts";
     import {reportCaptureForEvent, type MenuReportCapture} from "../terminal/report-excerpt.ts";
     import {addToReport} from "../terminal/add-to-report.ts";
+    import {environmentColor} from "../terminal/environment-wave.ts";
     import HomeScreen from "./HomeScreen.svelte";
     import TerminalSplitLayout from "./TerminalSplitLayout.svelte";
     import ForwardPane from "./ForwardPane.svelte";
@@ -1262,6 +1263,7 @@
     }
 
     function tabGroupColor(tab: Tab): string | null {
+        if (tab.meta?.dynamicTargetId) return environmentColor(tab.meta.tagColor);
         if (tab.type !== "ssh") return null;
         const profileId = tab.meta?.profileId;
         if (!profileId) return null;
