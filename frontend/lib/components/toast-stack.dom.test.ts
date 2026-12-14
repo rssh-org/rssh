@@ -3,28 +3,29 @@ import { flushSync, mount, unmount } from "svelte";
 import ToastStack from "./ToastStack.svelte";
 import { toast } from "../stores/toast.svelte.ts";
 
-it("announces messages without taking focus and removes each after four seconds", async () => {
+it("shows newest messages first without taking focus and removes each after four seconds", async () => {
   vi.useFakeTimers();
   const input = document.createElement("input");
   document.body.append(input);
   input.focus();
   const component = mount(ToastStack, { target: document.body });
   try {
-    toast.error("Connection failed");
+    for (let i = 0; i < 17; i++) toast.info(`Message ${i}`);
     flushSync();
     const stack = document.querySelector('[role="status"]')!;
-    expect(stack.textContent).toContain("Connection failed");
+    expect(stack.children).toHaveLength(17);
     expect(document.activeElement).toBe(input);
 
     vi.advanceTimersByTime(2000);
-    toast.info("Try again later");
+    toast.error("Connection failed");
     flushSync();
+    expect(stack.firstElementChild?.textContent).toBe("Connection failed");
     expect(stack.querySelector("button, a, [tabindex]")).toBeNull();
 
     vi.advanceTimersByTime(2000);
     flushSync();
-    expect(stack.textContent).not.toContain("Connection failed");
-    expect(stack.textContent).toContain("Try again later");
+    expect(stack.children).toHaveLength(1);
+    expect(stack.textContent?.trim()).toBe("Connection failed");
 
     vi.advanceTimersByTime(2000);
     flushSync();

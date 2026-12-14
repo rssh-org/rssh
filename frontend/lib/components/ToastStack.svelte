@@ -6,7 +6,7 @@
 </script>
 
 <div class="toast-stack" role="status" aria-atomic="false" aria-relevant="additions">
-    {#each toasts() as item (item.id)}
+    {#each [...toasts()].reverse() as item (item.id)}
         <div class="toast toast-{item.kind} surface-raised">{item.message}</div>
     {/each}
 </div>
