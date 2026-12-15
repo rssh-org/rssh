@@ -146,6 +146,24 @@ afterEach(async () => {
   document.body.innerHTML = "";
 });
 
+it("keeps discovery settings open when the Home button click bubbles to its split pane", async () => {
+  vi.spyOn(runtime, "capabilities").mockReturnValue({ ...runtime.capabilities(), cloudDiscovery: true });
+  const paneId = "home:discovery";
+  app.addPane(rootId, "right", { id: paneId, type: "home", label: "" });
+  await settle();
+  target.querySelector<HTMLButtonElement>(".terminal-split-layout .source-trigger")!.click();
+  await settle();
+  target.querySelector<HTMLButtonElement>(".terminal-split-layout .add-source")!.click();
+  await settle();
+  expect(app.settingsActive()).toBe(true);
+  expect(app.settingsPage()).toBe("dynamic-discovery");
+  expect(target.querySelector("#discovery-refresh-title")).not.toBeNull();
+  app.closeSettings();
+  await settle();
+  expect(app.activePaneId()).toBe(paneId);
+  expect(app.terminalConnectionStatus(rootId)).toBe("connected");
+});
+
 it("opens native AWS without a local PTY and routes input, output, errors, and close by session", async () => {
   const previous = mocks.invoke.getMockImplementation()!;
   mocks.invoke.mockImplementation(async (command, args) => command === "aws_ssm_open" ? args.sessionId : previous(command, args));
@@ -172,6 +190,24 @@ it("opens native AWS without a local PTY and routes input, output, errors, and c
   await vi.waitFor(() => expect(app.terminalConnectionStatus(nativeId)).toBe("disconnected"));
   expect(mocks.invoke).toHaveBeenCalledWith("aws_ssm_close", { sessionId });
   expect(mocks.invoke.mock.calls.some(([command]) => command.startsWith("pty_"))).toBe(false);
+});
+
+it.each([true, false])("uses the discovery tag for the SSH over SSM tab and optional waves (enabled=%s)", async (enabled) => {
+  const previous = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command, args) => command === "aws_ssh_connect" ? args.sessionId : previous(command, args));
+  const tag = { color: "#E05868", terminal_waves_enabled: enabled };
+  app.connectDynamicTarget({
+    id: "ec2", source_id: "source", source_name: "AWS", platform: "aws_native", name: "Tagged EC2", sub: "us-east-1",
+    connector_spec: { type: "aws_native", source_id: "source", region: "us-east-1", instance_id: "i-0123", account_id: "123456789012" },
+  }, undefined, { credential_id: "cred", document_name: "ssh-session-mgmt" }, tag);
+  const id = app.activeTabId();
+  tag.color = "#123456";
+  await vi.waitFor(() => expect(app.terminalConnectionStatus(id)).toBe("connected"));
+  const icon = target.querySelector('.sb-item[title="Tagged EC2"] .sb-icon');
+  expect(icon?.getAttribute("style")).toContain("#E05868");
+  const wave = target.querySelector<HTMLElement>(".environment-wave");
+  if (enabled) expect(wave?.style.getPropertyValue("--group-wave-color")).toBe("#E05868");
+  else expect(wave).toBeNull();
 });
 
 it("opens SSH over SSM with the selected credential and uses SSH events and input", async () => {

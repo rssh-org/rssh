@@ -50,6 +50,7 @@
     "credentials":        { component: CredentialManager },
     "credential-edit":    { component: CredentialEditor, needsId: true },
     "dynamic-discovery":  { component: DynamicDiscoverySettings },
+    "tags":               { component: GroupManager },
     "groups":             { component: GroupManager },
     "snippets":           { component: SnippetManager },
     "highlights":         { component: HighlightManager },
@@ -74,7 +75,6 @@
     { id: "connections", label: t("settings.section.connection_list"), section: "settings.group.connections" },
     { id: "dynamic-discovery", label: t("settings.section.dynamic_discovery"), section: "settings.group.connections" },
     { id: "credentials", label: t("settings.section.credentials"), section: "settings.group.connections" },
-    { id: "groups", label: t("settings.section.groups"), section: "settings.group.connections" },
     { id: "shell-settings", label: t("settings.section.shell"), section: "settings.group.sessions" },
     { id: "recording-settings", label: t("settings.section.recording"), section: "settings.group.sessions" },
     { id: "incident-reports", label: t("settings.section.incident_reports"), section: "settings.group.sessions" },
@@ -95,6 +95,7 @@
     const capabilities = app.capabilities();
     switch (id) {
       case "cli": return capabilities.cliInstall;
+      case "tags":
       case "dynamic-discovery": return capabilities.localDiscovery || capabilities.cloudDiscovery;
       case "plugins": return capabilities.plugins;
       default: return true;
@@ -117,9 +118,9 @@
   function isActive(id: string): boolean {
     const p = app.settingsPage();
     if (p === id) return true;
-    if (id === "connections" && p === "connection-edit") return true;
+    if (id === "connections" && (p === "connection-edit" || p === "groups" || p === "group-edit")) return true;
+    if (id === "dynamic-discovery" && p === "tags") return true;
     if (id === "credentials" && p === "credential-edit") return true;
-    if (id === "groups" && p === "group-edit") return true;
     return false;
   }
 
@@ -140,6 +141,8 @@
       return t(app.editingId() ? "settings.credential_edit" : "settings.credential_create");
     }
     if (page === "playback") return t("recording.playback");
+    if (page === "groups") return t("settings.section.groups");
+    if (page === "tags") return t("settings.section.tags");
     return allMenu.find(item => item.id === page)?.label ?? t("settings.title");
   }
 </script>
@@ -198,6 +201,8 @@
         {@const C = route.component}
         {#if route.needsId}
           <C id={app.editingId()} />
+        {:else if app.settingsPage() === "tags"}
+          <C tagMode />
         {:else}
           <C />
         {/if}

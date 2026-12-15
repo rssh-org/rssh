@@ -2,13 +2,18 @@ import { invoke } from "@tauri-apps/api/core";
 import type { Group, TerminalTabType } from "../stores/app.svelte.ts";
 import type { PaletteTerm } from "../themes/palettes.ts";
 
+export function environmentColor(color?: string): string | null {
+  return typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color) ? color : null;
+}
+
 export function groupWaveColor(group?: Group | null): string | null {
-  if (!group?.terminal_waves_enabled || !/^#[0-9a-f]{6}$/i.test(group.color)) return null;
-  return group.color;
+  return group?.terminal_waves_enabled ? environmentColor(group.color) : null;
 }
 
 /** Read once before creating xterm; existing terminals keep this color. */
 export async function loadTerminalWaveColor(type: TerminalTabType, meta: Record<string, string>): Promise<string | null> {
+  // Discovery also opens SSH over SSM, which has no saved SSH profile.
+  if (meta.dynamicTargetId) return meta.tagWavesEnabled === "true" ? environmentColor(meta.tagColor) : null;
   if (type !== "ssh" && type !== "telnet" && type !== "serial") return null;
   // Telnet/serial connect from tab metadata, including when cloned. SSH resolves
   // its saved profile again on connect, so its group must use the same source.

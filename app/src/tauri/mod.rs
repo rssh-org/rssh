@@ -285,6 +285,9 @@ pub fn run_with(
             commands::forward::forward_rule_stop,
             commands::forward::forward_stop,
             // dynamic discovery
+            commands::discovery::list_discovery_tags,
+            commands::discovery::save_discovery_tags,
+            commands::discovery::match_discovery_tags,
             commands::discovery::list_dynamic_discovery_sources,
             commands::discovery::save_dynamic_discovery_sources,
             commands::discovery::dynamic_discovery_tool_status,

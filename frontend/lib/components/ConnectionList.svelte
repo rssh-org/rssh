@@ -149,6 +149,9 @@
     <button type="button" class="btn btn-sm" onclick={openMigrate}>
       {t("import_export.migrate_title")}
     </button>
+    <button type="button" class="btn btn-sm" onclick={() => app.settingsNavigate("groups")}>
+      {t("settings.section.groups")}
+    </button>
     <button type="button" class="btn btn-accent btn-sm" onclick={() => app.openConnectionCreate()}>
       {t("connection.new")}
     </button>

@@ -26,6 +26,27 @@ pub fn set(db: &Db, key: &str, value: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Keep a stale editor from overwriting another window's or process's change.
+pub(crate) fn set_if_unchanged(
+    db: &Db,
+    key: &str,
+    expected: Option<&str>,
+    value: &str,
+) -> AppResult<bool> {
+    let conn = db.lock()?;
+    let changed = match expected {
+        Some(old) => conn.execute(
+            "UPDATE settings SET value = ?2 WHERE key = ?1 AND value = ?3",
+            params![key, value, old],
+        )?,
+        None => conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+            params![key, value],
+        )?,
+    };
+    Ok(changed == 1)
+}
+
 /// Unset a key (absent again, not empty-string). Sync's replace semantics needs
 /// a real delete: readers treat `Some("")` and `None` differently in places,
 /// and an empty string would linger in exports as "configured but blank".
@@ -38,6 +59,18 @@ pub fn delete(db: &Db, key: &str) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_if_unchanged_rejects_concurrent_inserts_edits_and_deletes() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(set_if_unchanged(&db, "key", None, "one").unwrap());
+        assert!(!set_if_unchanged(&db, "key", None, "two").unwrap());
+        assert!(set_if_unchanged(&db, "key", Some("one"), "two").unwrap());
+        assert!(!set_if_unchanged(&db, "key", Some("one"), "three").unwrap());
+        assert_eq!(get(&db, "key").unwrap().as_deref(), Some("two"));
+        delete(&db, "key").unwrap();
+        assert!(!set_if_unchanged(&db, "key", Some("two"), "three").unwrap());
+    }
 
     #[test]
     fn missing_key_returns_none() {

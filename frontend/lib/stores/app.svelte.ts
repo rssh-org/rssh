@@ -18,6 +18,7 @@ import {
 import type { ViewportSnapshot } from "../terminal/viewport-snapshot.ts";
 import { toast } from "./toast.svelte.ts";
 import type { AwsAuthCommit } from "./aws-auth.svelte.ts";
+import type { DiscoveryTag } from "./discovery.svelte.ts";
 
 export type { CommandBlockSplitMode } from "../terminal/command-blocks.ts";
 import { addSplit, collectLeafIds, leaf, normalizeRatio, removeLeaf, replaceLeaf } from "../terminal/layout.ts";
@@ -66,6 +67,7 @@ export type SettingsPage =
   | "credentials"
   | "credential-edit"
   | "dynamic-discovery"
+  | "tags"
   | "snippets"
   | "highlights"
   | "sync"
@@ -178,6 +180,10 @@ export interface DynamicDiscoveredTarget {
   platform: DynamicPlatform;
   name: string;
   sub: string;
+  status?: string;
+  private_ip?: string;
+  public_ip?: string;
+  image?: string;
   connector_spec: ConnectorSpec;
 }
 export interface DynamicDiscoveryError {
@@ -698,7 +704,8 @@ export function openConnectionCopy(kind: ConnectionKind, sourceId: string) {
 export function settingsBack(): boolean {
   if (!_settingsActive) return false;
   if (_settingsPage === "menu") closeSettings();
-  else if (_settingsPage === "connection-edit") settingsNavigate("connections");
+  else if (_settingsPage === "connection-edit" || _settingsPage === "groups") settingsNavigate("connections");
+  else if (_settingsPage === "tags") settingsNavigate("dynamic-discovery");
   else if (_settingsPage === "credential-edit") settingsNavigate("credentials");
   else if (_settingsPage === "playback") settingsNavigate("recording-settings");
   else settingsNavigate("menu");
@@ -988,13 +995,22 @@ export function connectTelnetProfile(tp: TelnetProfile, targetPaneId?: string) {
   }, targetPaneId);
 }
 
-export function connectDynamicTarget(target: DynamicDiscoveredTarget, targetPaneId?: string, sshOverride?: AwsSsmSshOptions | null) {
+export function connectDynamicTarget(
+  target: DynamicDiscoveredTarget,
+  targetPaneId?: string,
+  sshOverride?: AwsSsmSshOptions | null,
+  tag?: Pick<DiscoveryTag, "color" | "terminal_waves_enabled">,
+) {
   const spec = target.connector_spec;
   const ssh = spec.type === "aws_native" ? (sshOverride === undefined ? spec.ssh : sshOverride) : null;
   const tabType = ssh ? "ssh" : connectorTabType(spec);
   const meta: Record<string, string> = {
     dynamicTargetId: target.id, sourceId: target.source_id, sourceName: target.source_name,
   };
+  if (tag) {
+    meta.tagColor = tag.color;
+    meta.tagWavesEnabled = String(tag.terminal_waves_enabled);
+  }
   if (spec.type === "aws_native" && ssh) {
     meta.awsSshTarget = JSON.stringify({
       source_id: spec.source_id, region: spec.region, instance_id: spec.instance_id,

@@ -9,13 +9,14 @@ use serde_json::json;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    validate_name, ConnectorSpec, DynamicDiscoveredTarget, DynamicDiscoveryConfig,
+    validate_name, ConnectorSpec, DiscoveryTag, DynamicDiscoveredTarget, DynamicDiscoveryConfig,
     DynamicDiscoveryContext, DynamicDiscoveryError, DynamicDiscoveryPlatform,
     DynamicDiscoverySnapshot, DynamicDiscoverySource, DynamicDiscoveryToolStatus,
 };
 use crate::state::AppState;
 
 pub(crate) const SOURCES_SETTING_KEY: &str = "dynamic_discovery_sources";
+const TAGS_SETTING_KEY: &str = "dynamic_discovery_tags";
 
 struct CapturedOutput {
     stdout: String,
@@ -278,6 +279,101 @@ fn validate_arg(label: &'static str, value: &str) -> AppResult<()> {
             "dynamic_discovery_field_has_control_char",
             json!({ "field": label }),
         ));
+    }
+    Ok(())
+}
+
+fn parse_discovery_tags(raw: Option<&str>) -> AppResult<Vec<DiscoveryTag>> {
+    let tags: Vec<DiscoveryTag> = serde_json::from_str(raw.unwrap_or("[]")).map_err(|e| {
+        AppError::config(
+            "dynamic_discovery_settings_invalid",
+            json!({ "err": e.to_string() }),
+        )
+    })?;
+    validate_tag_fields(&tags)?;
+    Ok(tags)
+}
+
+pub fn list_discovery_tags(state: &AppState) -> AppResult<Vec<DiscoveryTag>> {
+    parse_discovery_tags(crate::db::settings::get(&state.db, TAGS_SETTING_KEY)?.as_deref())
+}
+
+// Compile the same bounded set for validation and matching. RegexSet reports
+// matching indices in pattern order, even when a later rule matched earlier in the name.
+fn tag_regex_set(patterns: Vec<&str>) -> AppResult<regex::RegexSet> {
+    for pattern in &patterns {
+        validate_arg("pattern", pattern)?;
+    }
+    regex::RegexSet::new(patterns).map_err(|e| {
+        AppError::config(
+            "discovery_tag_regex_invalid",
+            json!({ "err": e.to_string() }),
+        )
+    })
+}
+
+pub async fn match_discovery_tags(
+    patterns: Vec<String>,
+    names: Vec<String>,
+) -> AppResult<Vec<Option<usize>>> {
+    tokio::task::spawn_blocking(move || {
+        let set = tag_regex_set(patterns.iter().map(String::as_str).collect())?;
+        Ok(names
+            .iter()
+            .map(|name| set.matches(name).iter().next())
+            .collect())
+    })
+    .await
+    .map_err(|e| AppError::other("task_join_failed", json!({ "err": e.to_string() })))?
+}
+
+pub async fn save_discovery_tags(
+    state: &AppState,
+    tags: Vec<DiscoveryTag>,
+    expected_tags: Vec<DiscoveryTag>,
+) -> AppResult<()> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || save_discovery_tags_to_db(&db, &tags, &expected_tags))
+        .await
+        .map_err(|e| AppError::other("task_join_failed", json!({ "err": e.to_string() })))?
+}
+
+fn validate_tag_fields(tags: &[DiscoveryTag]) -> AppResult<()> {
+    let mut ids = HashSet::new();
+    for tag in tags {
+        validate_arg("id", &tag.id)?;
+        if !ids.insert(&tag.id) {
+            return Err(AppError::config(
+                "discovery_tag_duplicate_id",
+                json!({ "id": tag.id }),
+            ));
+        }
+        validate_arg("name", &tag.name)?;
+        if !tag
+            .color
+            .strip_prefix('#')
+            .is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(AppError::config("discovery_tag_color_invalid", json!({})));
+        }
+    }
+    Ok(())
+}
+
+fn save_discovery_tags_to_db(
+    db: &crate::db::Db,
+    tags: &[DiscoveryTag],
+    expected_tags: &[DiscoveryTag],
+) -> AppResult<()> {
+    validate_tag_fields(tags)?;
+    tag_regex_set(tags.iter().map(|tag| tag.pattern.as_str()).collect())?;
+    let raw = serde_json::to_string(tags)
+        .map_err(|e| AppError::other("serde_failed", json!({ "err": e.to_string() })))?;
+    let current = crate::db::settings::get(db, TAGS_SETTING_KEY)?;
+    if parse_discovery_tags(current.as_deref())? != expected_tags
+        || !crate::db::settings::set_if_unchanged(db, TAGS_SETTING_KEY, current.as_deref(), &raw)?
+    {
+        return Err(AppError::config("discovery_tags_changed", json!({})));
     }
     Ok(())
 }
@@ -924,6 +1020,10 @@ fn parse_docker_ps(
                 platform: DynamicDiscoveryPlatform::Docker,
                 name: container_name.clone(),
                 sub: format!("{} · {} · {}", row.image, row.status, context),
+                status: Some(row.status),
+                private_ip: None,
+                public_ip: None,
+                image: Some(row.image),
                 connector_spec: ConnectorSpec::DockerExec {
                     context: context.to_string(),
                     container_id: row.id,
@@ -1051,6 +1151,10 @@ fn parse_k8s_pods(
                 platform: DynamicDiscoveryPlatform::K8s,
                 name,
                 sub: format!("{namespace} · Running · {context}"),
+                status: Some(phase.to_string()),
+                private_ip: None,
+                public_ip: None,
+                image: None,
                 connector_spec: ConnectorSpec::KubectlExec {
                     context: context.to_string(),
                     namespace: namespace.clone(),
@@ -1225,6 +1329,10 @@ fn parse_ec2_instances(
                 platform: DynamicDiscoveryPlatform::AwsSsm,
                 name,
                 sub,
+                status: Some(instance.state.name),
+                private_ip: instance.private_ip_address.filter(|ip| !ip.is_empty()),
+                public_ip: instance.public_ip_address.filter(|ip| !ip.is_empty()),
+                image: None,
                 connector_spec: ConnectorSpec::AwsSsm {
                     profile: profile.to_string(),
                     region: region.to_string(),
@@ -1241,6 +1349,67 @@ fn parse_ec2_instances(
 mod tests {
     use super::*;
     use crate::models::DynamicDiscoveryConfig;
+
+    #[test]
+    fn discovery_tags_reject_invalid_edits_before_overwriting_the_setting() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let tag = DiscoveryTag {
+            id: "dev".into(),
+            name: "Development".into(),
+            pattern: "^dev-".into(),
+            color: "#4A6CF7".into(),
+            terminal_waves_enabled: true,
+        };
+        let saved = vec![tag.clone()];
+        save_discovery_tags_to_db(&db, &saved, &[]).unwrap();
+        let before = crate::db::settings::get(&db, TAGS_SETTING_KEY).unwrap();
+        let rejects = |invalid: &[DiscoveryTag], expected| {
+            assert_eq!(
+                save_discovery_tags_to_db(&db, invalid, &saved)
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+            assert_eq!(
+                crate::db::settings::get(&db, TAGS_SETTING_KEY).unwrap(),
+                before
+            );
+        };
+        for (field, value, expected) in [
+            ("pattern", "[", "discovery_tag_regex_invalid"),
+            ("pattern", "  ", "dynamic_discovery_field_required"),
+            ("name", " ", "dynamic_discovery_field_required"),
+            ("name", "Prod\n", "dynamic_discovery_field_has_control_char"),
+            ("color", "red", "discovery_tag_color_invalid"),
+        ] {
+            let mut edited = json!(tag);
+            edited[field] = json!(value);
+            rejects(&[serde_json::from_value(edited).unwrap()], expected);
+        }
+        rejects(&[tag.clone(), tag], "discovery_tag_duplicate_id");
+    }
+
+    #[tokio::test]
+    async fn discovery_tags_keep_whitespace_and_support_empty_lists() {
+        let names = vec!["prod ".into(), "prod".into()];
+        assert_eq!(
+            match_discovery_tags(vec![], names.clone()).await.unwrap(),
+            vec![None, None]
+        );
+        assert_eq!(
+            match_discovery_tags(vec!["prod ".into()], names)
+                .await
+                .unwrap(),
+            vec![Some(0), None]
+        );
+        assert_eq!(
+            match_discovery_tags(vec!["[".into()], vec![])
+                .await
+                .unwrap_err()
+                .code(),
+            "discovery_tag_regex_invalid"
+        );
+    }
 
     #[test]
     fn locked_source_save_rejects_stale_snapshot_before_deleting_grants() {
@@ -1529,8 +1698,9 @@ mod tests {
               "PrivateIpAddress": "10.0.0.1", "PublicIpAddress": "203.0.113.1",
               "Tags": [{ "Key": "Name", "Value": "Web" }] },
             { "InstanceId": "i-windows", "State": { "Name": "running" },
-              "Platform": "windows" },
-            { "InstanceId": "i-stopped", "State": { "Name": "stopped" } },
+              "Platform": "windows", "PublicIpAddress": "203.0.113.2" },
+            { "InstanceId": "i-stopped", "State": { "Name": "stopped" },
+              "PrivateIpAddress": "10.0.0.3" },
             { "InstanceId": "i-terminated", "State": { "Name": "terminated" } },
             { "InstanceId": "i-shutting-down", "State": { "Name": "shutting-down" } }
         ]}] })
@@ -1553,6 +1723,15 @@ mod tests {
         assert!(targets[0].sub.contains("10.0.0.1"));
         assert!(targets[0].sub.contains("203.0.113.1"));
         assert!(targets[0].sub.contains("running"));
+        let rows = serde_json::to_value(&targets).unwrap();
+        assert_eq!(rows[0]["status"], "running");
+        assert_eq!(rows[0]["private_ip"], "10.0.0.1");
+        assert_eq!(rows[0]["public_ip"], "203.0.113.1");
+        assert!(rows[0].get("image").is_none());
+        assert!(rows[1].get("private_ip").is_none());
+        assert_eq!(rows[1]["public_ip"], "203.0.113.2");
+        assert_eq!(rows[2]["private_ip"], "10.0.0.3");
+        assert!(rows[2].get("public_ip").is_none());
         let linux = serde_json::to_value(&targets[0].connector_spec).unwrap();
         assert!(linux.get("shell").is_none());
         let windows = serde_json::to_value(&targets[1].connector_spec).unwrap();
@@ -1870,6 +2049,16 @@ mod tests {
         let targets = parse_docker_ps(&docker_source(), "prod", "sh", out).unwrap();
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].id, "docker_exec:prod:abc123");
+        let mut row = serde_json::to_value(&targets[0]).unwrap();
+        assert_eq!(row["sub"], "nginx:latest · Up 2 minutes · prod");
+        assert_eq!(row["image"], "nginx:latest");
+        assert_eq!(row["status"], "Up 2 minutes");
+        assert!(row.get("private_ip").is_none());
+        assert!(row.get("public_ip").is_none());
+        row.as_object_mut().unwrap().remove("image");
+        row.as_object_mut().unwrap().remove("status");
+        let legacy: DynamicDiscoveredTarget = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap(), row);
         assert!(matches!(
             targets[0].connector_spec,
             ConnectorSpec::DockerExec { .. }
@@ -1928,6 +2117,12 @@ mod tests {
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[0].name, "api-123/api");
         assert_eq!(targets[1].name, "api-123/sidecar");
+        for target in &targets {
+            assert_eq!(target.sub, "default · Running · stage");
+            let row = serde_json::to_value(target).unwrap();
+            assert_eq!(row["status"], "Running");
+            assert!(row.get("image").is_none());
+        }
         assert!(matches!(
             targets[0].connector_spec,
             ConnectorSpec::KubectlExec { .. }

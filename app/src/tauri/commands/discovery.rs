@@ -1,11 +1,36 @@
 use rssh_core::error::AppResult;
 use rssh_core::models::{
-    DynamicDiscoveryContext, DynamicDiscoveryPlatform, DynamicDiscoverySnapshot,
+    DiscoveryTag, DynamicDiscoveryContext, DynamicDiscoveryPlatform, DynamicDiscoverySnapshot,
     DynamicDiscoverySource, DynamicDiscoveryToolStatus,
 };
 use rssh_core::state::AppState;
 use std::sync::Arc;
 use tauri::State;
+
+#[tauri::command]
+pub fn list_discovery_tags(state: State<'_, Arc<AppState>>) -> AppResult<Vec<DiscoveryTag>> {
+    let runtime = tauri::async_runtime::handle();
+    let _guard = runtime.inner().enter();
+    rssh_core::commands::discovery::list_discovery_tags(state.inner().as_ref())
+}
+
+#[tauri::command]
+pub async fn save_discovery_tags(
+    state: State<'_, Arc<AppState>>,
+    tags: Vec<DiscoveryTag>,
+    expected_tags: Vec<DiscoveryTag>,
+) -> AppResult<()> {
+    rssh_core::commands::discovery::save_discovery_tags(state.inner().as_ref(), tags, expected_tags)
+        .await
+}
+
+#[tauri::command]
+pub async fn match_discovery_tags(
+    patterns: Vec<String>,
+    names: Vec<String>,
+) -> AppResult<Vec<Option<usize>>> {
+    rssh_core::commands::discovery::match_discovery_tags(patterns, names).await
+}
 
 #[tauri::command]
 pub fn list_dynamic_discovery_sources(

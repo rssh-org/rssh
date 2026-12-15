@@ -469,6 +469,15 @@ impl DynamicDiscoveryConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryTag {
+    pub id: String,
+    pub name: String,
+    pub pattern: String,
+    pub color: String,
+    pub terminal_waves_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicDiscoverySource {
     pub id: String,
     pub name: String,
@@ -538,6 +547,14 @@ pub struct DynamicDiscoveredTarget {
     pub platform: DynamicDiscoveryPlatform,
     pub name: String,
     pub sub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     pub connector_spec: ConnectorSpec,
 }
 

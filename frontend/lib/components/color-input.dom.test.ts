@@ -6,6 +6,7 @@ import ColorInput from "./ColorInput.svelte";
 import GroupManager from "./GroupManager.svelte";
 import HighlightRuleForm from "./HighlightRuleForm.svelte";
 import { setLocale, t } from "../i18n/index.svelte.ts";
+import { toast } from "../stores/toast.svelte.ts";
 
 const { invokeMock, loadGroupsMock } = vi.hoisted(() => ({ invokeMock: vi.fn(), loadGroupsMock: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
@@ -94,6 +95,85 @@ afterEach(async () => {
 });
 
 describe("color picker form consumers", () => {
+  it("creates tags with a raw regex and waves, then edits and removes them without modifying groups", async () => {
+    invokeMock.mockResolvedValue([]);
+    const target = await renderForm(GroupManager, { tagMode: true });
+    button(target, t("discovery_tag.new")).click();
+    await settle();
+    expect(target.querySelector('input[type="number"],select')).toBeNull();
+    await fill(target.querySelector<HTMLInputElement>('input[id$="-name"]')!, "Production");
+    expect(button(target, t("common.save")).disabled).toBe(true);
+    await fill(target.querySelector<HTMLInputElement>('input[id$="-pattern"]')!, "(?i)^prod-");
+    target.querySelector<HTMLButtonElement>('button[aria-label="#FF6B6B"]')!.click();
+    target.querySelector<HTMLInputElement>('input[role="switch"]')!.click();
+    await settle();
+    expect(target.querySelector(".environment-wave")).not.toBeNull();
+    button(target, t("common.save")).click();
+    await vi.waitFor(() => expect(target.querySelector(".item-name")?.textContent).toBe("Production"));
+    const tag = { id: expect.any(String), name: "Production", pattern: "(?i)^prod-", color: "#FF6B6B", terminal_waves_enabled: true };
+    expect(invokeMock).toHaveBeenCalledWith("save_discovery_tags", { tags: [tag], expectedTags: [] });
+    target.querySelector<HTMLButtonElement>('button[aria-label="Edit Production"]')!.click();
+    await settle();
+    const pattern = target.querySelector<HTMLInputElement>('input[id$="-pattern"]')!;
+    expect(pattern.value).toBe(tag.pattern);
+    await fill(pattern, "[");
+    invokeMock.mockRejectedValueOnce(new Error("Invalid regex"));
+    button(target, t("common.save")).click();
+    await vi.waitFor(() => expect(target.querySelector('[role="alert"]')?.textContent).toContain("Invalid regex"));
+    expect(pattern.isConnected).toBe(true);
+    await fill(pattern, " prod ");
+    button(target, t("common.save")).click();
+    await vi.waitFor(() => expect(target.querySelector(".item-sub")?.textContent).toBe(" prod "));
+    const edited = { ...tag, pattern: " prod " };
+    expect(invokeMock).toHaveBeenCalledWith("save_discovery_tags", { tags: [edited], expectedTags: [tag] });
+    target.querySelector<HTMLButtonElement>('button[aria-label="Delete Production"]')!.click();
+    await vi.waitFor(() => expect(target.textContent).toContain(t("discovery_tag.empty")));
+    expect(invokeMock).toHaveBeenCalledWith("save_discovery_tags", { tags: [], expectedTags: [edited] });
+    expect(loadGroupsMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["save", "delete"])("reports a late tag %s failure after leaving the page", async (action) => {
+    const report = vi.spyOn(toast, "error").mockImplementation(() => {});
+    const tag = { id: "prod", name: "Production", pattern: "^prod", color: "#4A6CF7", terminal_waves_enabled: false };
+    invokeMock.mockResolvedValueOnce([tag]);
+    const target = await renderForm(GroupManager, { tagMode: true });
+    let reject!: (error: string) => void;
+    invokeMock.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    if (action === "save") {
+      target.querySelector<HTMLButtonElement>('button[aria-label="Edit Production"]')!.click();
+      await settle();
+      await fill(target.querySelector<HTMLInputElement>('input[id$="-pattern"]')!, "[");
+      button(target, t("common.save")).click();
+    } else {
+      target.querySelector<HTMLButtonElement>('button[aria-label="Delete Production"]')!.click();
+    }
+    await unmount(mounted.pop()!);
+    const code = action === "save" ? "discovery_tag_regex_invalid" : "discovery_tags_changed";
+    const params = { err: "unclosed character class" };
+    reject("__rssh_err__|" + JSON.stringify({ code, params }));
+    await vi.waitFor(() => expect(report).toHaveBeenCalledWith(expect.stringContaining(t(`error.${code}`, params))));
+  });
+
+  it("keeps a conflicting tag draft until an explicit reload and blocks stale retries", async () => {
+    const tag = { id: "prod", name: "Production", pattern: "^prod", color: "#4A6CF7", terminal_waves_enabled: false };
+    invokeMock.mockResolvedValueOnce([tag]);
+    const target = await renderForm(GroupManager, { tagMode: true });
+    target.querySelector<HTMLButtonElement>('button[aria-label="Edit Production"]')!.click();
+    await settle();
+    const pattern = target.querySelector<HTMLInputElement>('input[id$="-pattern"]')!;
+    await fill(pattern, "prod$");
+    invokeMock.mockRejectedValueOnce('__rssh_err__|{"code":"discovery_tags_changed"}');
+    button(target, t("common.save")).click();
+    await vi.waitFor(() => expect(target.querySelector('[role="alert"]')?.textContent).toBe(t("error.discovery_tags_changed")));
+    expect(pattern.isConnected).toBe(true);
+    expect(pattern.value).toBe("prod$");
+    expect(button(target, t("common.save")).disabled).toBe(true);
+    invokeMock.mockResolvedValueOnce([{ ...tag, pattern: "^new" }]);
+    button(target, t("discovery_tag.discard_reload")).click();
+    await settle();
+    expect(target.querySelector(".item-sub")?.textContent).toBe("^new");
+  });
+
   it("saves a new group's chosen color, wave toggle and order while blocking incomplete HEX", async () => {
     const target = await renderForm(GroupManager);
     button(target, t("group.new")).click();

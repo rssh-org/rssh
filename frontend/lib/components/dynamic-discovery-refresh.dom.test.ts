@@ -5,6 +5,7 @@ import HomeScreen from "./HomeScreen.svelte";
 import * as app from "../stores/app.svelte.ts";
 import * as discovery from "../stores/discovery.svelte.ts";
 import { setLocale, t } from "../i18n/index.svelte.ts";
+import { requestBack } from "../stores/back.svelte.ts";
 
 const invokeMock = vi.hoisted(() => vi.fn());
 const capabilities = vi.hoisted(() => ({ localDiscovery: true, cloudDiscovery: false, localPty: true, serial: false }));
@@ -32,6 +33,7 @@ function render(component: typeof DynamicDiscoverySettings | typeof HomeScreen) 
 }
 
 beforeEach(async () => {
+  localStorage.clear();
   capabilities.localDiscovery = true;
   capabilities.cloudDiscovery = false;
   setLocale("en");
@@ -57,12 +59,319 @@ afterEach(async () => {
 });
 
 describe("shared discovery refresh controls", () => {
+  it.each(["list_profiles", "list_discovery_tags"])("keeps discovered targets accessible when %s fails", async (failure) => {
+    invokeMock.mockImplementation(async command => {
+      if (command === failure) throw new Error("Unavailable");
+      if (command === "list_dynamic_discovery_sources") return [{ id: "docker", name: "Development", enabled: true, platform: "docker" }];
+      if (command === "discover_dynamic_targets") return { targets: [target], errors: [] };
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    expect(home.querySelector(".card-name")?.textContent).toBe(target.name);
+  });
+
+  it("refreshes the source title and open picker without showing renamed targets under the old label", async () => {
+    const dev = { id: "docker", name: "Development", enabled: true, platform: "docker" };
+    const prod = { ...dev, name: "Production" };
+    let sources = [dev];
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    invokeMock.mockImplementation(async command => {
+      if (command === "list_dynamic_discovery_sources") {
+        if (sources[0] === prod) await pending;
+        return sources;
+      }
+      if (command === "discover_dynamic_targets") return {
+        targets: [{ ...target, source_name: sources[0].name, name: sources[0].name + "-api" }], errors: [],
+      };
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    expect(home.textContent).toContain("Development-api");
+    const trigger = home.querySelector<HTMLButtonElement>(".source-trigger")!;
+    trigger.click();
+    await settle();
+    sources = [prod, { ...dev, id: "qa", name: "QA" }];
+    await discovery.refresh();
+    await settle();
+    expect(home.textContent).not.toContain("Production-api");
+    release();
+    await vi.waitFor(() => expect(home.querySelector('[data-source="qa"]')).not.toBeNull());
+    expect(trigger.textContent).toContain("Production");
+    expect(home.querySelector('[data-source="docker"]')?.textContent).toContain("Production");
+    expect(home.textContent).toContain("Production-api");
+  });
+
+  it("keeps folds made in another pane when toggling a different section", async () => {
+    invokeMock.mockImplementation(async command => {
+      if (command === "list_profiles") return [{ id: "1", name: "API", group_id: "prod" }, { id: "2", name: "DB" }];
+      if (command === "list_groups") return [{ id: "prod", name: "Prod", sort_order: 1 }];
+      return [];
+    });
+    const left = render(HomeScreen);
+    const right = render(HomeScreen);
+    await settle();
+    const heading = left.querySelector("h2")!;
+    heading.click();
+    heading.querySelector<HTMLElement>(".count")!.click();
+    await settle();
+    expect(left.querySelectorAll(".card-btn")).toHaveLength(2);
+    left.querySelectorAll<HTMLButtonElement>(".section-toggle")[0].click();
+    await settle();
+    right.querySelectorAll<HTMLButtonElement>(".section-toggle")[1].click();
+    await settle();
+    expect(right.querySelectorAll(".card-btn")).toHaveLength(0);
+  });
+
+  it("keeps a plain connection title when the host cannot discover targets", async () => {
+    capabilities.localDiscovery = false;
+    const home = render(HomeScreen);
+    await settle();
+    const title = home.querySelector<HTMLButtonElement>(".source-trigger")!;
+    expect(title.textContent).toContain(t("settings.section.connection_list"));
+    expect(title.disabled).toBe(true);
+    expect(title.hasAttribute("aria-expanded")).toBe(false);
+  });
+
+  it("dismisses the source picker with Escape, system Back or outside interaction", async () => {
+    const home = render(HomeScreen);
+    await settle();
+    const trigger = home.querySelector<HTMLButtonElement>(".source-trigger")!;
+    const open = async () => {
+      trigger.click();
+      await settle();
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+      expect(home.querySelector(".add-source")).not.toBeNull();
+    };
+    await open();
+    const current = home.querySelector<HTMLButtonElement>('[data-source=""][aria-current="page"]')!;
+    expect(document.activeElement).toBe(current);
+    current.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(home.querySelector(".add-source"));
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(current);
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await settle();
+    expect(document.activeElement).toBe(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    await open();
+    expect(requestBack()).toBe(true);
+    await settle();
+    expect(requestBack()).toBe(false);
+    await open();
+    document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    await settle();
+    expect(home.querySelector(".source-menu")).toBeNull();
+    await open();
+    const input = home.querySelector<HTMLInputElement>(".search-input")!;
+    input.focus();
+    await settle();
+    expect(document.activeElement).toBe(input);
+    expect(home.querySelector(".source-menu")).toBeNull();
+  });
+
+  it("isolates sources, applies tags to names, searches collapsed sections and remembers per-source controls", async () => {
+    const sources = ["a", "b", "empty", "off"].map(id => ({
+      id, name: id === "a" || id === "b" ? "Team" : id, platform: "docker", enabled: id !== "off",
+    }));
+    const tags = [{ id: "prod", name: "Production", pattern: "^prod-", color: "#123456", terminal_waves_enabled: true }];
+    const targets = ["prod-api", "cache", "prod-db"].map((name, i) => ({
+      ...target, name, id: name, source_id: i === 2 ? "b" : "a", source_name: "Team",
+    }));
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "list_profiles") return [{ id: "static", name: "prod-static", host: "localhost", port: 22 }];
+      if (command === "list_dynamic_discovery_sources") return sources;
+      if (command === "discover_dynamic_targets") return { targets, errors: [] };
+      if (command === "list_discovery_tags") return tags;
+      if (command === "match_discovery_tags") {
+        expect(args.patterns).toEqual(["^prod-"]);
+        return args.names.map((name: string) => name.startsWith("prod-") ? 0 : null);
+      }
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    const click = async (selector: string) => { home.querySelector<HTMLButtonElement>(selector)!.click(); await settle(); };
+    const pick = async (id: string) => {
+      await click(".source-trigger");
+      await click(`[data-source="${id}"]`);
+      expect(home.querySelector(".source-menu")).toBeNull();
+      expect(document.activeElement).toBe(home.querySelector(".source-trigger"));
+    };
+    const names = () => [...home.querySelectorAll(".card-name")].map(el => el.textContent);
+    expect(names()).toEqual(["prod-static"]);
+    expect(home.querySelector(".home-header, .logo, .source-tabs, .source-menu")).toBeNull();
+    expect(home.querySelector(".view-bar .source-trigger")?.textContent).toContain(t("settings.section.connection_list"));
+    await click(".source-trigger");
+    expect(home.querySelectorAll("[data-source]")).toHaveLength(4);
+    expect(home.querySelector('[data-source="a"] .count')?.textContent).toBe("2");
+    expect(home.querySelector('[data-source="empty"] .count')?.textContent).toBe("0");
+    await click(".source-trigger");
+    const input = home.querySelector<HTMLInputElement>(".search-input")!;
+    const sort = home.querySelector<HTMLElement>(`[aria-label="${t("home.sort.aria")}"]`)!;
+    const checkSearch = (source: string) => {
+      expect(sort.nextElementSibling?.querySelector('input[type="search"]')).toBe(input);
+      expect(input.getAttribute("aria-label")).toBe(t("home.search_source", { source }));
+    };
+    checkSearch(t("settings.section.connection_list"));
+    input.focus();
+    await settle();
+    expect(sort.hasAttribute("inert")).toBe(true);
+    input.blur();
+    await settle();
+    expect(sort.hasAttribute("inert")).toBe(false);
+    await click(".segmented:first-of-type button:last-child");
+    await pick("a");
+    expect(home.querySelector(".source-trigger")?.textContent).toContain("Team");
+    checkSearch("Team");
+    expect(names()).toEqual(["prod-api", "cache"]);
+    expect(home.querySelectorAll(".segmented")).toHaveLength(1);
+    expect(home.querySelector("h2")?.textContent).toContain("Production");
+    expect(home.querySelector(".summary span")?.textContent).toBe(t("home.tag_count", { sections: 1, count: 2 }));
+    await click(".segmented button:last-child");
+    await click("h2 .count");
+    expect(names()).toEqual(["prod-api", "cache"]);
+    home.querySelector("h2 button svg")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await settle();
+    expect(names()).toEqual(["cache"]);
+    input.value = "prod";
+    input.dispatchEvent(new Event("input"));
+    await settle();
+    expect(sort.hasAttribute("inert")).toBe(true);
+    expect(names()).toEqual(["prod-api"]);
+    await pick("b");
+    expect(sort.hasAttribute("inert")).toBe(false);
+    expect(input.value).toBe("");
+    expect(names()).toEqual(["prod-db"]);
+    expect(home.querySelector(".segmented .active")?.textContent).toBe("A–Z");
+    await pick("a");
+    expect(home.querySelector(".segmented .active")?.textContent).toBe("Recent");
+    expect(names()).toEqual(["cache"]);
+    await click(".fold-all");
+    expect(names()).toEqual(["prod-api", "cache"]);
+    await click(".fold-all");
+    expect(names()).toEqual([]);
+    await pick("");
+    expect(home.querySelector(".segmented .active")?.textContent).toBe("Types");
+    await pick("empty");
+    expect(names()).toEqual([]);
+    await click(".source-trigger");
+    await click(".add-source");
+    expect(app.settingsActive()).toBe(true);
+    expect(app.settingsPage()).toBe("dynamic-discovery");
+  });
+
+  it("does not open a target with an obsolete wave color while a new tag match is pending", async () => {
+    const tag = { id: "tag", name: "Dev", pattern: "container", color: "#123456", terminal_waves_enabled: true };
+    let tags = [tag];
+    let resolve!: (indices: number[]) => void;
+    const pending = new Promise<number[]>(done => { resolve = done; });
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "list_dynamic_discovery_sources") return [{ id: "docker", name: "Development", enabled: true, platform: "docker" }];
+      if (command === "discover_dynamic_targets") return { targets: [target], errors: [] };
+      if (command === "list_discovery_tags") return tags;
+      if (command === "save_discovery_tags") tags = args.tags;
+      if (command === "match_discovery_tags") return tags[0].color === tag.color ? [0] : pending;
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    await vi.waitFor(() => expect(home.querySelector("h2")?.textContent).toContain("Dev"));
+    await discovery.saveTags([{ ...tag, color: "#654321" }], tags);
+    await vi.waitFor(() => expect(home.querySelector(".card-btn")).toBeNull());
+    resolve([0]);
+    await vi.waitFor(() => expect(home.querySelector(".card-btn")).not.toBeNull());
+    home.querySelector<HTMLButtonElement>(".card-btn")!.click();
+    expect(app.activeTab()?.meta).toMatchObject({ tagColor: "#654321", tagWavesEnabled: "true" });
+    app.closeTab(app.activeTabId());
+  });
+
   const instance = { source_id: "native", region: "us-east-1", account_id: "123456789012", instance_id: "i-0123456789abcdef0" };
   const source = { id: "native", name: "AWS", platform: "aws_native", region: instance.region, enabled: true, only_ssm_available: false };
-  const aws = { ...target, id: "ec2", source_id: "native", name: "My EC2", platform: "aws_native",
+  const aws = { ...target, id: "ec2", source_id: "native", source_name: "AWS", name: "My EC2", platform: "aws_native",
     connector_spec: { type: "aws_native", ...instance } };
 
+  it("shows the current SSH over SSM destination and keeps the method button independent", async () => {
+    capabilities.cloudDiscovery = true;
+    const ssh = { credential_id: "private-id", document_name: "AWS-StartSSHSession", port_number: 2222 };
+    let targets = [{ ...aws, private_ip: "10.20.8.47", status: "running", connector_spec: { ...aws.connector_spec, ssh } }];
+    invokeMock.mockImplementation(async command => {
+      if (command === "list_dynamic_discovery_sources") return [source];
+      if (command === "discover_dynamic_targets") return { targets, errors: [] };
+      if (command === "list_credentials") return [{ id: "private-id", name: "Running", username: "ec2-user", type: "key", secret: "sensitive" }];
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    const card = home.querySelector<HTMLButtonElement>(".card-btn")!;
+    card.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+    const tip = () => home.querySelector<HTMLElement>('[role="tooltip"]');
+    await vi.waitFor(() => expect(tip()).not.toBeNull());
+    for (const value of ["AWS", "My EC2", instance.instance_id, "10.20.8.47", "SSH over SSM", "Running", "ec2-user", "2222", ssh.document_name]) {
+      expect(tip()?.textContent).toContain(value);
+    }
+    expect(Array.from(tip()!.querySelectorAll("dd.running"), row => row.textContent)).toEqual(["running"]);
+    expect(tip()?.textContent).not.toMatch(/private-id|sensitive/);
+    // Another machine entering the grid can move this card without resizing it.
+    vi.spyOn(card, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 80, 190, 62));
+    targets = [{ ...targets[0], private_ip: "10.20.8.52" }];
+    await discovery.refresh();
+    await settle();
+    expect(tip()?.textContent).toContain("10.20.8.52");
+    expect(tip()?.style.left).toBe("100px");
+    home.querySelector<HTMLButtonElement>(".method-btn")!.click();
+    await settle();
+    expect(tip()).toBeNull();
+    expect(home.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(app.activeTabId()).toBe("home");
+  });
+
+  it("waits for a fresh tag match in an open AWS dialog and rejects a renamed instance", async () => {
+    capabilities.cloudDiscovery = true;
+    let name = aws.name;
+    let tags: discovery.DiscoveryTag[] = [];
+    let resolve!: (indices: number[]) => void;
+    const pending = new Promise<number[]>(done => { resolve = done; });
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "list_dynamic_discovery_sources") return [source];
+      if (command === "discover_dynamic_targets") return { targets: [{ ...aws, name }], errors: [] };
+      if (command === "list_discovery_tags") return tags;
+      if (command === "save_discovery_tags") tags = args.tags;
+      if (command === "match_discovery_tags") return pending;
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    home.querySelector<HTMLButtonElement>(".method-btn")!.click();
+    await settle();
+    const connect = home.querySelector<HTMLButtonElement>(".modal-actions .btn-accent")!;
+    await discovery.saveTags([{ id: "prod", name: "Prod", pattern: "EC2", color: "#654321", terminal_waves_enabled: true }], []);
+    await vi.waitFor(() => expect(home.querySelector(".card-btn")).toBeNull());
+    expect(connect.disabled).toBe(true);
+    resolve([0]);
+    await vi.waitFor(() => expect(connect.disabled).toBe(false));
+    name = "Renamed EC2";
+    await discovery.refresh();
+    await settle();
+    expect(connect.disabled).toBe(true);
+    name = aws.name;
+    await discovery.refresh();
+    await settle();
+    connect.click();
+    expect(app.activeTab()?.meta).toMatchObject({ tagColor: "#654321", tagWavesEnabled: "true" });
+    app.closeTab(app.activeTabId());
+  });
+
   it("opens native AWS as a shell by default and configures standard or fixed-port SSH on the card", async () => {
+    capabilities.cloudDiscovery = true;
     let saved: app.AwsSsmSshOptions | null = null;
     let savedElsewhere = false;
     invokeMock.mockImplementation(async (command, args) => {
@@ -138,9 +447,11 @@ describe("shared discovery refresh controls", () => {
   });
 
   it("asks for a replacement when the default SSH credential no longer exists", async () => {
+    capabilities.cloudDiscovery = true;
     const ssh = { credential_id: "deleted", document_name: "ssh-session-mgmt" };
     invokeMock.mockImplementation(async (command) => {
       if (command === "discover_dynamic_targets") return { targets: [{ ...aws, connector_spec: { ...aws.connector_spec, ssh } }], errors: [] };
+      if (command === "list_dynamic_discovery_sources") return [source];
       if (command === "list_credentials") return [{ id: "replacement", name: "Ops", username: "ec2-user" }];
       return [];
     });
@@ -166,9 +477,13 @@ describe("shared discovery refresh controls", () => {
   });
 
   it("blocks one-off connections if discovery drops the target or changes its AWS account", async () => {
+    capabilities.cloudDiscovery = true;
     let account = instance.account_id;
-    invokeMock.mockImplementation(async (command) => command === "discover_dynamic_targets"
-      ? { targets: [{ ...aws, connector_spec: { ...aws.connector_spec, account_id: account } }], errors: [] } : []);
+    invokeMock.mockImplementation(async (command) => {
+      if (command === "list_dynamic_discovery_sources") return [source];
+      if (command === "discover_dynamic_targets") return { targets: [{ ...aws, connector_spec: { ...aws.connector_spec, account_id: account } }], errors: [] };
+      return [];
+    });
     await discovery.refresh();
     const home = render(HomeScreen);
     await settle();
@@ -204,7 +519,7 @@ describe("shared discovery refresh controls", () => {
     });
     const settings = render(DynamicDiscoverySettings);
     await settle();
-    settings.querySelector<HTMLButtonElement>('.toolbar button')!.click();
+    settings.querySelector<HTMLButtonElement>('.toolbar .btn-accent')!.click();
     await settle();
     expect(settings.textContent).toContain("AWS SSM (Native)");
     expect(settings.textContent).toContain("Sign in to AWS");
@@ -214,6 +529,12 @@ describe("shared discovery refresh controls", () => {
   });
 
   it("places manual and automatic controls below New source and publishes manual results to Home", async () => {
+    invokeMock.mockImplementation(async command => {
+      if (command === "list_dynamic_discovery_sources") return [{ id: "docker", name: "Development", enabled: true, platform: "docker", context: "default", shell: "sh" }];
+      if (command === "dynamic_discovery_tool_status") return { available: true, version: "1", error: null };
+      if (command === "discover_dynamic_targets") return { targets: [target], errors: [] };
+      return [];
+    });
     const home = render(HomeScreen);
     const settings = render(DynamicDiscoverySettings);
     await settle();
@@ -225,7 +546,6 @@ describe("shared discovery refresh controls", () => {
     expect(block.querySelector('input[type="number"]')).not.toBeNull();
     const refresh = [...block.querySelectorAll("button")].find((button) => button.textContent === t("dynamic_discovery.manual_refresh"))!;
     expect(refresh).toBeDefined();
-    invokeMock.mockImplementation(async (command) => command === "discover_dynamic_targets" ? { targets: [target], errors: [] } : []);
     refresh.click();
     await settle();
     expect(home.textContent).toContain("refreshed-container");

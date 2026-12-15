@@ -7,10 +7,11 @@
   import Modal from "./Modal.svelte";
   import Select from "./Select.svelte";
 
-  let { name, spec, credentials, onConnect, onClose }: {
+  let { name, spec, credentials, tagReady, onConnect, onClose }: {
     name: string;
     spec: Extract<app.ConnectorSpec, { type: "aws_native" }>;
     credentials: app.Credential[];
+    tagReady: boolean;
     onConnect: (ssh: app.AwsSsmSshOptions | null) => void;
     onClose: () => void;
   } = $props();
@@ -30,14 +31,14 @@
   onMount(() => firstChoice.focus());
   onDestroy(() => { alive = false; });
 
-  let targetAvailable = $derived(discovery.targets().some(({ connector_spec: current }) =>
-    current.type === "aws_native" && current.source_id === spec.source_id && current.region === spec.region
+  let targetAvailable = $derived(discovery.targets().some(({ name: currentName, connector_spec: current }) =>
+    currentName === name && current.type === "aws_native" && current.source_id === spec.source_id && current.region === spec.region
     && current.account_id === spec.account_id && current.instance_id === spec.instance_id));
   let options = $derived(credentials.map(c => ({ value: c.id, label: `${c.name} (${c.username})` })));
   let hasCredential = $derived(options.some(c => c.value === credentialId));
   let validSsh = $derived(hasCredential && !!documentName.trim()
     && (port === undefined || (Number.isInteger(port) && port >= 1 && port <= 65535)));
-  let valid = $derived(targetAvailable && (mode === "shell" || validSsh));
+  let valid = $derived(targetAvailable && tagReady && (mode === "shell" || validSsh));
 
   function changeDocument(value: string) {
     // A custom document may have a fixed port and reject an undeclared portNumber.
@@ -57,7 +58,7 @@
       message = "";
       try {
         const previous = await app.loadDynamicDiscoverySources();
-        if (!alive || !targetAvailable) return;
+        if (!alive || !valid) return;
         const source = previous.find(s => s.id === spec.source_id);
         if (source?.platform !== "aws_native" || !source.enabled || source.region !== spec.region
           || source.ssh?.credential_id !== initial?.credential_id
@@ -69,7 +70,7 @@
         const next = previous.map(s => s.id === source.id ? { ...source, ssh } : s);
         await app.saveDynamicDiscoverySources(next, undefined, previous);
         // Saving our own default invalidates this source's discovery results.
-        const stillAvailable = targetAvailable;
+        const stillAvailable = valid;
         discovery.sourcesChanged(previous, next);
         void discovery.refresh().catch(e => toast.error(errMsg(e)));
         if (!stillAvailable) return;

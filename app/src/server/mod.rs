@@ -291,6 +291,7 @@ fn dispatch(
         "refresh_shells" => ok(crate::commands::pty::refresh_shells()),
 
         // ---- dynamic discovery sources (CLI probes live in dispatch_async) ----
+        "list_discovery_tags" => ok(crate::commands::discovery::list_discovery_tags(state)),
         "list_dynamic_discovery_sources" => ok(
             crate::commands::discovery::list_dynamic_discovery_sources(state),
         ),
@@ -759,6 +760,17 @@ async fn dispatch_async(
             arg(&args, "index")?,
             arg(&args, "previous")?,
             arg(&args, "snippet")?,
+        )
+        .await),
+        "save_discovery_tags" => ok(crate::commands::discovery::save_discovery_tags(
+            state,
+            arg(&args, "tags")?,
+            arg(&args, "expectedTags")?,
+        )
+        .await),
+        "match_discovery_tags" => ok(crate::commands::discovery::match_discovery_tags(
+            arg(&args, "patterns")?,
+            arg(&args, "names")?,
         )
         .await),
         "save_dynamic_discovery_sources" => ok(
@@ -2774,6 +2786,61 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn headless_discovery_tags_match_in_order_and_reject_stale_edits() {
+        let (state, _dir) = test_state();
+        let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let run = |cmd, args| dispatch_async(&state, &owner, cmd, args, &tx);
+        let tags = json!([{
+            "id": "pay", "name": "Payments", "pattern": "^pay-(api|worker)-[0-9]+$",
+            "color": "#AB2345", "terminal_waves_enabled": true
+        }, {
+            "id": "api", "name": "API", "pattern": "(?i)api",
+            "color": "#45ABEF", "terminal_waves_enabled": false
+        }]);
+        assert_eq!(
+            run("list_discovery_tags", json!({})).await.unwrap(),
+            json!([])
+        );
+        run(
+            "save_discovery_tags",
+            json!({"tags": tags, "expectedTags": []}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            run(
+                "match_discovery_tags",
+                json!({
+                    "patterns": [tags[0]["pattern"], tags[1]["pattern"]],
+                    "names": ["pay-api-01", "other-API", "db"]
+                })
+            )
+            .await
+            .unwrap(),
+            json!([0, 1, null])
+        );
+        let stale = run(
+            "save_discovery_tags",
+            json!({"tags": [], "expectedTags": []}),
+        )
+        .await
+        .unwrap_err();
+        assert!(stale.as_str().unwrap().contains("discovery_tags_changed"));
+        assert_eq!(run("list_discovery_tags", json!({})).await.unwrap(), tags);
+        run(
+            "save_discovery_tags",
+            json!({"tags": [], "expectedTags": tags}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            run("list_discovery_tags", json!({})).await.unwrap(),
+            json!([])
         );
     }
 

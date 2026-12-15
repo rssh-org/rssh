@@ -235,6 +235,10 @@ fn targets(
                 platform: DynamicDiscoveryPlatform::AwsNative,
                 name,
                 sub: details.join(" · "),
+                status: Some(state),
+                private_ip: instance.private_ip_address.filter(|ip| !ip.is_empty()),
+                public_ip: instance.ip_address.filter(|ip| !ip.is_empty()),
+                image: None,
                 connector_spec: ConnectorSpec::AwsNative {
                     source_id: source.id.clone(),
                     region: region.clone(),
@@ -289,7 +293,29 @@ mod tests {
         let targets = targets(&source(), "123456789012", rows, None).unwrap();
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[0].name, "dev & staging");
+        let row = serde_json::to_value(&targets[0]).unwrap();
+        assert_eq!(row["status"], "running");
+        assert_eq!(row["private_ip"], "10.0.0.1");
+        assert!(row.get("public_ip").is_none());
+        assert!(row.get("image").is_none());
         assert!(targets[1].sub.contains("stopped"));
+    }
+
+    #[test]
+    fn ec2_public_only_address_stays_public() {
+        let xml = PAGE.replace(
+            "<privateIpAddress>10.0.0.1</privateIpAddress>",
+            "<ipAddress>203.0.113.1</ipAddress>",
+        );
+        let page: Ec2Page = quick_xml::de::from_str(&xml).unwrap();
+        let rows = targets(&source(), "123456789012", page.reservation_set.items, None).unwrap();
+        let row = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(row["public_ip"], "203.0.113.1");
+        assert!(row.get("private_ip").is_none());
+        assert_eq!(
+            row["sub"],
+            "i-1234567890abcdef0 · running · us-east-1 · 203.0.113.1"
+        );
     }
 
     #[tokio::test]

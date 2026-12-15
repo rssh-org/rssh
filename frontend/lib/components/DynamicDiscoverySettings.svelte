@@ -292,6 +292,7 @@
 
 <div class="page">
   <div class="toolbar">
+    <button class="btn btn-sm" onclick={() => app.settingsNavigate("tags")} disabled={savingSources}>{t("settings.section.tags")}</button>
     <button class="btn btn-accent btn-sm" onclick={startAdd} disabled={savingSources}>{t("dynamic_discovery.new")}</button>
   </div>
 

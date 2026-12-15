@@ -42,6 +42,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   if (component) await unmount(component);
+  vi.restoreAllMocks();
   component = undefined;
   stopViewport?.();
   stopViewport = undefined;
@@ -49,6 +50,31 @@ afterEach(async () => {
 });
 
 describe("settings page header", () => {
+  it.each([
+    ["connections", "groups", "settings.section.groups", "settings.section.connection_list", "connection.new"],
+    ["dynamic-discovery", "tags", "settings.section.tags", "settings.section.dynamic_discovery", "dynamic_discovery.new"],
+  ] as const)("opens %s management from its own toolbar and preserves parent navigation", async (parent, child, label, parentLabel, createLabel) => {
+    vi.spyOn(app, "capabilities").mockReturnValue({ ...app.capabilities(), cloudDiscovery: true });
+    invokeMock.mockImplementation(async (command) => command === "get_setting" ? null : []);
+    app.navigate(parent);
+    const target = await renderSettings();
+    const actions = target.querySelectorAll<HTMLButtonElement>(".toolbar button");
+    expect(actions[actions.length - 1].textContent?.trim()).toBe(t(createLabel));
+    const manage = actions[actions.length - 2];
+    expect(manage.textContent?.trim()).toBe(t(label));
+    manage.click();
+    await settle();
+    expect(app.settingsPage()).toBe(child);
+    expect(target.querySelector("h1")?.textContent).toBe(t(label));
+    await resize(900);
+    expect(target.querySelector(".menu-item.active")?.textContent?.trim()).toBe(t(parentLabel));
+    expect([...target.querySelectorAll(".menu-item")].map(item => item.textContent?.trim())).not.toContain(t(label));
+    await resize(400);
+    target.querySelector<HTMLButtonElement>(".settings-back")!.click();
+    await settle();
+    expect(app.settingsPage()).toBe(parent);
+  });
+
   it("keeps the same unsaved form while moving between compact and wide layouts", async () => {
     app.navigate("credential-edit");
     const target = await renderSettings();
