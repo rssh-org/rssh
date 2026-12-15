@@ -108,6 +108,60 @@ describe("Home card details", () => {
     expect(app.openTab).toHaveBeenCalledTimes(1);
   });
 
+  it("lets Escape reach the active terminal while hovering a different pane", async () => {
+    const home = await renderHome("home:a");
+    const terminal = document.createElement("textarea");
+    document.body.append(terminal);
+    app.activePane = "ssh:root";
+    terminal.focus();
+    const keydown = vi.fn();
+    terminal.addEventListener("keydown", keydown);
+    vi.useFakeTimers();
+    home.querySelector(".card-btn")!.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+    await vi.advanceTimersByTimeAsync(350);
+    expect(home.querySelector('[role="tooltip"]')).not.toBeNull();
+    const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    terminal.dispatchEvent(escape);
+    expect(keydown).toHaveBeenCalledWith(escape);
+    expect(escape.defaultPrevented).toBe(false);
+    expect(app.activePane).toBe("ssh:root");
+  });
+
+  it("keeps focus inside the preview when selecting text in a split pane", async () => {
+    const home = await renderHome("home:a");
+    home.tabIndex = 0;
+    vi.useFakeTimers();
+    home.querySelector(".card-btn")!.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+    await vi.advanceTimersByTimeAsync(350);
+    const content = home.querySelector<HTMLElement>('[role="tooltip"] .content')!;
+    // Native mouse selection focuses the nearest focusable ancestor.
+    expect(content.getAttribute("tabindex")).toBe("-1");
+    content.focus();
+    await settle();
+    expect(document.activeElement).toBe(content);
+    expect(content.isConnected).toBe(true);
+    content.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle();
+    expect(home.querySelector('[role="tooltip"]')).toBeNull();
+  });
+
+  it("switches the preview directly between cards on consecutive long presses", async () => {
+    app.loadProfiles.mockResolvedValue([
+      { id: "a", name: "A", host: "one.example", port: 22 },
+      { id: "b", name: "B", host: "two.example", port: 22 },
+    ]);
+    const home = await renderHome("home:a");
+    vi.useFakeTimers();
+    for (const card of home.querySelectorAll<HTMLButtonElement>(".card-btn")) {
+      card.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "touch", bubbles: true }));
+      await vi.advanceTimersByTimeAsync(500);
+      card.dispatchEvent(new PointerEvent("pointerup", { pointerType: "touch", bubbles: true }));
+      card.click();
+      expect(app.openTab).not.toHaveBeenCalled();
+    }
+    expect(home.querySelector('[role="tooltip"]')?.textContent).toContain("two.example");
+  });
+
   it("does not launch after a long press, or open a preview when swiping", async () => {
     const home = await renderHome("home:a");
     const card = home.querySelector<HTMLButtonElement>(".card-btn")!;

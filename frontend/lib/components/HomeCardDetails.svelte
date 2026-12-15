@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { t } from "../i18n/index.svelte.ts";
   import { createScopedBackHandler } from "../stores/back.svelte.ts";
   import AppIcon from "./AppIcon.svelte";
   import type { AppIconName } from "./app-icon";
@@ -51,8 +52,11 @@
 
   function escape(event: KeyboardEvent) {
     if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
-    event.preventDefault();
-    event.stopPropagation();
+    // A passive preview must not consume Escape from a terminal in another pane.
+    if (event.target instanceof Node && (anchor.contains(event.target) || panel.contains(event.target))) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
     onClose();
   }
 
@@ -80,12 +84,13 @@
   });
 </script>
 
-<svelte:window onresize={place} onpointerdown={outside} onfocusin={outside} />
+<!-- Dismiss the previous preview before another card handles the same event. -->
+<svelte:window onresize={place} onpointerdowncapture={outside} onfocuscapture={outside} />
 
 <div bind:this={panel} {id} class="home-details surface-menu" class:above={aboveCard} role="tooltip"
   onpointerenter={onEnter} onpointerleave={onLeave}
   oncontextmenu={e => e.stopPropagation()}>
-  <div class="content" bind:this={content}>
+  <div class="content" bind:this={content} tabindex="-1">
     <div class="context">
       <AppIcon name={item.icon} size={16} />
       <span>{context}</span>
@@ -95,7 +100,7 @@
     <dl>
       {#each item.details() as [field, value]}
         <dt>{field}</dt>
-        <dd class:running={value === "running" || value === "Running"}>{value}</dd>
+        <dd class:running={field === t("home.detail.status") && (value === "running" || value === "Running")}>{value}</dd>
       {/each}
     </dl>
   </div>

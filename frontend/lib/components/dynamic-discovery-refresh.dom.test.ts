@@ -215,7 +215,7 @@ describe("shared discovery refresh controls", () => {
     invokeMock.mockImplementation(async command => {
       if (command === "list_dynamic_discovery_sources") return [source];
       if (command === "discover_dynamic_targets") return { targets, errors: [] };
-      if (command === "list_credentials") return [{ id: "private-id", name: "Ops key", username: "ec2-user", type: "key", secret: "sensitive" }];
+      if (command === "list_credentials") return [{ id: "private-id", name: "Running", username: "ec2-user", type: "key", secret: "sensitive" }];
       return [];
     });
     await discovery.refresh();
@@ -225,9 +225,10 @@ describe("shared discovery refresh controls", () => {
     card.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
     const tip = () => home.querySelector<HTMLElement>('[role="tooltip"]');
     await vi.waitFor(() => expect(tip()).not.toBeNull());
-    for (const value of ["AWS", "My EC2", instance.instance_id, "10.20.8.47", "SSH over SSM", "Ops key", "ec2-user", "2222", ssh.document_name]) {
+    for (const value of ["AWS", "My EC2", instance.instance_id, "10.20.8.47", "SSH over SSM", "Running", "ec2-user", "2222", ssh.document_name]) {
       expect(tip()?.textContent).toContain(value);
     }
+    expect(Array.from(tip()!.querySelectorAll("dd.running"), row => row.textContent)).toEqual(["running"]);
     expect(tip()?.textContent).not.toMatch(/private-id|sensitive/);
     // Another machine entering the grid can move this card without resizing it.
     vi.spyOn(card, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 80, 190, 62));
