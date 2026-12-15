@@ -575,17 +575,6 @@
   onpointerdown={() => app.setActivePane(paneId)}
   onfocusin={() => app.setActivePane(paneId)}
 >
-  <div class="home-header">
-    <h1 class="logo">RSSH <AppIcon name="terminal" size={24} /></h1>
-    <input
-      class="search-input"
-      type="search"
-      bind:value={query}
-      aria-label={t("common.search")}
-      placeholder={t("home.search_source", { source: sourceLabel })}
-    />
-  </div>
-
   <nav class="source-tabs" aria-label={t("home.sources")}>
     <button class="source-tab" data-source="" aria-current={!sourceId ? "page" : undefined}
       onclick={() => selectSource("")}>
@@ -610,8 +599,8 @@
   <div class="view-bar">
     <div class="summary">
       <span>{summary}</span>
-      {#if !query && sections.length}
-        <button class="fold-all" onclick={() => toggleFold()}>
+      {#if allItems.length}
+        <button class="fold-all" disabled={!!query} onclick={() => toggleFold()}>
           {t(visibleSections.length < sections.length ? "home.expand_all" : "home.collapse_all")}
         </button>
       {/if}
@@ -638,19 +627,38 @@
           >{t("home.display.type")}</button>
         </div>
       {/if}
-      <div class="segmented" role="group" aria-label={t("home.sort.aria")}>
-        <button
-          type="button"
-          class:active={viewPreferences.sorting === "name"}
-          aria-pressed={viewPreferences.sorting === "name"}
-          onclick={() => setSorting("name")}
-        >{t("home.sort.az")}</button>
-        <button
-          type="button"
-          class:active={viewPreferences.sorting === "recent"}
-          aria-pressed={viewPreferences.sorting === "recent"}
-          onclick={() => setSorting("recent")}
-        >{t("home.sort.recent")}</button>
+      <div class="sort-search">
+        <div class="segmented" role="group" aria-label={t("home.sort.aria")}>
+          <button
+            type="button"
+            class:active={viewPreferences.sorting === "name"}
+            aria-pressed={viewPreferences.sorting === "name"}
+            onclick={() => setSorting("name")}
+          >{t("home.sort.az")}</button>
+          <button
+            type="button"
+            class:active={viewPreferences.sorting === "recent"}
+            aria-pressed={viewPreferences.sorting === "recent"}
+            onclick={() => setSorting("recent")}
+          >{t("home.sort.recent")}</button>
+        </div>
+        <!--
+          From Uiverse.io by krlozCJ - https://uiverse.io/krlozCJ/splendid-starfish-73
+          MIT License, Copyright (c) krlozCJ (Carlos Juárez)
+        -->
+        <div class="home-search">
+          <input
+            class="search-input"
+            type="search"
+            bind:value={query}
+            aria-label={t("home.search_source", { source: sourceLabel })}
+            placeholder={t("home.search_placeholder")}
+          />
+          <svg class="search-icon" aria-hidden="true" viewBox="0 0 512 512" fill="none" stroke="currentColor" stroke-width="32" stroke-miterlimit="10">
+            <path d="M221.09 64a157.09 157.09 0 10157.09 157.09A157.1 157.1 0 00221.09 64z" />
+            <path stroke-linecap="round" d="M338.29 338.29L448 448" />
+          </svg>
+        </div>
       </div>
     </div>
   </div>
@@ -769,10 +777,6 @@
 
 <style>
   .home { padding: clamp(12px, 3vw, 24px); flex: 1; overflow-y: auto; min-height: 0; min-width: 0; container-type: inline-size; }
-  .home-header { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 16px; margin-bottom: 12px; }
-  .logo { display: inline-flex; align-items: center; gap: 6px; font-size: 22px; color: var(--accent); font-weight: 700; white-space: nowrap; }
-  /* Keep focus from zooming the iOS viewport and clipping the navigation. */
-  .search-input { flex: 1 1 200px; min-width: min(160px, 100%); font-size: 16px; }
   .source-tabs, .view-bar, .summary, .home-controls {
     display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
   }
@@ -793,8 +797,50 @@
   }
   [aria-current="page"] .count { background: var(--accent-soft); color: var(--accent); }
   .view-bar { justify-content: space-between; margin: 14px 0 8px; }
+  /* Wrap based on the expanded search so focusing it never moves it to another row. */
+  .home-controls { justify-content: flex-end; flex: 1 1 460px; flex-wrap: nowrap; min-width: 0; }
+  .sort-search { display: flex; align-items: center; justify-content: flex-end; gap: inherit; min-width: 0; }
+  .home-search { --search-size: 40px; display: flex; position: relative; min-width: var(--search-size); }
+  .home-search .search-input {
+    appearance: none;
+    width: var(--search-size);
+    min-width: 0;
+    height: var(--search-size);
+    padding: 0 0 0 var(--search-size);
+    border: none;
+    border-radius: 50px;
+    font-size: 15px;
+    background: var(--bg);
+    box-shadow: 1.5px 1.5px 3px var(--shadow-dark),
+      -1.5px -1.5px 3px color-mix(in srgb, var(--shadow-light) 25%, transparent),
+      inset 0 0 0 var(--shadow-dark), inset 0 0 0 var(--shadow-light);
+    transition: width 0.3s ease, padding-right 0.3s ease, box-shadow 0.3s ease;
+    cursor: pointer;
+  }
+  :global([data-mode="dark"]) .search-input { color-scheme: dark; }
+  .search-input:is(:focus, :not(:placeholder-shown)) {
+    width: 200px;
+    padding-right: 12px;
+    cursor: text;
+    box-shadow: 0 0 0 var(--shadow-dark), 0 0 0 color-mix(in srgb, var(--shadow-light) 25%, transparent),
+      inset 1.5px 1.5px 3px var(--shadow-dark), inset -1.5px -1.5px 3px var(--shadow-light);
+  }
+  .search-icon {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: var(--search-size);
+    height: var(--search-size);
+    padding: 8px;
+    pointer-events: none;
+  }
+  .search-input:is(:focus, :not(:placeholder-shown)) + .search-icon {
+    pointer-events: all;
+    cursor: pointer;
+  }
   .summary { font-size: 12px; color: var(--text-sub); }
   .fold-all { font-weight: 600; padding: 6px; }
+  .fold-all:disabled { visibility: hidden; }
   .source-error { color: var(--error); overflow-wrap: anywhere; }
   .segmented {
     display: inline-flex;
@@ -899,10 +945,15 @@
   @container (max-width: 520px) {
     .source-tabs { gap: 0; }
     .source-tabs button { padding: 10px 6px; }
-    .home-controls { gap: 6px; }
+    .view-bar, .home-controls { gap: 6px; }
+    .home-controls { display: contents; }
+    .sort-search { flex-basis: 100%; }
+    .fold-all { padding-inline: 2px; }
     .segmented button { padding: 5px 8px; }
   }
   @media (pointer: coarse) {
+    /* Keep iOS from zooming the viewport when the search receives focus. */
+    .home-search .search-input { font-size: 16px; }
     .source-tabs button, .section-toggle, .segmented button, .fold-all { min-height: 44px; }
   }
 </style>

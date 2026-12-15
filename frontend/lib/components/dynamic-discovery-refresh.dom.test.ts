@@ -143,8 +143,17 @@ describe("shared discovery refresh controls", () => {
     const names = () => [...home.querySelectorAll(".card-name")].map(el => el.textContent);
     expect(names()).toEqual(["prod-static"]);
     expect(home.querySelectorAll(".source-tab")).toHaveLength(4);
+    expect(home.querySelector(".home-header, .logo")).toBeNull();
+    const input = home.querySelector<HTMLInputElement>(".search-input")!;
+    const checkSearch = (source: string) => {
+      const sort = home.querySelector(`[aria-label="${t("home.sort.aria")}"]`)!;
+      expect(sort.nextElementSibling?.querySelector('input[type="search"]')).toBe(input);
+      expect(input.getAttribute("aria-label")).toBe(t("home.search_source", { source }));
+    };
+    checkSearch(t("settings.section.connection_list"));
     await click(".segmented:first-of-type button:last-child");
     await click('[data-source="a"]');
+    checkSearch("Team");
     expect(names()).toEqual(["prod-api", "cache"]);
     expect(home.querySelectorAll(".segmented")).toHaveLength(1);
     expect(home.querySelector("h2")?.textContent).toContain("Production");
@@ -152,7 +161,6 @@ describe("shared discovery refresh controls", () => {
     await click(".segmented button:last-child");
     await click("h2 button");
     expect(names()).toEqual(["cache"]);
-    const input = home.querySelector<HTMLInputElement>(".search-input")!;
     input.value = "prod";
     input.dispatchEvent(new Event("input"));
     await settle();
