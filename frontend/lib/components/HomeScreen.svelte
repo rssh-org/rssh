@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import * as app from "../stores/app.svelte.ts";
-  import { canHandleBack } from "../stores/back.svelte.ts";
+  import { canHandleBack, createScopedBackHandler } from "../stores/back.svelte.ts";
   import * as syncStatus from "../stores/sync.svelte.ts";
   import * as discovery from "../stores/discovery.svelte.ts";
   import type {
@@ -79,6 +79,10 @@
     ? sources[0] : sources.find(item => item.id === selectedSource));
   let sourceId = $derived(source?.id ?? "");
   let sourceLabel = $derived(source?.name ?? t("settings.section.connection_list"));
+  let sourceMenuOpen = $state(false);
+  let sourcePicker: HTMLDivElement;
+  let sourceTrigger: HTMLButtonElement;
+  const registerBack = createScopedBackHandler();
   let sourceError = $derived(discovery.errors().find(error => source && error.source_id === source.id
     && error.source_name === source.name && error.platform === source.platform)?.message ?? discovery.failure());
   let methodTarget = $state<DynamicDiscoveredTarget | null>(null);
@@ -89,7 +93,46 @@
   const searchExpanded = $derived(searchFocused || !!query);
   let viewPreferences = $derived<HomeViewPreferences>(loadHomeViewPreferences(sourceId));
 
+  function closeSourceMenu() {
+    sourceMenuOpen = false;
+    sourceTrigger.focus();
+  }
+
+  function dismissOutside(event: Event) {
+    if (sourceMenuOpen && event.target instanceof Node && !sourcePicker.contains(event.target)) {
+      sourceMenuOpen = false;
+    }
+  }
+
+  $effect(() => {
+    if (!sourceMenuOpen) return;
+    if (app.activeTabId() !== paneId || app.settingsActive()) {
+      sourceMenuOpen = false;
+      return;
+    }
+    closeDetails();
+    sourcePicker.querySelector<HTMLButtonElement>('[aria-current="page"]')?.focus();
+    return registerBack({ handle: closeSourceMenu });
+  });
+
+  function handleSourceKey(event: KeyboardEvent) {
+    if (!sourceMenuOpen || event.isComposing) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeSourceMenu();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const buttons = [...sourcePicker.querySelectorAll<HTMLButtonElement>(".source-menu button")];
+      const index = buttons.findIndex(button => button === event.target);
+      const next = event.key === "ArrowDown"
+        ? buttons[index + 1] ?? buttons[0]
+        : buttons[index - 1] ?? buttons[buttons.length - 1];
+      next?.focus();
+    }
+  }
+
   function selectSource(id: string) {
+    closeSourceMenu();
     selectedSource = id;
     query = "";
     try { localStorage.setItem(activeSourceKey, id); }
@@ -349,7 +392,7 @@
   }
 
   function enterCard(event: PointerEvent, anchor: HTMLButtonElement, id: string) {
-    if (event.pointerType !== "mouse" || event.buttons) return;
+    if (sourceMenuOpen || event.pointerType !== "mouse" || event.buttons) return;
     cancelTimer();
     if (detail?.anchor === anchor) return;
     detail = null;
@@ -568,7 +611,8 @@
   }
 </script>
 
-<svelte:window onkeydown={handleHomeKey} onblur={closeDetails} />
+<svelte:window onkeydown={handleHomeKey} onblur={() => { sourceMenuOpen = false; closeDetails(); }}
+  onpointerdowncapture={dismissOutside} onfocuscapture={dismissOutside} />
 
 <div
   class="home"
@@ -578,28 +622,40 @@
   onpointerdown={() => app.setActivePane(paneId)}
   onfocusin={() => app.setActivePane(paneId)}
 >
-  <nav class="source-tabs" aria-label={t("home.sources")}>
-    <button class="source-tab" data-source="" aria-current={!sourceId ? "page" : undefined}
-      onclick={() => selectSource("")}>
-      <AppIcon name="terminal" size={16} />{t("settings.section.connection_list")}
-      <span class="count">{staticItems.length}</span>
-    </button>
-    {#each sources as item (item.id)}
-      <button class="source-tab" data-source={item.id} aria-current={sourceId === item.id ? "page" : undefined}
-        onclick={() => selectSource(item.id)}>
-        <AppIcon name={dynamicPlatformIconName(item.platform)} size={16} />
-        <span class="source-name" title={item.name}>{item.name}</span>
-        <span class="count">{sourceCounts.get(item.id) ?? 0}</span>
-      </button>
-    {/each}
-    {#if canDiscover}
-      <button class="add-source" onclick={() => app.navigate("dynamic-discovery")}>
-        <AppIcon name="add" size={15} />{t("settings.section.dynamic_discovery")}
-      </button>
-    {/if}
-  </nav>
-
   <div class="view-bar">
+    <div class="source-picker" bind:this={sourcePicker} role="presentation" onkeydown={handleSourceKey}>
+      <button class="source-trigger" bind:this={sourceTrigger} disabled={!canDiscover}
+        aria-expanded={canDiscover ? sourceMenuOpen : undefined}
+        onclick={() => sourceMenuOpen = !sourceMenuOpen}>
+        <AppIcon name={source ? dynamicPlatformIconName(source.platform) : "terminal"} size={20} />
+        <span title={sourceLabel}>{sourceLabel}</span>
+        {#if canDiscover}
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        {/if}
+      </button>
+      {#if sourceMenuOpen}
+        <nav class="source-menu surface-menu" aria-label={t("home.sources")} tabindex="-1">
+          <div class="source-caption">{t("home.sources")}</div>
+          {#each [null, ...sources] as item (item?.id ?? "")}
+            {@const id = item?.id ?? ""}
+            <button data-source={id} aria-current={sourceId === id ? "page" : undefined}
+              onclick={() => selectSource(id)}>
+              <AppIcon name={item ? dynamicPlatformIconName(item.platform) : "terminal"} size={17} />
+              <span>{item?.name ?? t("settings.section.connection_list")}</span>
+              <span class="count">{item ? sourceCounts.get(id) ?? 0 : staticItems.length}</span>
+              {#if sourceId === id}<AppIcon name="check" size={15} />{/if}
+            </button>
+            {#if !item && sources.length}<hr />{/if}
+          {/each}
+          <hr />
+          <button class="add-source" onclick={() => { sourceMenuOpen = false; app.navigate("dynamic-discovery"); }}>
+            <AppIcon name="add" size={17} />{t("settings.section.dynamic_discovery")}
+          </button>
+        </nav>
+      {/if}
+    </div>
     <div class="summary">
       <span>{summary}</span>
       {#if allItems.length}
@@ -782,27 +838,49 @@
 {/if}
 
 <style>
-  .home { padding: clamp(12px, 3vw, 24px); flex: 1; overflow-y: auto; min-height: 0; min-width: 0; container-type: inline-size; }
-  .source-tabs, .view-bar, .summary, .home-controls {
+  .home { padding: clamp(12px, 3vw, 24px); flex: 1; overflow-y: auto; min-height: 0; min-width: 0; container-type: size; }
+  .view-bar, .summary, .home-controls {
     display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
   }
-  .source-tabs { gap: 0 6px; border-bottom: 1px solid var(--divider); }
-  .source-tabs button, .fold-all, .section-toggle {
+  .view-bar { column-gap: 15px; margin-bottom: 12px; }
+  .source-picker { position: relative; min-width: 0; max-width: min(100%, 320px); margin-left: -6px; }
+  .source-picker button, .fold-all, .section-toggle {
     display: inline-flex; align-items: center; gap: 7px; max-width: 100%;
     background: transparent; border: none; cursor: pointer; font: inherit; color: var(--text-sub);
   }
-  .source-tabs button {
-    padding: 11px 10px; font-size: 13px; font-weight: 600; border-bottom: 2px solid transparent;
+  .source-picker :global(svg) { flex: none; }
+  .source-picker .source-trigger {
+    display: flex; min-height: 36px; padding: 0 8px; border-radius: var(--radius-sm);
+    color: var(--text); font-size: 17px; font-weight: 650; letter-spacing: -0.02em;
   }
-  .source-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .source-tabs [aria-current="page"] { color: var(--accent); border-color: currentColor; }
-  .source-tabs button:hover, .fold-all:hover, .section-toggle:hover:not(:disabled) { color: var(--accent); }
+  .source-trigger span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .source-trigger :global(svg:first-child) { color: var(--accent); }
+  .source-trigger svg { color: var(--text-sub); }
+  .source-trigger[aria-expanded="true"] svg { transform: rotate(180deg); }
+  .source-picker .source-trigger:disabled { opacity: 1; cursor: default; }
+  .source-trigger:hover:enabled, .source-trigger[aria-expanded="true"] { background: var(--surface); }
+  .source-menu {
+    position: absolute; left: 6px; top: calc(100% + 8px); z-index: 5;
+    width: min(254px, 100cqi); max-height: clamp(92px, 100cqh - 54px, 400px);
+    overflow-y: auto; overscroll-behavior: contain; padding: 12px 8px 8px;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .source-caption { padding: 0 10px 5px; font-size: 12px; color: var(--text-sub); font-weight: 600; }
+  .source-menu hr { height: 1px; flex: none; border: 0; background: var(--divider); margin: 5px 7px; }
+  .source-menu button {
+    flex: none; min-height: 39px; gap: 9px; padding: 6px 10px; border-radius: var(--radius-sm);
+    text-align: left; color: var(--text); overflow-wrap: anywhere;
+  }
+  .source-menu button:hover, .source-menu [aria-current="page"] { background: var(--accent-soft); color: var(--accent); }
+  .source-menu [aria-current="page"] { font-weight: 600; }
+  .source-menu .add-source, .fold-all:hover, .section-toggle:hover:not(:disabled) { color: var(--accent); }
+  .source-picker button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .count {
     font-size: 12px; font-weight: 500; line-height: 1.5; padding: 0 6px; flex-shrink: 0;
     border-radius: 6px; background: var(--surface); color: var(--text-sub); font-variant-numeric: tabular-nums;
   }
-  [aria-current="page"] .count { background: var(--accent-soft); color: var(--accent); }
-  .view-bar { justify-content: space-between; margin: 14px 0 8px; }
+  .source-menu .count { margin-left: auto; padding: 0; background: none; }
+  .source-menu [aria-current="page"] .count { color: var(--accent); }
   .home-controls { justify-content: flex-end; margin-left: auto; min-width: 0; }
   .sort-search { position: relative; display: flex; gap: inherit; }
   /* Reserve only the closed button. The field grows over the sort controls. */
@@ -853,6 +931,7 @@
     cursor: pointer;
   }
   .summary { font-size: 12px; color: var(--text-sub); }
+  .summary span { border-left: 1px solid var(--divider); padding-left: 15px; }
   .fold-all { font-weight: 600; padding: 6px; }
   .fold-all:disabled { visibility: hidden; }
   .source-error { color: var(--error); overflow-wrap: anywhere; }
@@ -956,9 +1035,12 @@
   .empty-state .cta { font-size: 13px; }
   .empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 
+  @container (max-width: 665px) {
+    .source-picker .source-trigger { font-size: 15px; }
+    .summary span { border: 0; padding-left: 0; }
+    .view-bar { column-gap: 10px; }
+  }
   @container (max-width: 520px) {
-    .source-tabs { gap: 0; }
-    .source-tabs button { padding: 10px 6px; }
     .view-bar, .home-controls { gap: 6px; }
     .fold-all { padding-inline: 2px; }
     .segmented button { padding: 5px 8px; }
@@ -966,6 +1048,6 @@
   @media (pointer: coarse) {
     /* Keep iOS from zooming the viewport when the search receives focus. */
     .home-search .search-input { font-size: 16px; }
-    .source-tabs button, .section-toggle, .segmented button, .fold-all { min-height: 44px; }
+    .source-picker .source-trigger, .source-menu button, .section-toggle, .segmented button, .fold-all { min-height: 44px; }
   }
 </style>

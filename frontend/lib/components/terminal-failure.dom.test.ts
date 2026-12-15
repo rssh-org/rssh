@@ -151,6 +151,8 @@ it("keeps discovery settings open when the Home button click bubbles to its spli
   const paneId = "home:discovery";
   app.addPane(rootId, "right", { id: paneId, type: "home", label: "" });
   await settle();
+  target.querySelector<HTMLButtonElement>(".terminal-split-layout .source-trigger")!.click();
+  await settle();
   target.querySelector<HTMLButtonElement>(".terminal-split-layout .add-source")!.click();
   await settle();
   expect(app.settingsActive()).toBe(true);

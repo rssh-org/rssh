@@ -5,6 +5,7 @@ import HomeScreen from "./HomeScreen.svelte";
 import * as app from "../stores/app.svelte.ts";
 import * as discovery from "../stores/discovery.svelte.ts";
 import { setLocale, t } from "../i18n/index.svelte.ts";
+import { requestBack } from "../stores/back.svelte.ts";
 
 const invokeMock = vi.hoisted(() => vi.fn());
 const capabilities = vi.hoisted(() => ({ localDiscovery: true, cloudDiscovery: false, localPty: true, serial: false }));
@@ -71,7 +72,7 @@ describe("shared discovery refresh controls", () => {
     expect(home.querySelector(".card-name")?.textContent).toBe(target.name);
   });
 
-  it("refreshes source tabs with discovery without showing renamed targets under the old label", async () => {
+  it("refreshes the source title and open picker without showing renamed targets under the old label", async () => {
     const dev = { id: "docker", name: "Development", enabled: true, platform: "docker" };
     const prod = { ...dev, name: "Production" };
     let sources = [dev];
@@ -91,12 +92,16 @@ describe("shared discovery refresh controls", () => {
     const home = render(HomeScreen);
     await settle();
     expect(home.textContent).toContain("Development-api");
+    const trigger = home.querySelector<HTMLButtonElement>(".source-trigger")!;
+    trigger.click();
+    await settle();
     sources = [prod, { ...dev, id: "qa", name: "QA" }];
     await discovery.refresh();
     await settle();
     expect(home.textContent).not.toContain("Production-api");
     release();
     await vi.waitFor(() => expect(home.querySelector('[data-source="qa"]')).not.toBeNull());
+    expect(trigger.textContent).toContain("Production");
     expect(home.querySelector('[data-source="docker"]')?.textContent).toContain("Production");
     expect(home.textContent).toContain("Production-api");
   });
@@ -117,7 +122,54 @@ describe("shared discovery refresh controls", () => {
     expect(right.querySelectorAll(".card-btn")).toHaveLength(0);
   });
 
-  it("isolates source tabs, applies tags to names, searches collapsed sections and remembers per-tab controls", async () => {
+  it("keeps a plain connection title when the host cannot discover targets", async () => {
+    capabilities.localDiscovery = false;
+    const home = render(HomeScreen);
+    await settle();
+    const title = home.querySelector<HTMLButtonElement>(".source-trigger")!;
+    expect(title.textContent).toContain(t("settings.section.connection_list"));
+    expect(title.disabled).toBe(true);
+    expect(title.hasAttribute("aria-expanded")).toBe(false);
+  });
+
+  it("dismisses the source picker with Escape, system Back or outside interaction", async () => {
+    const home = render(HomeScreen);
+    await settle();
+    const trigger = home.querySelector<HTMLButtonElement>(".source-trigger")!;
+    const open = async () => {
+      trigger.click();
+      await settle();
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+      expect(home.querySelector(".add-source")).not.toBeNull();
+    };
+    await open();
+    const current = home.querySelector<HTMLButtonElement>('[data-source=""][aria-current="page"]')!;
+    expect(document.activeElement).toBe(current);
+    current.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(home.querySelector(".add-source"));
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(current);
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await settle();
+    expect(document.activeElement).toBe(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    await open();
+    expect(requestBack()).toBe(true);
+    await settle();
+    expect(requestBack()).toBe(false);
+    await open();
+    document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    await settle();
+    expect(home.querySelector(".source-menu")).toBeNull();
+    await open();
+    const input = home.querySelector<HTMLInputElement>(".search-input")!;
+    input.focus();
+    await settle();
+    expect(document.activeElement).toBe(input);
+    expect(home.querySelector(".source-menu")).toBeNull();
+  });
+
+  it("isolates sources, applies tags to names, searches collapsed sections and remembers per-source controls", async () => {
     const sources = ["a", "b", "empty", "off"].map(id => ({
       id, name: id === "a" || id === "b" ? "Team" : id, platform: "docker", enabled: id !== "off",
     }));
@@ -140,10 +192,21 @@ describe("shared discovery refresh controls", () => {
     const home = render(HomeScreen);
     await settle();
     const click = async (selector: string) => { home.querySelector<HTMLButtonElement>(selector)!.click(); await settle(); };
+    const pick = async (id: string) => {
+      await click(".source-trigger");
+      await click(`[data-source="${id}"]`);
+      expect(home.querySelector(".source-menu")).toBeNull();
+      expect(document.activeElement).toBe(home.querySelector(".source-trigger"));
+    };
     const names = () => [...home.querySelectorAll(".card-name")].map(el => el.textContent);
     expect(names()).toEqual(["prod-static"]);
-    expect(home.querySelectorAll(".source-tab")).toHaveLength(4);
-    expect(home.querySelector(".home-header, .logo")).toBeNull();
+    expect(home.querySelector(".home-header, .logo, .source-tabs, .source-menu")).toBeNull();
+    expect(home.querySelector(".view-bar .source-trigger")?.textContent).toContain(t("settings.section.connection_list"));
+    await click(".source-trigger");
+    expect(home.querySelectorAll("[data-source]")).toHaveLength(4);
+    expect(home.querySelector('[data-source="a"] .count')?.textContent).toBe("2");
+    expect(home.querySelector('[data-source="empty"] .count')?.textContent).toBe("0");
+    await click(".source-trigger");
     const input = home.querySelector<HTMLInputElement>(".search-input")!;
     const sort = home.querySelector<HTMLElement>(`[aria-label="${t("home.sort.aria")}"]`)!;
     const checkSearch = (source: string) => {
@@ -158,7 +221,8 @@ describe("shared discovery refresh controls", () => {
     await settle();
     expect(sort.hasAttribute("inert")).toBe(false);
     await click(".segmented:first-of-type button:last-child");
-    await click('[data-source="a"]');
+    await pick("a");
+    expect(home.querySelector(".source-trigger")?.textContent).toContain("Team");
     checkSearch("Team");
     expect(names()).toEqual(["prod-api", "cache"]);
     expect(home.querySelectorAll(".segmented")).toHaveLength(1);
@@ -172,22 +236,23 @@ describe("shared discovery refresh controls", () => {
     await settle();
     expect(sort.hasAttribute("inert")).toBe(true);
     expect(names()).toEqual(["prod-api"]);
-    await click('[data-source="b"]');
+    await pick("b");
     expect(sort.hasAttribute("inert")).toBe(false);
     expect(input.value).toBe("");
     expect(names()).toEqual(["prod-db"]);
     expect(home.querySelector(".segmented .active")?.textContent).toBe("A–Z");
-    await click('[data-source="a"]');
+    await pick("a");
     expect(home.querySelector(".segmented .active")?.textContent).toBe("Recent");
     expect(names()).toEqual(["cache"]);
     await click(".fold-all");
     expect(names()).toEqual(["prod-api", "cache"]);
     await click(".fold-all");
     expect(names()).toEqual([]);
-    await click('[data-source=""]');
+    await pick("");
     expect(home.querySelector(".segmented .active")?.textContent).toBe("Types");
-    await click('[data-source="empty"]');
+    await pick("empty");
     expect(names()).toEqual([]);
+    await click(".source-trigger");
     await click(".add-source");
     expect(app.settingsActive()).toBe(true);
     expect(app.settingsPage()).toBe("dynamic-discovery");
