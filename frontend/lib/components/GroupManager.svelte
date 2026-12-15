@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import type { Group } from "../stores/app.svelte.ts";
   import * as app from "../stores/app.svelte.ts";
@@ -33,7 +33,9 @@
   let formOrder = $state(0);
   let formWavesEnabled = $state(false);
 
+  let destroyed = false;
   onMount(refresh);
+  onDestroy(() => { destroyed = true; });
 
   async function refresh() {
     busy = true;
@@ -102,7 +104,7 @@
         await refresh();
       }
     } catch (error) {
-      if (!tagMode) toast.error(`${t(editId ? "toast.error.save" : "toast.error.add")}: ${errMsg(error)}`);
+      if (destroyed || !tagMode) toast.error(`${t(editId ? "toast.error.save" : "toast.error.add")}: ${errMsg(error)}`);
       else if (errCoded(error)?.code === "discovery_tags_changed") loadError = errMsg(error);
       else formError = errMsg(error);
     } finally {
@@ -121,7 +123,7 @@
         groups = await app.loadGroups();
       }
     } catch (error) {
-      if (errCoded(error)?.code === "discovery_tags_changed") loadError = errMsg(error);
+      if (!destroyed && errCoded(error)?.code === "discovery_tags_changed") loadError = errMsg(error);
       else toast.error(`${t("toast.error.delete")}: ${errMsg(error)}`);
     } finally {
       deleting = null;

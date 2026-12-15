@@ -94,12 +94,13 @@ export function parseHomeViewPreferences(raw: string | null): HomeViewPreference
   }
 }
 
-export function loadHomeViewPreferences(sourceId = ""): HomeViewPreferences {
-  if (typeof localStorage === "undefined") return defaultHomeViewPreferences();
+export function loadHomeViewPreferences(sourceId = "", fallback = defaultHomeViewPreferences()): HomeViewPreferences {
+  if (typeof localStorage === "undefined") return fallback;
   try {
-    return parseHomeViewPreferences(localStorage.getItem(homeViewStorageKey(sourceId)));
+    const raw = localStorage.getItem(homeViewStorageKey(sourceId));
+    return raw === null ? fallback : parseHomeViewPreferences(raw);
   } catch {
-    return defaultHomeViewPreferences();
+    return fallback;
   }
 }
 
@@ -117,17 +118,7 @@ export function updateHomeViewPreferences(
   update: Partial<HomeViewPreferences>,
   sourceId = "",
 ): HomeViewPreferences {
-  let latest = current;
-  if (typeof localStorage !== "undefined") {
-    try {
-      const raw = localStorage.getItem(homeViewStorageKey(sourceId));
-      if (raw !== null) latest = parseHomeViewPreferences(raw);
-    } catch {
-      // Keep the in-memory value when storage is unavailable.
-    }
-  }
-
-  const next = { ...latest, ...update };
+  const next = { ...loadHomeViewPreferences(sourceId, current), ...update };
   saveHomeViewPreferences(next, sourceId);
   return next;
 }

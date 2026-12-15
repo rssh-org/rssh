@@ -146,6 +146,22 @@ afterEach(async () => {
   document.body.innerHTML = "";
 });
 
+it("keeps discovery settings open when the Home button click bubbles to its split pane", async () => {
+  vi.spyOn(runtime, "capabilities").mockReturnValue({ ...runtime.capabilities(), cloudDiscovery: true });
+  const paneId = "home:discovery";
+  app.addPane(rootId, "right", { id: paneId, type: "home", label: "" });
+  await settle();
+  target.querySelector<HTMLButtonElement>(".terminal-split-layout .add-source")!.click();
+  await settle();
+  expect(app.settingsActive()).toBe(true);
+  expect(app.settingsPage()).toBe("dynamic-discovery");
+  expect(target.querySelector("#discovery-refresh-title")).not.toBeNull();
+  app.closeSettings();
+  await settle();
+  expect(app.activePaneId()).toBe(paneId);
+  expect(app.terminalConnectionStatus(rootId)).toBe("connected");
+});
+
 it("opens native AWS without a local PTY and routes input, output, errors, and close by session", async () => {
   const previous = mocks.invoke.getMockImplementation()!;
   mocks.invoke.mockImplementation(async (command, args) => command === "aws_ssm_open" ? args.sessionId : previous(command, args));

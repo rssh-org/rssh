@@ -1606,7 +1606,8 @@
                                     {layout}
                                     activePaneId={workspace.id === app.activeWorkspaceId() ? app.activePaneId() : workspace.id}
                                     onActivate={(tabId) => {
-                                        if (workspace.id === app.activeWorkspaceId()) app.setActivePane(tabId);
+                                        // A click bubbling from Home may have just opened settings.
+                                        if (!app.settingsActive() && workspace.id === app.activeWorkspaceId()) app.setActivePane(tabId);
                                     }}
                                     onResize={(path, ratio) => app.resizeLayoutPath(workspace.id, path, ratio)}
                                     onClose={closeTerminalPane}

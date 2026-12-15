@@ -58,6 +58,65 @@ afterEach(async () => {
 });
 
 describe("shared discovery refresh controls", () => {
+  it.each(["list_profiles", "list_discovery_tags"])("keeps discovered targets accessible when %s fails", async (failure) => {
+    invokeMock.mockImplementation(async command => {
+      if (command === failure) throw new Error("Unavailable");
+      if (command === "list_dynamic_discovery_sources") return [{ id: "docker", name: "Development", enabled: true, platform: "docker" }];
+      if (command === "discover_dynamic_targets") return { targets: [target], errors: [] };
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    expect(home.querySelector(".card-name")?.textContent).toBe(target.name);
+  });
+
+  it("refreshes source tabs with discovery without showing renamed targets under the old label", async () => {
+    const dev = { id: "docker", name: "Development", enabled: true, platform: "docker" };
+    const prod = { ...dev, name: "Production" };
+    let sources = [dev];
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    invokeMock.mockImplementation(async command => {
+      if (command === "list_dynamic_discovery_sources") {
+        if (sources[0] === prod) await pending;
+        return sources;
+      }
+      if (command === "discover_dynamic_targets") return {
+        targets: [{ ...target, source_name: sources[0].name, name: sources[0].name + "-api" }], errors: [],
+      };
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    expect(home.textContent).toContain("Development-api");
+    sources = [prod, { ...dev, id: "qa", name: "QA" }];
+    await discovery.refresh();
+    await settle();
+    expect(home.textContent).not.toContain("Production-api");
+    release();
+    await vi.waitFor(() => expect(home.querySelector('[data-source="qa"]')).not.toBeNull());
+    expect(home.querySelector('[data-source="docker"]')?.textContent).toContain("Production");
+    expect(home.textContent).toContain("Production-api");
+  });
+
+  it("keeps folds made in another pane when toggling a different section", async () => {
+    invokeMock.mockImplementation(async command => {
+      if (command === "list_profiles") return [{ id: "1", name: "API", group_id: "prod" }, { id: "2", name: "DB" }];
+      if (command === "list_groups") return [{ id: "prod", name: "Prod", sort_order: 1 }];
+      return [];
+    });
+    const left = render(HomeScreen);
+    const right = render(HomeScreen);
+    await settle();
+    left.querySelectorAll<HTMLButtonElement>(".section-toggle")[0].click();
+    await settle();
+    right.querySelectorAll<HTMLButtonElement>(".section-toggle")[1].click();
+    await settle();
+    expect(right.querySelectorAll(".card-btn")).toHaveLength(0);
+  });
+
   it("isolates source tabs, applies tags to names, searches collapsed sections and remembers per-tab controls", async () => {
     const sources = ["a", "b", "empty", "off"].map(id => ({
       id, name: id === "a" || id === "b" ? "Team" : id, platform: "docker", enabled: id !== "off",
@@ -146,8 +205,45 @@ describe("shared discovery refresh controls", () => {
 
   const instance = { source_id: "native", region: "us-east-1", account_id: "123456789012", instance_id: "i-0123456789abcdef0" };
   const source = { id: "native", name: "AWS", platform: "aws_native", region: instance.region, enabled: true, only_ssm_available: false };
-  const aws = { ...target, id: "ec2", source_id: "native", name: "My EC2", platform: "aws_native",
+  const aws = { ...target, id: "ec2", source_id: "native", source_name: "AWS", name: "My EC2", platform: "aws_native",
     connector_spec: { type: "aws_native", ...instance } };
+
+  it("waits for a fresh tag match in an open AWS dialog and rejects a renamed instance", async () => {
+    capabilities.cloudDiscovery = true;
+    let name = aws.name;
+    let tags: discovery.DiscoveryTag[] = [];
+    let resolve!: (indices: number[]) => void;
+    const pending = new Promise<number[]>(done => { resolve = done; });
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "list_dynamic_discovery_sources") return [source];
+      if (command === "discover_dynamic_targets") return { targets: [{ ...aws, name }], errors: [] };
+      if (command === "list_discovery_tags") return tags;
+      if (command === "save_discovery_tags") tags = args.tags;
+      if (command === "match_discovery_tags") return pending;
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    home.querySelector<HTMLButtonElement>(".method-btn")!.click();
+    await settle();
+    const connect = home.querySelector<HTMLButtonElement>(".modal-actions .btn-accent")!;
+    await discovery.saveTags([{ id: "prod", name: "Prod", pattern: "EC2", color: "#654321", terminal_waves_enabled: true }], []);
+    await vi.waitFor(() => expect(home.querySelector(".card-btn")).toBeNull());
+    expect(connect.disabled).toBe(true);
+    resolve([0]);
+    await vi.waitFor(() => expect(connect.disabled).toBe(false));
+    name = "Renamed EC2";
+    await discovery.refresh();
+    await settle();
+    expect(connect.disabled).toBe(true);
+    name = aws.name;
+    await discovery.refresh();
+    await settle();
+    connect.click();
+    expect(app.activeTab()?.meta).toMatchObject({ tagColor: "#654321", tagWavesEnabled: "true" });
+    app.closeTab(app.activeTabId());
+  });
 
   it("opens native AWS as a shell by default and configures standard or fixed-port SSH on the card", async () => {
     capabilities.cloudDiscovery = true;

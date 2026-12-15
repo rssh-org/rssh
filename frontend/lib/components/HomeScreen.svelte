@@ -51,7 +51,14 @@
   const canDiscover = $derived(app.capabilities().localDiscovery || app.capabilities().cloudDiscovery);
   let sources = $state<app.DynamicDiscoverySource[]>([]);
   let tags = $state.raw<discovery.DiscoveryTag[]>([]);
-  let dynamicTargets = $derived(discovery.targets());
+  let dynamicTargets = $derived.by(() => {
+    const byId = new Map(sources.map(s => [s.id, s]));
+    return discovery.targets().filter(target => {
+      const source = byId.get(target.source_id);
+      return source && source.name === target.source_name && source.platform === target.platform;
+    });
+  });
+  let tagsRevision = $state(-1);
   let tagsByName = $state.raw<Map<string, discovery.DiscoveryTag | undefined> | null>(null);
   let sourceCounts = $derived.by(() => {
     const counts = new Map<string, number>();
@@ -70,7 +77,8 @@
     ? sources[0] : sources.find(item => item.id === selectedSource));
   let sourceId = $derived(source?.id ?? "");
   let sourceLabel = $derived(source?.name ?? t("settings.section.connection_list"));
-  let sourceError = $derived(discovery.errors().find(error => error.source_id === sourceId)?.message ?? discovery.failure());
+  let sourceError = $derived(discovery.errors().find(error => source && error.source_id === source.id
+    && error.source_name === source.name && error.platform === source.platform)?.message ?? discovery.failure());
   let methodTarget = $state<DynamicDiscoveredTarget | null>(null);
   let methodButton: HTMLButtonElement | null = null;
   let query = $state("");
@@ -101,8 +109,6 @@
         loadedGroups,
         loadedSerial,
         loadedTelnet,
-        loadedSources,
-        loadedTags,
       ] = await Promise.all([
         app.loadProfiles(),
         app.loadCredentials(),
@@ -110,8 +116,6 @@
         app.loadGroups(),
         app.capabilities().serial ? app.loadSerialProfiles() : Promise.resolve([]),
         app.loadTelnetProfiles(),
-        canDiscover ? app.loadDynamicDiscoverySources().catch(e => { toast.error(errMsg(e)); return []; }) : [],
-        canDiscover ? discovery.loadTags().catch(e => { toast.error(errMsg(e)); return []; }) : [],
       ]);
       return {
         loadedProfiles,
@@ -120,8 +124,6 @@
         loadedGroups,
         loadedSerial,
         loadedTelnet,
-        loadedSources,
-        loadedTags,
       };
     },
     applyStatic: (loaded) => {
@@ -131,22 +133,37 @@
       groups = loaded.loadedGroups;
       serialProfiles = loaded.loadedSerial;
       telnetProfiles = loaded.loadedTelnet;
-      sources = loaded.loadedSources.filter(s => s.enabled &&
+    },
+    onError: (error) => toast.error(errMsg(error)),
+  });
+
+  const discoveryRefresh = createHomeRefresh({
+    loadStatic: () => Promise.all([
+      app.loadDynamicDiscoverySources(),
+      discovery.loadTags().catch(error => { toast.error(errMsg(error)); return []; }),
+    ]),
+    applyStatic: ([loadedSources, loadedTags]) => {
+      sources = loadedSources.filter(s => s.enabled &&
         (s.platform === "aws_native" ? app.capabilities().cloudDiscovery : app.capabilities().localDiscovery));
+      tagsRevision = discovery.configurationRevision();
       // A new rule set invalidates every old color. Background target refreshes
       // can keep showing names already matched by the same rules.
-      if (JSON.stringify(tags) !== JSON.stringify(loaded.loadedTags)) {
-        tags = loaded.loadedTags;
+      if (JSON.stringify(tags) !== JSON.stringify(loadedTags)) {
+        tags = loadedTags;
         tagsByName = tags.length ? new Map() : null;
       }
     },
     onError: (error) => toast.error(errMsg(error)),
   });
 
+  function tagReady(name: string) {
+    return tagsRevision === discovery.configurationRevision() && (!tagsByName || tagsByName.has(name));
+  }
+
   $effect(() => {
     const rules = tags;
-    if (!rules.length || !dynamicTargets.length) return;
-    const names = [...new Set(dynamicTargets.map(target => target.name))];
+    if (!rules.length || !discovery.targets().length || app.activeWorkspaceId() !== workspaceId || app.settingsActive()) return;
+    const names = [...new Set(discovery.targets().map(target => target.name))];
     let cancelled = false;
     discovery.matchTags(rules, names).then(matches => {
       if (!cancelled) tagsByName = matches;
@@ -221,7 +238,7 @@
   ]);
 
   let allItems = $derived(sourceId ? dynamicTargets
-    .filter(target => target.source_id === sourceId && (!tagsByName || tagsByName.has(target.name)))
+    .filter(target => target.source_id === sourceId && tagReady(target.name))
     .map((target): HomeItem => {
       const tag = tagsByName?.get(target.name);
       const presentation = dynamicTargetPresentation(target);
@@ -365,13 +382,22 @@
 
   $effect(() => {
     syncStatus.configurationRevision();
-    discovery.configurationRevision();
     if (app.activeWorkspaceId() !== workspaceId || app.settingsActive()) {
       homeRefresh.cancel();
       return;
     }
     void homeRefresh.refresh();
     return () => homeRefresh.cancel();
+  });
+
+  $effect(() => {
+    if (!canDiscover || app.activeWorkspaceId() !== workspaceId || app.settingsActive()) return;
+    syncStatus.configurationRevision();
+    discovery.configurationRevision();
+    // A refresh can see source edits made outside this window's storage domain.
+    discovery.targets();
+    void discoveryRefresh.refresh();
+    return () => discoveryRefresh.cancel();
   });
 
   // Clear the selection whenever any layout input changes — otherwise the
@@ -396,9 +422,10 @@
   }
 
   function toggleFold(key?: string) {
-    const next = new Set(collapsed);
+    // Sibling panes share storage but don't receive each other's storage events.
+    const next = new Set(loadHomeViewPreferences(sourceId, viewPreferences).collapsed);
     const keys = key ? [key] : sections.map(section => section.key);
-    const expand = key ? next.has(key) : visibleSections.length < sections.length;
+    const expand = key ? collapsed.has(key) : visibleSections.length < sections.length;
     for (const id of keys) {
       if (expand) next.delete(id);
       else next.add(id);
@@ -642,6 +669,7 @@
 
 {#if methodTarget?.connector_spec.type === "aws_native" && app.activeTabId() === paneId && !app.settingsActive()}
   <AwsConnectionDialog name={methodTarget.name} spec={methodTarget.connector_spec} {credentials}
+    tagReady={tagReady(methodTarget.name)}
     onClose={closeMethodDialog} onConnect={connectWithMethod} />
 {/if}
 

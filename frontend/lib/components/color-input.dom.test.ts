@@ -6,6 +6,7 @@ import ColorInput from "./ColorInput.svelte";
 import GroupManager from "./GroupManager.svelte";
 import HighlightRuleForm from "./HighlightRuleForm.svelte";
 import { setLocale, t } from "../i18n/index.svelte.ts";
+import { toast } from "../stores/toast.svelte.ts";
 
 const { invokeMock, loadGroupsMock } = vi.hoisted(() => ({ invokeMock: vi.fn(), loadGroupsMock: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
@@ -129,6 +130,28 @@ describe("color picker form consumers", () => {
     await vi.waitFor(() => expect(target.textContent).toContain(t("discovery_tag.empty")));
     expect(invokeMock).toHaveBeenCalledWith("save_discovery_tags", { tags: [], expectedTags: [edited] });
     expect(loadGroupsMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["save", "delete"])("reports a late tag %s failure after leaving the page", async (action) => {
+    const report = vi.spyOn(toast, "error").mockImplementation(() => {});
+    const tag = { id: "prod", name: "Production", pattern: "^prod", color: "#4A6CF7", terminal_waves_enabled: false };
+    invokeMock.mockResolvedValueOnce([tag]);
+    const target = await renderForm(GroupManager, { tagMode: true });
+    let reject!: (error: string) => void;
+    invokeMock.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    if (action === "save") {
+      target.querySelector<HTMLButtonElement>('button[aria-label="Edit Production"]')!.click();
+      await settle();
+      await fill(target.querySelector<HTMLInputElement>('input[id$="-pattern"]')!, "[");
+      button(target, t("common.save")).click();
+    } else {
+      target.querySelector<HTMLButtonElement>('button[aria-label="Delete Production"]')!.click();
+    }
+    await unmount(mounted.pop()!);
+    const code = action === "save" ? "discovery_tag_regex_invalid" : "discovery_tags_changed";
+    const params = { err: "unclosed character class" };
+    reject("__rssh_err__|" + JSON.stringify({ code, params }));
+    await vi.waitFor(() => expect(report).toHaveBeenCalledWith(expect.stringContaining(t(`error.${code}`, params))));
   });
 
   it("keeps a conflicting tag draft until an explicit reload and blocks stale retries", async () => {
