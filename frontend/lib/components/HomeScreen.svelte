@@ -84,6 +84,9 @@
   let methodTarget = $state<DynamicDiscoveredTarget | null>(null);
   let methodButton: HTMLButtonElement | null = null;
   let query = $state("");
+  let sortHeight = $state(0);
+  let searchFocused = $state(false);
+  const searchExpanded = $derived(searchFocused || !!query);
   let viewPreferences = $derived<HomeViewPreferences>(loadHomeViewPreferences(sourceId));
 
   function selectSource(id: string) {
@@ -627,8 +630,9 @@
           >{t("home.display.type")}</button>
         </div>
       {/if}
-      <div class="sort-search">
-        <div class="segmented" role="group" aria-label={t("home.sort.aria")}>
+      <div class="sort-search" style:--search-size="{sortHeight}px">
+        <div class="segmented" role="group" aria-label={t("home.sort.aria")}
+          bind:offsetHeight={sortHeight} inert={searchExpanded}>
           <button
             type="button"
             class:active={viewPreferences.sorting === "name"}
@@ -646,13 +650,15 @@
           From Uiverse.io by krlozCJ - https://uiverse.io/krlozCJ/splendid-starfish-73
           MIT License, Copyright (c) krlozCJ (Carlos Juárez)
         -->
-        <div class="home-search">
+        <div class="home-search" class:expanded={searchExpanded}>
           <input
             class="search-input"
             type="search"
             bind:value={query}
+            onfocus={() => searchFocused = true}
+            onblur={() => searchFocused = false}
             aria-label={t("home.search_source", { source: sourceLabel })}
-            placeholder={t("home.search_placeholder")}
+            placeholder="{t('common.search')}…"
           />
           <svg class="search-icon" aria-hidden="true" viewBox="0 0 512 512" fill="none" stroke="currentColor" stroke-width="32" stroke-miterlimit="10">
             <path d="M221.09 64a157.09 157.09 0 10157.09 157.09A157.1 157.1 0 00221.09 64z" />
@@ -797,29 +803,37 @@
   }
   [aria-current="page"] .count { background: var(--accent-soft); color: var(--accent); }
   .view-bar { justify-content: space-between; margin: 14px 0 8px; }
-  /* Wrap based on the expanded search so focusing it never moves it to another row. */
-  .home-controls { justify-content: flex-end; flex: 1 1 460px; flex-wrap: nowrap; min-width: 0; }
-  .sort-search { display: flex; align-items: center; justify-content: flex-end; gap: inherit; min-width: 0; }
-  .home-search { --search-size: 40px; display: flex; position: relative; min-width: var(--search-size); }
+  .home-controls { justify-content: flex-end; margin-left: auto; min-width: 0; }
+  .sort-search { position: relative; display: flex; gap: inherit; }
+  /* Reserve only the closed button. The field grows over the sort controls. */
+  .sort-search::after { content: ""; width: var(--search-size); }
+  .sort-search .segmented { transition: opacity 0.15s ease; }
+  .sort-search .segmented[inert] { opacity: 0; }
+  .home-search {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: var(--search-size);
+    border-radius: 50px;
+    transition: width 0.3s ease, box-shadow 0.3s ease;
+  }
+  .home-search.expanded { width: 100%; box-shadow: var(--shadow-menu); }
   .home-search .search-input {
     appearance: none;
-    width: var(--search-size);
-    min-width: 0;
-    height: var(--search-size);
+    width: 100%;
+    height: 100%;
     padding: 0 0 0 var(--search-size);
     border: none;
-    border-radius: 50px;
+    border-radius: inherit;
     font-size: 15px;
     background: var(--bg);
     box-shadow: 1.5px 1.5px 3px var(--shadow-dark),
       -1.5px -1.5px 3px color-mix(in srgb, var(--shadow-light) 25%, transparent),
       inset 0 0 0 var(--shadow-dark), inset 0 0 0 var(--shadow-light);
-    transition: width 0.3s ease, padding-right 0.3s ease, box-shadow 0.3s ease;
+    transition: padding-right 0.3s ease, box-shadow 0.3s ease;
     cursor: pointer;
   }
   :global([data-mode="dark"]) .search-input { color-scheme: dark; }
-  .search-input:is(:focus, :not(:placeholder-shown)) {
-    width: 200px;
+  .expanded .search-input {
     padding-right: 12px;
     cursor: text;
     box-shadow: 0 0 0 var(--shadow-dark), 0 0 0 color-mix(in srgb, var(--shadow-light) 25%, transparent),
@@ -831,10 +845,10 @@
     left: 0;
     width: var(--search-size);
     height: var(--search-size);
-    padding: 8px;
+    padding: calc(var(--search-size) * 0.2);
     pointer-events: none;
   }
-  .search-input:is(:focus, :not(:placeholder-shown)) + .search-icon {
+  .expanded .search-icon {
     pointer-events: all;
     cursor: pointer;
   }
@@ -946,8 +960,6 @@
     .source-tabs { gap: 0; }
     .source-tabs button { padding: 10px 6px; }
     .view-bar, .home-controls { gap: 6px; }
-    .home-controls { display: contents; }
-    .sort-search { flex-basis: 100%; }
     .fold-all { padding-inline: 2px; }
     .segmented button { padding: 5px 8px; }
   }

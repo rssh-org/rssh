@@ -145,12 +145,18 @@ describe("shared discovery refresh controls", () => {
     expect(home.querySelectorAll(".source-tab")).toHaveLength(4);
     expect(home.querySelector(".home-header, .logo")).toBeNull();
     const input = home.querySelector<HTMLInputElement>(".search-input")!;
+    const sort = home.querySelector<HTMLElement>(`[aria-label="${t("home.sort.aria")}"]`)!;
     const checkSearch = (source: string) => {
-      const sort = home.querySelector(`[aria-label="${t("home.sort.aria")}"]`)!;
       expect(sort.nextElementSibling?.querySelector('input[type="search"]')).toBe(input);
       expect(input.getAttribute("aria-label")).toBe(t("home.search_source", { source }));
     };
     checkSearch(t("settings.section.connection_list"));
+    input.focus();
+    await settle();
+    expect(sort.hasAttribute("inert")).toBe(true);
+    input.blur();
+    await settle();
+    expect(sort.hasAttribute("inert")).toBe(false);
     await click(".segmented:first-of-type button:last-child");
     await click('[data-source="a"]');
     checkSearch("Team");
@@ -164,8 +170,10 @@ describe("shared discovery refresh controls", () => {
     input.value = "prod";
     input.dispatchEvent(new Event("input"));
     await settle();
+    expect(sort.hasAttribute("inert")).toBe(true);
     expect(names()).toEqual(["prod-api"]);
     await click('[data-source="b"]');
+    expect(sort.hasAttribute("inert")).toBe(false);
     expect(input.value).toBe("");
     expect(names()).toEqual(["prod-db"]);
     expect(home.querySelector(".segmented .active")?.textContent).toBe("A–Z");

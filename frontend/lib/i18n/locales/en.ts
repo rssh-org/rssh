@@ -441,7 +441,6 @@ const en = {
   "home.empty.cta": "Create a connection in Settings → Connection List or import from another tool.",
   "home.sources": "Connection sources",
   "home.search_source": "Search connections in {source}",
-  "home.search_placeholder": "Type to search...",
   "home.group_count": "Groups {sections} · Connections {count}",
   "home.type_count": "Types {sections} · Connections {count}",
   "home.tag_count": "Tags {sections} · Connections {count}",

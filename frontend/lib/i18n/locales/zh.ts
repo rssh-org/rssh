@@ -443,7 +443,6 @@ const zh: Messages = {
   "home.empty.cta": "在设置的连接清单里新建连接，或从其他工具导入。",
   "home.sources": "连接来源",
   "home.search_source": "搜索「{source}」中的连接",
-  "home.search_placeholder": "输入关键词搜索…",
   "home.group_count": "{sections} 个分组 · {count} 个连接",
   "home.type_count": "{sections} 个类型 · {count} 个连接",
   "home.tag_count": "{sections} 个标签 · {count} 个连接",
