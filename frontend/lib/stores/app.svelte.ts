@@ -786,7 +786,7 @@ export type ArrowDir = "A" | "B" | "C" | "D";
 /* ─── Per-tab terminal controls ─── */
 interface TerminalControls {
   getSelection(): string;
-  paste(text: string): void;
+  paste(): Promise<void>;
   /** Raw control sequences (Esc/Tab); distinct from line-oriented user text. */
   writeControl(text: string): void;
   sendArrow(dir: ArrowDir, mod: number): void;
@@ -820,8 +820,8 @@ export function sendArrow(dir: ArrowDir, mod: number) {
 export function terminalGetSelection(tabId: string): string {
   return _terminalControls.get(tabId)?.getSelection() ?? "";
 }
-export function terminalPaste(tabId: string, text: string) {
-  _terminalControls.get(tabId)?.paste(text);
+export async function terminalPaste(tabId: string) {
+  await _terminalControls.get(tabId)?.paste();
 }
 /** Send user text to the active terminal honoring its EOL. */
 export function sendTextToActiveTerminal(text: string) {
