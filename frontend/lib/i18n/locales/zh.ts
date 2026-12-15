@@ -468,6 +468,18 @@ const zh: Messages = {
   "home.type.docker": "Docker",
   "home.type.kubernetes": "Kubernetes",
   "home.type.aws_ssm": "AWS SSM（CLI）",
+  "home.detail.public_key": "公钥",
+  "home.detail.instance_id": "实例 ID",
+  "home.detail.private_ip": "私网 IP",
+  "home.detail.public_ip": "公网 IP",
+  "home.detail.region": "区域",
+  "home.detail.status": "状态",
+  "home.detail.image": "镜像",
+  "home.detail.container_id": "容器 ID",
+  "home.detail.context": "上下文",
+  "home.detail.namespace": "命名空间",
+  "home.detail.container": "容器",
+  "home.detail.summary": "详情",
 
   // ── Profile 编辑器 ──
   "profile.name": "名称",

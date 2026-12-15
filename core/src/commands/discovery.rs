@@ -1020,6 +1020,10 @@ fn parse_docker_ps(
                 platform: DynamicDiscoveryPlatform::Docker,
                 name: container_name.clone(),
                 sub: format!("{} · {} · {}", row.image, row.status, context),
+                status: Some(row.status),
+                private_ip: None,
+                public_ip: None,
+                image: Some(row.image),
                 connector_spec: ConnectorSpec::DockerExec {
                     context: context.to_string(),
                     container_id: row.id,
@@ -1147,6 +1151,10 @@ fn parse_k8s_pods(
                 platform: DynamicDiscoveryPlatform::K8s,
                 name,
                 sub: format!("{namespace} · Running · {context}"),
+                status: Some(phase.to_string()),
+                private_ip: None,
+                public_ip: None,
+                image: None,
                 connector_spec: ConnectorSpec::KubectlExec {
                     context: context.to_string(),
                     namespace: namespace.clone(),
@@ -1321,6 +1329,10 @@ fn parse_ec2_instances(
                 platform: DynamicDiscoveryPlatform::AwsSsm,
                 name,
                 sub,
+                status: Some(instance.state.name),
+                private_ip: instance.private_ip_address.filter(|ip| !ip.is_empty()),
+                public_ip: instance.public_ip_address.filter(|ip| !ip.is_empty()),
+                image: None,
                 connector_spec: ConnectorSpec::AwsSsm {
                     profile: profile.to_string(),
                     region: region.to_string(),
@@ -1686,8 +1698,9 @@ mod tests {
               "PrivateIpAddress": "10.0.0.1", "PublicIpAddress": "203.0.113.1",
               "Tags": [{ "Key": "Name", "Value": "Web" }] },
             { "InstanceId": "i-windows", "State": { "Name": "running" },
-              "Platform": "windows" },
-            { "InstanceId": "i-stopped", "State": { "Name": "stopped" } },
+              "Platform": "windows", "PublicIpAddress": "203.0.113.2" },
+            { "InstanceId": "i-stopped", "State": { "Name": "stopped" },
+              "PrivateIpAddress": "10.0.0.3" },
             { "InstanceId": "i-terminated", "State": { "Name": "terminated" } },
             { "InstanceId": "i-shutting-down", "State": { "Name": "shutting-down" } }
         ]}] })
@@ -1710,6 +1723,15 @@ mod tests {
         assert!(targets[0].sub.contains("10.0.0.1"));
         assert!(targets[0].sub.contains("203.0.113.1"));
         assert!(targets[0].sub.contains("running"));
+        let rows = serde_json::to_value(&targets).unwrap();
+        assert_eq!(rows[0]["status"], "running");
+        assert_eq!(rows[0]["private_ip"], "10.0.0.1");
+        assert_eq!(rows[0]["public_ip"], "203.0.113.1");
+        assert!(rows[0].get("image").is_none());
+        assert!(rows[1].get("private_ip").is_none());
+        assert_eq!(rows[1]["public_ip"], "203.0.113.2");
+        assert_eq!(rows[2]["private_ip"], "10.0.0.3");
+        assert!(rows[2].get("public_ip").is_none());
         let linux = serde_json::to_value(&targets[0].connector_spec).unwrap();
         assert!(linux.get("shell").is_none());
         let windows = serde_json::to_value(&targets[1].connector_spec).unwrap();
@@ -2027,6 +2049,16 @@ mod tests {
         let targets = parse_docker_ps(&docker_source(), "prod", "sh", out).unwrap();
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].id, "docker_exec:prod:abc123");
+        let mut row = serde_json::to_value(&targets[0]).unwrap();
+        assert_eq!(row["sub"], "nginx:latest · Up 2 minutes · prod");
+        assert_eq!(row["image"], "nginx:latest");
+        assert_eq!(row["status"], "Up 2 minutes");
+        assert!(row.get("private_ip").is_none());
+        assert!(row.get("public_ip").is_none());
+        row.as_object_mut().unwrap().remove("image");
+        row.as_object_mut().unwrap().remove("status");
+        let legacy: DynamicDiscoveredTarget = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap(), row);
         assert!(matches!(
             targets[0].connector_spec,
             ConnectorSpec::DockerExec { .. }
@@ -2085,6 +2117,12 @@ mod tests {
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[0].name, "api-123/api");
         assert_eq!(targets[1].name, "api-123/sidecar");
+        for target in &targets {
+            assert_eq!(target.sub, "default · Running · stage");
+            let row = serde_json::to_value(target).unwrap();
+            assert_eq!(row["status"], "Running");
+            assert!(row.get("image").is_none());
+        }
         assert!(matches!(
             targets[0].connector_spec,
             ConnectorSpec::KubectlExec { .. }

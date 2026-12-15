@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import HomeScreen from "./HomeScreen.svelte";
 import { setLocale } from "../i18n/index.svelte.ts";
-import { registerBackHandler } from "../stores/back.svelte.ts";
+import { registerBackHandler, requestBack } from "../stores/back.svelte.ts";
 
 const app = vi.hoisted(() => ({
   activePane: "home:a",
@@ -70,8 +70,92 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   for (const component of components.splice(0)) await unmount(component);
   document.body.innerHTML = "";
+});
+
+describe("Home card details", () => {
+  it("ignores a quick pass, allows moving into the preview and dismisses with Escape", async () => {
+    const home = await renderHome("home:a");
+    const card = home.querySelector<HTMLButtonElement>(".card-btn")!;
+    const tip = () => home.querySelector<HTMLElement>('[role="tooltip"]');
+    vi.useFakeTimers();
+    const mouse = (el: Element, type: string) => el.dispatchEvent(new PointerEvent(type, { pointerType: "mouse" }));
+    mouse(card, "pointerenter");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(tip()).toBeNull();
+    mouse(card, "pointerleave");
+    await vi.advanceTimersByTimeAsync(400);
+    expect(tip()).toBeNull();
+    mouse(card, "pointerenter");
+    await vi.advanceTimersByTimeAsync(350);
+    expect(tip()?.textContent).toContain("Production");
+    expect(tip()?.textContent).toContain("example.com");
+    expect(card.getAttribute("aria-describedby")).toBe(tip()!.id);
+    mouse(card, "pointerleave");
+    mouse(tip()!, "pointerenter");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(tip()).not.toBeNull();
+    const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    card.dispatchEvent(escape);
+    await settle();
+    expect(escape.defaultPrevented).toBe(true);
+    expect(tip()).toBeNull();
+    expect(app.openTab).not.toHaveBeenCalled();
+    card.click();
+    expect(app.openTab).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not launch after a long press, or open a preview when swiping", async () => {
+    const home = await renderHome("home:a");
+    const card = home.querySelector<HTMLButtonElement>(".card-btn")!;
+    const touch = (type: string, clientY = 10) => card.dispatchEvent(new PointerEvent(type, {
+      pointerType: "touch", clientY, bubbles: true,
+    }));
+    vi.useFakeTimers();
+    touch("pointerdown");
+    touch("pointermove", 55);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(home.querySelector('[role="tooltip"]')).toBeNull();
+    touch("pointercancel");
+    touch("pointerdown");
+    await vi.advanceTimersByTimeAsync(600);
+    touch("pointerup");
+    card.click();
+    expect(home.querySelector('[role="tooltip"]')).not.toBeNull();
+    expect(app.openTab).not.toHaveBeenCalled();
+    expect(requestBack()).toBe(true);
+    await settle();
+    expect(home.querySelector('[role="tooltip"]')).toBeNull();
+    touch("pointerdown");
+    touch("pointerup");
+    card.click();
+    expect(app.openTab).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the preview above a bottom edge card and clears it on scroll or removal", async () => {
+    const home = await renderHome("home:a");
+    const card = home.querySelector<HTMLButtonElement>(".card-btn")!;
+    vi.spyOn(card, "getBoundingClientRect").mockReturnValue(new DOMRect(window.innerWidth - 202, window.innerHeight - 65, 190, 62));
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(340);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(230);
+    vi.useFakeTimers();
+    const hover = () => card.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+    hover();
+    await vi.advanceTimersByTimeAsync(350);
+    const tip = home.querySelector<HTMLElement>('[role="tooltip"]')!;
+    expect(tip.style.bottom).toBe("75px");
+    expect(parseFloat(tip.style.left) + 340).toBeLessThan(window.innerWidth);
+    home.querySelector(".home")!.dispatchEvent(new Event("scroll"));
+    await settle();
+    expect(home.querySelector('[role="tooltip"]')).toBeNull();
+    hover();
+    home.querySelector<HTMLButtonElement>(".section-toggle")!.click();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(home.querySelector('[role="tooltip"]')).toBeNull();
+  });
 });
 
 describe("Home in split panes", () => {

@@ -547,6 +547,14 @@ pub struct DynamicDiscoveredTarget {
     pub platform: DynamicDiscoveryPlatform,
     pub name: String,
     pub sub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     pub connector_spec: ConnectorSpec,
 }
 

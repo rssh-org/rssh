@@ -180,6 +180,10 @@ export interface DynamicDiscoveredTarget {
   platform: DynamicPlatform;
   name: string;
   sub: string;
+  status?: string;
+  private_ip?: string;
+  public_ip?: string;
+  image?: string;
   connector_spec: ConnectorSpec;
 }
 export interface DynamicDiscoveryError {

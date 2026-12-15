@@ -466,6 +466,18 @@ const en = {
   "home.type.docker": "Docker",
   "home.type.kubernetes": "Kubernetes",
   "home.type.aws_ssm": "AWS SSM (CLI)",
+  "home.detail.public_key": "Public key",
+  "home.detail.instance_id": "Instance ID",
+  "home.detail.private_ip": "Private IP",
+  "home.detail.public_ip": "Public IP",
+  "home.detail.region": "Region",
+  "home.detail.status": "Status",
+  "home.detail.image": "Image",
+  "home.detail.container_id": "Container ID",
+  "home.detail.context": "Context",
+  "home.detail.namespace": "Namespace",
+  "home.detail.container": "Container",
+  "home.detail.summary": "Details",
 
   // ── Profile editor ──
   "profile.name": "Name",

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import * as app from "../stores/app.svelte.ts";
   import { canHandleBack } from "../stores/back.svelte.ts";
   import * as syncStatus from "../stores/sync.svelte.ts";
@@ -16,7 +16,9 @@
   import { errMsg, locale, t } from "../i18n/index.svelte.ts";
   import { toast } from "../stores/toast.svelte.ts";
   import { createHomeRefresh } from "./home-refresh.ts";
-  import { homeHoverScroll } from "./home-hover-scroll.ts";
+  import HomeCardDetails from "./HomeCardDetails.svelte";
+  import { dynamicDetails, forwardDetails, serialDetails, sshDetails, telnetDetails } from "./home-details.ts";
+  import { isTouchContextMenu } from "../input.ts";
   import { forwardDetail } from "./connection-list.ts";
   import AppIcon from "./AppIcon.svelte";
   import AwsConnectionDialog from "./AwsConnectionDialog.svelte";
@@ -187,6 +189,7 @@
     icon: AppIconName;
     iconClass: string;
     pinProfileId: string | null;
+    details: () => [string, string][];
     awsTarget?: DynamicDiscoveredTarget;
     open: () => void;
   }
@@ -214,6 +217,7 @@
         sub: `${cred?.username ?? "?"}@${p.host}:${p.port}`,
         icon: connectionIconName("ssh"), iconClass: "", groupId: p.group_id ?? null,
         pinProfileId: p.id, open: () => connectProfile(p),
+        details: () => sshDetails(p, credentials, profiles),
       };
     }),
     ...forwards.map((f): HomeItem => ({
@@ -222,18 +226,21 @@
       icon: connectionIconName("forward"),
       iconClass: "fwd", groupId: f.group_id ?? null,
       pinProfileId: null, open: () => openForward(f),
+      details: () => forwardDetails(f, profiles),
     })),
     ...serialProfiles.map((s): HomeItem => ({
       kind: "serial", id: `serial:${s.id}`, name: s.name,
       sub: `${s.port} · ${s.baud_rate}`,
       icon: connectionIconName("serial"), iconClass: "serial", groupId: s.group_id ?? null,
       pinProfileId: null, open: () => app.connectSerialProfile(s, paneId),
+      details: () => serialDetails(s),
     })),
     ...telnetProfiles.map((tp): HomeItem => ({
       kind: "telnet", id: `telnet:${tp.id}`, name: tp.name,
       sub: `${tp.host}:${tp.port}`,
       icon: connectionIconName("telnet"), iconClass: "telnet", groupId: tp.group_id ?? null,
       pinProfileId: null, open: () => app.connectTelnetProfile(tp, paneId),
+      details: () => telnetDetails(tp),
     })),
   ]);
 
@@ -254,6 +261,7 @@
         groupId: tag?.id ?? null,
         pinProfileId: null,
         awsTarget: target.connector_spec.type === "aws_native" ? target : undefined,
+        details: () => dynamicDetails(target, credentials),
         open: () => app.connectDynamicTarget(target, paneId, undefined, tag),
       };
     }) : staticItems);
@@ -311,6 +319,63 @@
   let visibleSections = $derived(sections.filter(section => section.offset >= 0));
   let navItems = $derived(visibleSections.flatMap((section) => section.items));
 
+  const detailId = $props.id();
+  let detail = $state.raw<{ anchor: HTMLButtonElement; id: string; touch: boolean } | null>(null);
+  // Resolve against the current snapshot, including when a refresh reuses the same card.
+  let detailItem = $derived(detail && navItems.find(item => item.id === detail?.id));
+  let detailTimer: ReturnType<typeof setTimeout>;
+  let press: PointerEvent | null = null;
+  let held: HTMLButtonElement | null = null;
+
+  function cancelTimer() {
+    clearTimeout(detailTimer);
+    press = null;
+  }
+
+  function closeDetails() {
+    cancelTimer();
+    detail = null;
+  }
+  onDestroy(cancelTimer);
+
+  function showDetails(anchor: HTMLButtonElement, id: string, touch = false) {
+    cancelTimer();
+    if (!anchor.isConnected || app.activeWorkspaceId() !== workspaceId || app.settingsActive()) return;
+    if (touch) held = anchor;
+    detail = { anchor, id, touch };
+  }
+
+  function enterCard(event: PointerEvent, anchor: HTMLButtonElement, id: string) {
+    if (event.pointerType !== "mouse" || event.buttons) return;
+    cancelTimer();
+    if (detail?.anchor === anchor) return;
+    detail = null;
+    detailTimer = setTimeout(() => showDetails(anchor, id), 350);
+  }
+
+  function leaveCard(event: PointerEvent) {
+    if (event.pointerType !== "mouse") return;
+    cancelTimer();
+    if (detail) detailTimer = setTimeout(closeDetails, 160);
+  }
+
+  function pressCard(event: PointerEvent, anchor: HTMLButtonElement, id: string) {
+    closeDetails();
+    held = null;
+    if (event.pointerType !== "touch" && event.pointerType !== "pen") return;
+    press = event;
+    detailTimer = setTimeout(() => showDetails(anchor, id, true), 480);
+  }
+
+  function moveCard(event: PointerEvent) {
+    if (press && Math.hypot(press.clientX - event.clientX, press.clientY - event.clientY) > 10) cancelTimer();
+  }
+
+  $effect(() => {
+    if (app.activeWorkspaceId() !== workspaceId || app.settingsActive() || methodTarget
+      || (detail && (!detailItem || !detail.anchor.isConnected))) closeDetails();
+  });
+
   function getCols(): number {
     const el = homeElement.querySelector(".grid");
     if (!el) return 3;
@@ -334,6 +399,7 @@
       && (target.matches(".grid") || !!target.closest(".card-btn"));
     // Menus, dialog buttons and other panes retain their own keyboard behavior.
     if (!fromGrid && target !== document.body && target !== homeElement && target !== homeElement.closest(".pane")) return;
+    if (e.key.startsWith("Arrow") || e.key === "Enter") closeDetails();
     const total = navItems.length;
     if (!total) return;
 
@@ -499,12 +565,13 @@
   }
 </script>
 
-<svelte:window onkeydown={handleHomeKey} />
+<svelte:window onkeydown={handleHomeKey} onblur={closeDetails} />
 
 <div
   class="home"
   bind:this={homeElement}
   role="presentation"
+  onscroll={closeDetails}
   onpointerdown={() => app.setActivePane(paneId)}
   onfocusin={() => app.setActivePane(paneId)}
 >
@@ -611,18 +678,35 @@
         {#if section.offset >= 0}
           <div class="grid" aria-labelledby={headingId}>
             {#each section.items as it, i (it.id)}
-              <div class="card-wrap" use:homeHoverScroll={[it.name, it.sub]}>
+              <div class="card-wrap">
                 <button
                   class="card-btn surface-raised"
                   class:selected={navIdx === section.offset + i}
                   class:has-method={!!it.awsTarget}
-                  onfocus={() => { navIdx = section.offset + i; }}
-                  onclick={e => activate(it, e.currentTarget)}
+                  aria-describedby={detail?.id === it.id ? detailId : undefined}
+                  onpointerenter={e => enterCard(e, e.currentTarget, it.id)}
+                  onpointerleave={leaveCard}
+                  onpointerdown={e => pressCard(e, e.currentTarget, it.id)}
+                  onpointermove={moveCard}
+                  onpointerup={cancelTimer}
+                  onpointercancel={cancelTimer}
+                  oncontextmenu={e => {
+                    if (isTouchContextMenu(e)) { e.preventDefault(); e.stopPropagation(); }
+                  }}
+                  onfocus={e => {
+                    navIdx = section.offset + i;
+                    if (!press && e.currentTarget.matches(":focus-visible")) showDetails(e.currentTarget, it.id);
+                  }}
+                  onclick={e => {
+                    if (held === e.currentTarget) { held = null; return; }
+                    closeDetails();
+                    activate(it, e.currentTarget);
+                  }}
                 >
                   <div class="card-icon {it.iconClass}"><AppIcon name={it.icon} size={20} /></div>
                   <div class="card-body">
-                    <div class="card-name"><span class="card-text">{it.name}</span></div>
-                    <div class="card-sub"><span class="card-text">{it.sub}</span></div>
+                    <div class="card-name">{it.name}</div>
+                    <div class="card-sub">{it.sub}</div>
                   </div>
                 </button>
                 {#if it.awsTarget}
@@ -666,6 +750,16 @@
     </div>
   {/if}
 </div>
+
+{#if detail && detailItem}
+  {@const group = (source ? tags : groups).find(g => g.id === detailItem?.groupId)}
+  {#key detail.anchor}
+    <HomeCardDetails id={detailId} anchor={detail.anchor} touch={detail.touch}
+      item={detailItem} context={source?.name ?? (detailItem.kind === "ssh" ? "SSH" : kindLabel(detailItem.kind))}
+      label={group?.name ?? t(source ? "home.untagged" : "profile.ungrouped")} color={group?.color}
+      onClose={closeDetails} onEnter={cancelTimer} onLeave={leaveCard} />
+  {/key}
+{/if}
 
 {#if methodTarget?.connector_spec.type === "aws_native" && app.activeTabId() === paneId && !app.settingsActive()}
   <AwsConnectionDialog name={methodTarget.name} spec={methodTarget.connector_spec} {credentials}
@@ -774,11 +868,11 @@
     display: flex; align-items: flex-start; gap: calc(12px * var(--density));
     padding: calc(14px * var(--density)); text-align: left; width: 100%;
     border: none; cursor: pointer; font-family: inherit;
-    transition: box-shadow 0.2s, transform 0.1s;
+    transition: box-shadow 0.2s;
   }
-  .card-btn:hover { transform: translateY(-2px); }
+  .card-btn[aria-describedby] { outline: 1px solid var(--accent); outline-offset: -1px; }
   .card-btn.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
-  .card-btn:active { box-shadow: var(--pressed); transform: translateY(0); }
+  .card-btn:active { box-shadow: var(--pressed); }
 
   .card-icon {
     width: 36px; height: 36px; border-radius: 10px;
@@ -795,7 +889,7 @@
   .card-body { flex: 1; min-width: 0; }
   .card-name { font-weight: 600; font-size: 14px; color: var(--text); margin-bottom: 2px; overflow: hidden; white-space: nowrap; }
   .card-sub { font-size: 12px; color: var(--text-sub); font-family: var(--term-font); overflow: hidden; white-space: nowrap; }
-  .card-text { display: block; overflow: hidden; text-overflow: ellipsis; }
+  .card-name, .card-sub { text-overflow: ellipsis; }
 
   .empty-state { text-align: center; padding: 60px 24px; color: var(--text-dim); }
   .empty-state p { margin-bottom: 12px; }

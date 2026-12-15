@@ -208,6 +208,41 @@ describe("shared discovery refresh controls", () => {
   const aws = { ...target, id: "ec2", source_id: "native", source_name: "AWS", name: "My EC2", platform: "aws_native",
     connector_spec: { type: "aws_native", ...instance } };
 
+  it("shows the current SSH over SSM destination and keeps the method button independent", async () => {
+    capabilities.cloudDiscovery = true;
+    const ssh = { credential_id: "private-id", document_name: "AWS-StartSSHSession", port_number: 2222 };
+    let targets = [{ ...aws, private_ip: "10.20.8.47", status: "running", connector_spec: { ...aws.connector_spec, ssh } }];
+    invokeMock.mockImplementation(async command => {
+      if (command === "list_dynamic_discovery_sources") return [source];
+      if (command === "discover_dynamic_targets") return { targets, errors: [] };
+      if (command === "list_credentials") return [{ id: "private-id", name: "Ops key", username: "ec2-user", type: "key", secret: "sensitive" }];
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    const card = home.querySelector<HTMLButtonElement>(".card-btn")!;
+    card.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+    const tip = () => home.querySelector<HTMLElement>('[role="tooltip"]');
+    await vi.waitFor(() => expect(tip()).not.toBeNull());
+    for (const value of ["AWS", "My EC2", instance.instance_id, "10.20.8.47", "SSH over SSM", "Ops key", "ec2-user", "2222", ssh.document_name]) {
+      expect(tip()?.textContent).toContain(value);
+    }
+    expect(tip()?.textContent).not.toMatch(/private-id|sensitive/);
+    // Another machine entering the grid can move this card without resizing it.
+    vi.spyOn(card, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 80, 190, 62));
+    targets = [{ ...targets[0], private_ip: "10.20.8.52" }];
+    await discovery.refresh();
+    await settle();
+    expect(tip()?.textContent).toContain("10.20.8.52");
+    expect(tip()?.style.left).toBe("100px");
+    home.querySelector<HTMLButtonElement>(".method-btn")!.click();
+    await settle();
+    expect(tip()).toBeNull();
+    expect(home.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(app.activeTabId()).toBe("home");
+  });
+
   it("waits for a fresh tag match in an open AWS dialog and rejects a renamed instance", async () => {
     capabilities.cloudDiscovery = true;
     let name = aws.name;
