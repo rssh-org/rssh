@@ -213,6 +213,64 @@ describe("Home card details", () => {
 });
 
 describe("Home in split panes", () => {
+  it("starts a search in the active Home and returns to the filtered grid on Enter", async () => {
+    app.loadProfiles.mockResolvedValue([
+      { id: "1", name: "Prod API", host: "one.test", port: 22 },
+      { id: "2", name: "Staging", host: "two.test", port: 22 },
+    ]);
+    const pane = await renderHome("home:a");
+    const sibling = await renderHome("home:b");
+    const input = pane.querySelector<HTMLInputElement>(".search-input")!;
+    const press = async (key: string, options: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options });
+      document.activeElement!.dispatchEvent(event);
+      await settle();
+      return event.defaultPrevented;
+    };
+    expect(await press("P", { shiftKey: true })).toBe(true);
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe("P");
+    expect(input.closest(".home-search")?.classList.contains("expanded")).toBe(true);
+    expect(sibling.querySelector<HTMLInputElement>(".search-input")!.value).toBe("");
+    expect(await press("r")).toBe(false); // Normal editing belongs to the input.
+    input.value = "Pr";
+    input.dispatchEvent(new Event("input"));
+    await settle();
+    expect(await press("Enter", { isComposing: true })).toBe(false);
+    expect(document.activeElement).toBe(input);
+    expect(await press("Enter")).toBe(true);
+    expect(document.activeElement).toBe(pane.querySelector(".home"));
+    expect(input.value).toBe("Pr");
+    expect(pane.querySelectorAll(".card-btn")).toHaveLength(1);
+    await press("Enter", { repeat: true });
+    expect(pane.querySelector(".card-btn.selected")).toBeNull();
+    expect(app.openTab).not.toHaveBeenCalled();
+    await press("ArrowRight");
+    expect(pane.querySelector(".card-btn.selected .card-name")?.textContent).toBe("Prod API");
+    await press("Enter");
+    expect(app.openTab).toHaveBeenCalledWith(expect.objectContaining({ label: "Prod API" }), "home:a");
+  });
+
+  it("accepts letters from Home controls but leaves shortcuts, IME and other inputs alone", async () => {
+    const pane = await renderHome("home:a");
+    const toggle = pane.querySelector<HTMLButtonElement>(".section-toggle")!;
+    const input = pane.querySelector<HTMLInputElement>(".search-input")!;
+    const outside = document.createElement("textarea");
+    document.body.append(outside);
+    const key = (options: KeyboardEventInit = {}) =>
+      new KeyboardEvent("keydown", { key: "p", bubbles: true, cancelable: true, ...options });
+    for (const options of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { isComposing: true }, { key: "1" }]) {
+      expect(document.body.dispatchEvent(key(options))).toBe(true);
+    }
+    expect(outside.dispatchEvent(key())).toBe(true);
+    expect(input.value).toBe("");
+    toggle.focus();
+    toggle.dispatchEvent(key());
+    await settle();
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe("p");
+  });
+
   it.each(["home", "home:a"])("navigates %s from body focus and yields to transient UI", async (paneId) => {
     app.workspace = "home";
     app.activePane = "home";
@@ -231,7 +289,7 @@ describe("Home in split panes", () => {
 
     const unregister = registerBackHandler({ handle: vi.fn() });
     try {
-      for (const key of ["ArrowDown", "Enter"]) {
+      for (const key of ["ArrowDown", "Enter", "p"]) {
         const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
         document.body.dispatchEvent(event);
         expect(event.defaultPrevented).toBe(false);

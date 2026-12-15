@@ -115,6 +115,11 @@ describe("shared discovery refresh controls", () => {
     const left = render(HomeScreen);
     const right = render(HomeScreen);
     await settle();
+    const heading = left.querySelector("h2")!;
+    heading.click();
+    heading.querySelector<HTMLElement>(".count")!.click();
+    await settle();
+    expect(left.querySelectorAll(".card-btn")).toHaveLength(2);
     left.querySelectorAll<HTMLButtonElement>(".section-toggle")[0].click();
     await settle();
     right.querySelectorAll<HTMLButtonElement>(".section-toggle")[1].click();
@@ -229,7 +234,10 @@ describe("shared discovery refresh controls", () => {
     expect(home.querySelector("h2")?.textContent).toContain("Production");
     expect(home.querySelector(".summary span")?.textContent).toBe(t("home.tag_count", { sections: 1, count: 2 }));
     await click(".segmented button:last-child");
-    await click("h2 button");
+    await click("h2 .count");
+    expect(names()).toEqual(["prod-api", "cache"]);
+    home.querySelector("h2 button svg")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await settle();
     expect(names()).toEqual(["cache"]);
     input.value = "prod";
     input.dispatchEvent(new Event("input"));

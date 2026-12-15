@@ -87,6 +87,7 @@
     && error.source_name === source.name && error.platform === source.platform)?.message ?? discovery.failure());
   let methodTarget = $state<DynamicDiscoveredTarget | null>(null);
   let methodButton: HTMLButtonElement | null = null;
+  let searchInput: HTMLInputElement;
   let query = $state("");
   let sortHeight = $state(0);
   let searchFocused = $state(false);
@@ -438,13 +439,36 @@
   }
 
   function handleHomeKey(e: KeyboardEvent) {
-    if (e.defaultPrevented || app.activeTabId() !== paneId || app.settingsActive() || canHandleBack()) return;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    if (app.activeTabId() !== paneId || app.settingsActive() || canHandleBack()) return;
     if (!(e.target instanceof Element) || !homeElement) return;
     const target = e.target;
-    const fromGrid = homeElement.contains(target)
-      && (target.matches(".grid") || !!target.closest(".card-btn"));
-    // Menus, dialog buttons and other panes retain their own keyboard behavior.
-    if (!fromGrid && target !== document.body && target !== homeElement && target !== homeElement.closest(".pane")) return;
+    if (target === searchInput) {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        homeElement.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    const fromPage = target === document.body || target === homeElement || target === homeElement.closest(".pane");
+    const inHome = homeElement.contains(target);
+    const fromGrid = inHome && (target.matches(".grid") || !!target.closest(".card-btn"));
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[a-zA-Z]$/.test(e.key)) {
+      // Switching sources or returning from another tab can leave focus on the button.
+      const fromButton = (inHome && target.matches("button"))
+        || (paneId === "home" && target.hasAttribute("data-home-trigger"));
+      if (!fromPage && !fromGrid && !fromButton) return;
+      e.preventDefault();
+      closeDetails();
+      query += e.key;
+      searchInput.focus();
+      return;
+    }
+
+    // Keep native button navigation and don't launch a result by holding Enter in search.
+    if (!fromPage && !fromGrid) return;
+    if (e.key === "Enter" && e.repeat) { e.preventDefault(); return; }
     if (e.key.startsWith("Arrow") || e.key === "Enter") closeDetails();
     const total = navItems.length;
     if (!total) return;
@@ -618,6 +642,7 @@
   class="home"
   bind:this={homeElement}
   role="presentation"
+  tabindex="-1"
   onscroll={closeDetails}
   onpointerdown={() => app.setActivePane(paneId)}
   onfocusin={() => app.setActivePane(paneId)}
@@ -710,6 +735,7 @@
           <input
             class="search-input"
             type="search"
+            bind:this={searchInput}
             bind:value={query}
             onfocus={() => searchFocused = true}
             onblur={() => searchFocused = false}
@@ -742,8 +768,8 @@
             {/if}
             {#if section.color}<span class="marker" style:background={section.color}></span>{/if}
             {section.label}
-            <span class="count">{section.items.length}</span>
           </button>
+          <span class="count">{section.items.length}</span>
         </h2>
         {#if section.offset >= 0}
           <div class="grid" aria-labelledby={headingId}>
@@ -966,9 +992,12 @@
   }
 
   .home section + section { border-top: 1px solid var(--divider); }
-  .section-label { padding: 0; font-size: 14px; font-weight: 600; text-transform: none; letter-spacing: normal; }
+  .section-label {
+    display: flex; align-items: center; gap: 7px;
+    padding: 0; font-size: 14px; font-weight: 600; text-transform: none; letter-spacing: normal;
+  }
   .section-toggle {
-    width: 100%; text-align: left; padding: 13px 0; color: var(--text); overflow-wrap: anywhere;
+    min-width: 0; text-align: left; padding: 13px 0; color: var(--text); overflow-wrap: anywhere;
   }
   .section-toggle:disabled { cursor: default; opacity: 1; }
   .section-toggle svg { flex: none; color: var(--text-sub); }

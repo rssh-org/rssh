@@ -143,6 +143,7 @@
     ondrop={onDrop}
     ondragend={onDragEnd}
     title={label}
+    data-home-trigger={item.kind === "tab" && item.tab.type === "home" ? "true" : undefined}
     data-transfers-trigger={item.kind === "downloads" ? "true" : undefined}
     style={styleAttr}
 >
