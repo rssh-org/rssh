@@ -41,7 +41,7 @@
 <td width="50%" valign="top">
 
 ### MCP 连接本地 AI Agent
-让 Codex、Claude Code 通过 MCP 复用 RSSH 已连接的终端，结合本地代码排障。命令审核和执行记录保留在 RSSH。
+让 Codex、Claude Code 通过 MCP 复用 RSSH 已连接的终端，结合本地代码排障。命令审核和执行记录保留在 RSSH。[使用指南](https://github.com/rssh-org/docs/blob/main/mcp-server-zh.md)
 
 <img src="https://rssh.ofcoder.com/welcome-mcp.gif" alt="MCP：Codex 结合本地代码与已有 RSSH 会话排查登录失败" width="400">
 

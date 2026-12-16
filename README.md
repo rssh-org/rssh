@@ -41,7 +41,7 @@ Not another chat box. Nothing to install on your servers — it works like a hum
 <td width="50%" valign="top">
 
 ### MCP for your local agent
-Let Codex or Claude Code use already connected RSSH terminals over MCP, alongside your local code. Review commands and execution history in RSSH.
+Let Codex or Claude Code use already connected RSSH terminals over MCP, alongside your local code. Review commands and execution history in RSSH. [MCP guide](https://github.com/rssh-org/docs/blob/main/mcp-server.md)
 
 <img src="https://rssh.ofcoder.com/welcome-mcp.gif" alt="MCP: Codex investigates a login failure using local code and an existing RSSH session" width="400">
 
