@@ -41,7 +41,9 @@
 <td width="50%" valign="top">
 
 ### MCP 连接本地 AI Agent
-让 Codex、Claude Code 通过 [RSSH 内置的 MCP 服务端](#mcp-服务端)复用已有 SSH 会话，结合本地代码排障。命令审核和执行记录保留在 RSSH。
+在**设置 → CLI 工具**中安装 `rssh-cli`，保持 SSH 会话连接，直接对本地 Agent 说“用 `rssh` 查一下 `web-01` 的 `/var` 是不是快满了。”
+
+能执行本地命令、按需连接 MCP 的 Agent 可根据 `rssh --help` 和 `rssh mcp --help` 启动[内置 MCP 服务端](app/src/mcp.rs)，经你在 RSSH 中授权后接入该会话。[使用指南](https://github.com/rssh-org/docs/blob/main/mcp-server-zh.md)
 
 <img src="https://rssh.ofcoder.com/welcome-mcp.gif" alt="MCP：Codex 结合本地代码与已有 RSSH 会话排查登录失败" width="400">
 
@@ -106,40 +108,6 @@
 - **IDE 插件** —— 在 JetBrains IDE 的工具窗口里运行 RSSH（共享数据目录）
 
 本地终端、串口控制、SSH Agent 和 Docker/Kubernetes 动态发现，按宿主实际提供的系统接口、权限和工具开放。
-
-## MCP 服务端
-
-RSSH 使用 Rust 和 [`rmcp` SDK](app/Cargo.toml) 实现了本地 Model Context Protocol 服务端。
-在 [`app/src/mcp.rs`](app/src/mcp.rs) 中，`http::start` 通过 `StreamableHttpService` 在本机回环地址的随机端口提供 `/mcp` 服务。
-`TerminalTools` 实现了 `ServerHandler`，负责处理 `tools/list` 和 `tools/call`。
-
-### 连接本地客户端
-
-1. 在 macOS、Windows 或 Linux 上用 RSSH 打开一个测试会话。保持桌面窗口、JetBrains 工具窗口或本机 Headless 前端处于打开状态。
-2. 在**本地**终端执行 `rssh mcp start`。[CLI](cli/src/commands/mcp.rs) 会通知正在运行的宿主启动服务，输出连接信息后退出。也可以在图形界面选择**设置 → AI 排障 → 本地 Agent（MCP）→ 启动服务 → 复制连接配置**。
-3. 在 MCP 客户端中选择 **Streamable HTTP**，填入返回的 `url`（`http://127.0.0.1:<port>/mcp`），将 `Authorization` 请求头设为 `headers.Authorization` 的完整值（`Bearer <token>`）。请勿分享令牌。[Codex CLI 配置示例](https://rssh.ofcoder.com/codex-ssh-mcp.html)
-
-### 试用工具
-
-客户端在获得控制权之前就能看到终端名称。将下表中的 `<id>` 替换为 `list_sessions` 返回的 `session_id`，在 RSSH 中允许控制后再调用 `run_command`。
-
-| MCP 工具 | 参数示例 | 结果 |
-| --- | --- | --- |
-| `list_sessions` | `{}` | 列出当前窗口中已连接的终端。 |
-| `open_session` | `{"session_id":"<id>","title":"检查终端"}` | 在 RSSH 中请求控制权，或复用已授权的对话。 |
-| `run_command` | `{"session_id":"<id>","cmd":"echo hello","explain":"打印问候语","side_effect":"read-only"}` | 按当前审批设置执行命令并返回输出。 |
-
-已授权的会话还可使用 `load_skill`、`download_file`、`match_file` 和 `patch_file`，参数见[工具定义](core/src/ai/tools.rs)。`analyze_locally` 会提示客户端自行分析文件。
-
-在 RSSH 中结束 MCP 对话即可[收回该终端的控制权](core/src/agent.rs)。执行 `rssh mcp stop` 可停止服务并使令牌失效。
-
-### 从源码验证服务端
-
-在仓库根目录运行 [HTTP 握手测试](app/src/mcp/tests.rs)。测试会启动临时服务，发送 `initialize` 并核对 `tools/list` 返回的工具清单，无需 SSH 账号。
-
-```sh
-cargo test -p rssh-app --lib mcp::tests::streamable_http_initializes_and_exposes_supported_tools -- --exact
-```
 
 ## 安装
 

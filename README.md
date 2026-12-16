@@ -41,7 +41,9 @@ Not another chat box. Nothing to install on your servers — it works like a hum
 <td width="50%" valign="top">
 
 ### MCP for your local agent
-Connect Codex or Claude Code to [RSSH's built-in MCP server](#mcp-server) to use an existing SSH session alongside your local code. Review commands and execution history in RSSH.
+Install `rssh-cli` from **Settings → CLI Tool**, keep your SSH tab open and ask your local agent, “Use `rssh` to check whether `/var` is almost full on `web-01`.”
+
+With local shell access and on-demand MCP support, your agent can follow `rssh --help` and `rssh mcp --help` to start [RSSH’s MCP server](app/src/mcp.rs) and access the session once you approve in RSSH. [MCP guide](https://github.com/rssh-org/docs/blob/main/mcp-server.md)
 
 <img src="https://rssh.ofcoder.com/welcome-mcp.gif" alt="MCP: Codex investigates a login failure using local code and an existing RSSH session" width="400">
 
@@ -106,40 +108,6 @@ Add monitoring, custom tools or a terminal pet in a side panel or status strip. 
 - **IDE Plugin** -- run RSSH inside JetBrains IDEs in a tool window (shared data dir)
 
 Local shells, serial controls, SSH agents and Docker/Kubernetes discovery depend on the host's available APIs, permissions and tools.
-
-## MCP server
-
-RSSH implements a local Model Context Protocol server with the [`rmcp` Rust SDK](app/Cargo.toml).
-In [`app/src/mcp.rs`](app/src/mcp.rs), `http::start` serves `/mcp` on a random loopback port with `StreamableHttpService`.
-`TerminalTools` implements `ServerHandler` for `tools/list` and `tools/call`.
-
-### Connect a local client
-
-1. Open a test session in RSSH on macOS, Windows or Linux. Keep the desktop window, JetBrains tool window or local headless frontend open.
-2. Run `rssh mcp start` in a **local** shell. The [CLI](cli/src/commands/mcp.rs) asks the running host to start the server, prints connection details and exits. In the GUI, use **Settings → AI Diagnose → Local agent (MCP) → Start service → Copy connection details** instead.
-3. Select **Streamable HTTP** in your MCP client. Use the returned `url` (`http://127.0.0.1:<port>/mcp`) and set the `Authorization` header to the full `headers.Authorization` value (`Bearer <token>`). Keep the token private. [Codex CLI walkthrough](https://rssh.ofcoder.com/codex-ssh-mcp.html)
-
-### Try the tools
-
-The client can see terminal names before you grant control. Replace `<id>` with the `session_id` from `list_sessions` and approve the request in RSSH before calling `run_command`.
-
-| MCP tool | Example arguments | Result |
-| --- | --- | --- |
-| `list_sessions` | `{}` | Lists connected terminals in the selected window. |
-| `open_session` | `{"session_id":"<id>","title":"Check the shell"}` | Requests control in RSSH or reuses an accepted conversation. |
-| `run_command` | `{"session_id":"<id>","cmd":"echo hello","explain":"Print a greeting","side_effect":"read-only"}` | Runs under your approval settings and returns the output. |
-
-Accepted sessions also support `load_skill`, `download_file`, `match_file` and `patch_file` ([tool schemas](core/src/ai/tools.rs)). `analyze_locally` directs the client to analyze files itself.
-
-End the MCP conversation in RSSH to [revoke control](core/src/agent.rs) of that terminal. Run `rssh mcp stop` to stop the server and invalidate its token.
-
-### Verify the server from source
-
-Run the [HTTP handshake test](app/src/mcp/tests.rs) from the repository root. It starts a temporary server, sends `initialize` and checks the tools returned by `tools/list` without an SSH account.
-
-```sh
-cargo test -p rssh-app --lib mcp::tests::streamable_http_initializes_and_exposes_supported_tools -- --exact
-```
 
 ## Install
 
