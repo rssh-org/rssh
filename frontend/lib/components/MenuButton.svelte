@@ -141,7 +141,7 @@
     class:fill
     class:rippling
     draggable={draggable ? "true" : undefined}
-    onmousedown={item.kind === "sidebar-toggle" ? (e) => e.preventDefault() : undefined}
+    onmousedown={item.kind === "sidebar-toggle" || item.kind === "pin-window" ? (e) => e.preventDefault() : undefined}
     onclick={(e) => onActivate(e)}
     oncontextmenu={onContextMenu}
     ondragstart={onDragStart}

@@ -3,6 +3,7 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import AppShell from "./AppShell.svelte";
 import { rippleWidth } from "./sidebar-ripple.ts";
 import { lifecycle } from "./test-fixtures/TerminalWorkspace.svelte";
+import { t } from "../i18n/index.svelte.ts";
 import * as app from "../stores/app.svelte.ts";
 import * as ai from "../ai/store.svelte.ts";
 import * as layout from "../stores/layout.svelte.ts";
@@ -54,6 +55,35 @@ afterEach(async () => {
 });
 
 describe("AppShell sidebar", () => {
+  async function swipeOpen(target: HTMLElement, side: "left" | "right") {
+    const shell = target.querySelector(".shell")!;
+    const touch = (x: number) => new Touch({
+      identifier: 1, target: shell, clientX: side === "left" ? x : window.innerWidth - x,
+    });
+    shell.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, touches: [touch(5)] }));
+    shell.dispatchEvent(new TouchEvent("touchend", { bubbles: true, changedTouches: [touch(105)] }));
+    await settle();
+    expect(target.querySelector(".backdrop")).not.toBeNull();
+  }
+
+  it.each(["left", "right"] as const)("closes the %s swipe drawer without pinning the wide sidebar", async (side) => {
+    app.setSidebarPosition(side);
+    const target = document.createElement("div");
+    document.body.append(target);
+    component = mount(AppShell, { target });
+    await settle();
+
+    await swipeOpen(target, side);
+    const toggle = target.querySelector<HTMLButtonElement>(".sidebar-footer button[aria-expanded]")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.title).toBe(t("sidebar.collapse"));
+    toggle.click();
+    await settle();
+    expect(target.querySelector(".backdrop")).toBeNull();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(app.sidebarExpanded()).toBe(false);
+  });
+
   it.each(["left", "right"] as const)("cycles through the %s sidebar toggle in footer order", async (side) => {
     app.setSidebarPosition(side);
     app.addTab({ id: "ssh:cycle", type: "ssh", label: "Server" });
@@ -88,6 +118,24 @@ describe("AppShell sidebar", () => {
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
   });
 
+  it.each(["left", "right", "top", "bottom"] as const)("keeps input focus on toggle presses in the %s menu", async (side) => {
+    vi.spyOn(app, "capabilities").mockReturnValue({ ...app.capabilities(), windowPin: true });
+    app.setSidebarPosition(side);
+    const target = document.createElement("div");
+    document.body.append(target);
+    component = mount(AppShell, { target });
+    await settle();
+
+    const preventsFocus = (selector: string) => {
+      const event = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+      target.querySelector(selector)!.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(preventsFocus(`.sb-item[title="${t("window.pin")}"]`)).toBe(true);
+    if (side === "left" || side === "right") expect(preventsFocus(".sb-item[aria-expanded]")).toBe(true);
+    expect(preventsFocus("[data-transfers-trigger]")).toBe(false);
+  });
+
   it("keeps the sidebar expanded across navigation without covering or remounting the terminal", async () => {
     app.setSidebarPosition("left");
     app.addTab({ id: "ssh:sidebar", type: "ssh", label: "Server" });
@@ -100,9 +148,6 @@ describe("AppShell sidebar", () => {
     const session = target.querySelector<HTMLButtonElement>('.sidebar-list button[title="Server"]')!;
     expect(toggle).toBe(target.querySelector(".sidebar-footer button"));
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    const mouseDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
-    toggle.dispatchEvent(mouseDown);
-    expect(mouseDown.defaultPrevented).toBe(true);
     toggle.click();
     await settle();
     target.querySelector<HTMLButtonElement>("[data-home-trigger]")!.click();
@@ -154,12 +199,7 @@ describe("AppShell sidebar", () => {
     toggle()!.click();
     await settle();
     expect(target.querySelector(".backdrop")).toBeNull();
-    const shell = target.querySelector(".shell")!;
-    const touch = (clientX: number) => new Touch({ identifier: 1, target: shell, clientX });
-    shell.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, touches: [touch(5)] }));
-    shell.dispatchEvent(new TouchEvent("touchend", { bubbles: true, changedTouches: [touch(105)] }));
-    await settle();
-    expect(target.querySelector(".backdrop")).not.toBeNull();
+    await swipeOpen(target, "left");
     await resize(640);
     expect(target.querySelector(".backdrop")).toBeNull();
     expect(toggle()!.getAttribute("aria-expanded")).toBe("true");

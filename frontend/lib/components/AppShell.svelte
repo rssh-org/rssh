@@ -825,7 +825,7 @@
         footer: [
             ...(isHorizontal ? [] : [{
                 kind: "sidebar-toggle" as const,
-                expanded: layout.compact() ? drawerOpen : sidebarExpanded,
+                expanded: sidebarFull,
                 right: sbPos === "right",
             }]),
             ...(app.capabilities().windowPin ? [{kind: "pin-window" as const}] : []),
@@ -871,8 +871,9 @@
         else if (item.kind === "pinned-menu") openPinnedMenu(e);
         else if (item.kind === "tab") selectTab(item.tab.id);
         else if (item.kind === "sidebar-toggle") {
+            const useDrawer = drawerOpen || layout.compact();
             closeDrawer();
-            if (!layout.compact()) app.toggleSidebarExpanded();
+            if (!useDrawer) app.toggleSidebarExpanded();
             else if (!item.expanded) openDrawer();
         }
         else if (item.kind === "pin-window") { togglePin(); closeDrawer(); }
