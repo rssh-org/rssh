@@ -516,6 +516,8 @@ describe("SSH terminal prompts", () => {
   it("announces each active question without exposing answers or changing the terminal label", async () => {
     const terminal = mocks.Terminal.instances[1];
     const id = terminal.textarea.getAttribute("aria-describedby");
+    // WebKit flattens descendants of a button in the macOS accessibility tree.
+    expect(terminal.textarea.closest('button, [role="button"]')).toBeNull();
     expect(id).toBeTruthy();
     expect(mocks.Terminal.instances[0].textarea.getAttribute("aria-describedby")).not.toBe(id);
     const status = document.getElementById(id!)!;
@@ -525,6 +527,7 @@ describe("SSH terminal prompts", () => {
     await settle();
     const first = status.querySelector("span");
     expect(status.textContent).toMatch(/Login\s+Verify account\s+Password:/);
+    expect(terminal.textarea.closest(".hidden-answer")).not.toBeNull();
     terminal.input("private-answer");
     await settle();
     expect(status.textContent).not.toContain("private-answer");
@@ -540,6 +543,7 @@ describe("SSH terminal prompts", () => {
     expect(status.textContent).toContain("Password:");
     terminal.input("again\r");
     await settle();
+    expect(terminal.textarea.closest(".hidden-answer")).toBeNull();
     expect(status.textContent).toContain("Code:");
     expect(status.textContent).not.toMatch(/Password|private-answer|again/);
     terminal.input("\x03");
@@ -562,6 +566,19 @@ describe("SSH terminal prompts", () => {
     parsed();
     await settle();
     expect(terminal.output.textContent).toMatch(/Connected\r\nAuthenticating\r\n\s*Password: $/);
+  });
+
+  it("lets xterm handle a paste without also inserting the password in its accessible textarea", () => {
+    const terminal = mocks.Terminal.instances[1];
+    const paste = () => {
+      const event = new ClipboardEvent("paste", { cancelable: true, clipboardData: new DataTransfer() });
+      terminal.textarea.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    receive("ssh:auth_prompt", { prompts: [password, code] });
+    expect(paste()).toBe(true);
+    terminal.input("secret\r");
+    expect(paste()).toBe(false);
   });
 
   it("asks in order, echoes only public answers and submits once per server request", async () => {
@@ -729,8 +746,10 @@ describe("SSH terminal prompts", () => {
     const challenge = { name: "", instructions: "", prompts: [password] };
     receive("ssh:auth_prompt", challenge);
     terminal.input("unfinished");
+    terminal.textarea.value = "unfinished";
     rejectConnection!(new Error("timeout"));
     await vi.waitFor(() => expect(app.terminalConnectionStatus(tabId)).toBe("disconnected"));
+    expect(terminal.textarea.value).toBe("");
     terminal.input("\r");
     await vi.waitFor(() => expect(app.terminalConnectionStatus(tabId)).toBe("connected"));
     receive("ssh:auth_prompt", challenge);

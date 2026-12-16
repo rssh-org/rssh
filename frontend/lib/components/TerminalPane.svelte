@@ -131,6 +131,8 @@
     let promptUi = $state<{ pasteId: string; echo: boolean; description: string }>();
 
     function clearSshPromptUi() {
+        // A timeout can end composition without xterm receiving Enter or Ctrl+C.
+        if (sshPrompt && terminal.textarea) terminal.textarea.value = "";
         sshPrompt?.input.dispose();
         sshPrompt = undefined;
         promptUi = undefined;
@@ -1569,7 +1571,14 @@
 
         const helper = terminal.textarea ?? containerEl.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea");
         if (helper) {
-            if (isSsh) helper.setAttribute("aria-describedby", promptDescriptionId);
+            if (isSsh) {
+                helper.setAttribute("aria-describedby", promptDescriptionId);
+                // xterm reads the paste event itself. Prevent a second, native
+                // insertion into the textarea that screen readers can inspect.
+                helper.addEventListener("paste", event => {
+                    if (promptUi?.echo === false && event.clipboardData) event.preventDefault();
+                }, { capture: true, signal: terminalLifetime.signal });
+            }
             softKeyboard = setupTerminalSoftKeyboard({
                 helper, host: containerEl, pane: paneEl, touchAvailable: supportsTouch(),
                 keybarAvailable: app.capabilities().terminalKeybar,
@@ -1904,7 +1913,8 @@
     <div class="term-wrap" class:hide-composition={softKeyboardRequested || promptUi?.echo === false}
          class:no-block-bar={!app.commandBlockBar()}>
         {#if waveColor}<EnvironmentWave color={waveColor} />{/if}
-        <div class="xterm-host" data-terminal-session={pasteTarget} bind:this={containerEl}></div>
+        <div class="xterm-host" class:hidden-answer={promptUi?.echo === false}
+             data-terminal-session={pasteTarget} bind:this={containerEl}></div>
         {#if isSsh}
             <div id={promptDescriptionId} class="prompt-description" role="status" aria-live="polite" aria-atomic="true">
                 {#if promptUi && app.activePaneId() === tabId && !app.settingsActive()}
@@ -2036,6 +2046,12 @@
         height: 1px;
         overflow: hidden;
         clip-path: inset(50%);
+    }
+
+    /* WebKit exposes the helper's IME text to accessibility even when
+       the visible composition overlay is hidden. */
+    .xterm-host.hidden-answer :global(.xterm-helper-textarea) {
+        -webkit-text-security: disc;
     }
 
     /* Never show IME preedit text for a hidden answer. An explicitly opened

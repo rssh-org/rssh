@@ -111,11 +111,12 @@
 
 <div class="terminal-split-layout">
     {#each paneLeaves as { pane, tab } (tab.id)}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (Enter and Space activate the pane. A button would hide its controls from WebKit accessibility.) -->
         <div
             class="pane"
             class:active={activePaneId === tab.id}
             style={boundsStyle(pane)}
-            role="button"
+            role="group"
             tabindex="0"
             aria-label={t("terminal.pane.activate", {label: app.tabLabel(tab)})}
             onclick={() => onActivate(tab.id)}
