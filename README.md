@@ -41,9 +41,7 @@ Not another chat box. Nothing to install on your servers — it works like a hum
 <td width="50%" valign="top">
 
 ### MCP for your local agent
-Install `rssh-cli` from **Settings → CLI Tool**, keep your SSH tab open and ask your local agent, “Use `rssh` to check whether `/var` is almost full on `web-01`.”
-
-With local shell access and on-demand MCP support, your agent can follow `rssh --help` and `rssh mcp --help` to start [RSSH’s MCP server](app/src/mcp.rs) and access the session once you approve in RSSH. [MCP guide](https://github.com/rssh-org/docs/blob/main/mcp-server.md)
+Let Codex or Claude Code use already connected RSSH terminals over MCP, alongside your local code. Review commands and execution history in RSSH. [MCP guide](https://github.com/rssh-org/docs/blob/main/mcp-server.md)
 
 <img src="https://rssh.ofcoder.com/welcome-mcp.gif" alt="MCP: Codex investigates a login failure using local code and an existing RSSH session" width="400">
 

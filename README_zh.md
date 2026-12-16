@@ -41,9 +41,7 @@
 <td width="50%" valign="top">
 
 ### MCP 连接本地 AI Agent
-在**设置 → CLI 工具**中安装 `rssh-cli`，保持 SSH 会话连接，直接对本地 Agent 说“用 `rssh` 查一下 `web-01` 的 `/var` 是不是快满了。”
-
-能执行本地命令、按需连接 MCP 的 Agent 可根据 `rssh --help` 和 `rssh mcp --help` 启动[内置 MCP 服务端](app/src/mcp.rs)，经你在 RSSH 中授权后接入该会话。[使用指南](https://github.com/rssh-org/docs/blob/main/mcp-server-zh.md)
+让 Codex、Claude Code 通过 MCP 复用 RSSH 已连接的终端，结合本地代码排障。命令审核和执行记录保留在 RSSH。[使用指南](https://github.com/rssh-org/docs/blob/main/mcp-server-zh.md)
 
 <img src="https://rssh.ofcoder.com/welcome-mcp.gif" alt="MCP：Codex 结合本地代码与已有 RSSH 会话排查登录失败" width="400">
 
