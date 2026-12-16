@@ -125,116 +125,122 @@
     let paneEl: HTMLDivElement; // the .term-outer root — soft-keyboard inset target
     let searchInputEl: HTMLInputElement;
 
-    type AuthPromptData = { name: string; instructions: string; prompts: { prompt: string; echo: boolean }[] };
-    let authPrompt = $state<AuthPromptData | null>(null);
-    let authValues = $state<string[]>([]);
-    let authPromptSessionId: string | null = null;
-
-    function submitAuth() {
-        if (!authPrompt || !authPromptSessionId) return;
-        invoke("ssh_auth_respond", { tabId: authPromptSessionId, responses: authValues });
-        authPrompt = null;
-        authValues = [];
-        authPromptSessionId = null;
-    }
-
-    /** 通用终端 prompt：临时接管 xterm onData，回车提交、Ctrl-C 取消、退格删字。
-     *  - echo=false：输入不回显（passphrase 等敏感字段，sudo 风格）
-     *  - echo=true：输入回显并支持 backspace 视觉退格（host key yes/no 等）
-     *  调用方负责自己的 disposable 槽位（避免并发 prompt 互相覆盖）。 */
-    function beginTerminalPrompt(
-        promptText: string,
-        opts: { echo: boolean; onSubmit: (value: string) => void; onCancel: () => void },
-    ): IDisposable {
-        terminal.write(`\r\n${promptText}`);
-
-        let buffer = "";
-        let done = false;
-        let disposable: IDisposable | undefined;
-        const finish = (action: "submit" | "cancel") => {
-            if (done) return;
-            done = true;
-            disposable?.dispose();
-            disposable = undefined;
-            if (action === "submit") {
-                terminal.write("\r\n");
-                opts.onSubmit(buffer);
-            } else {
-                terminal.write("^C\r\n");
-                opts.onCancel();
-            }
-            buffer = "";
-        };
-
-        disposable = terminal.onData((data: string) => {
-            for (const ch of data) {
-                const code = ch.charCodeAt(0);
-                if (ch === "\r" || ch === "\n") { finish("submit"); return; }
-                if (ch === "\x03") { finish("cancel"); return; }   // Ctrl-C
-                if (ch === "\x7f" || ch === "\b") {                // Backspace / DEL
-                    if (buffer.length > 0) {
-                        buffer = buffer.slice(0, -1);
-                        if (opts.echo) terminal.write("\b \b");
-                    }
-                    continue;
-                }
-                if (code < 0x20) continue;                          // 其他控制字符忽略
-                buffer += ch;
-                if (opts.echo) terminal.write(ch);
-            }
-        });
-        return disposable!;
-    }
-
-    /** 终端内 passphrase 输入。监听后端 ssh:passphrase_prompt 事件触发。 */
-    let passphraseInputDisposable: IDisposable | undefined;
-    let passphrasePromptSessionId: string | null = null;
-    function beginPassphrasePrompt(promptText: string, promptSessionId: string) {
-        passphraseInputDisposable?.dispose();
-        passphrasePromptSessionId = promptSessionId;
-        passphraseInputDisposable = beginTerminalPrompt(promptText, {
-            echo: false,
-            onSubmit: (v) => {
-                invoke("ssh_passphrase_respond", { tabId: promptSessionId, passphrase: v });
-                passphrasePromptSessionId = null;
-            },
-            onCancel: () => {
-                invoke("ssh_passphrase_cancel", { tabId: promptSessionId });
-                passphrasePromptSessionId = null;
-            },
-        });
-    }
-
-    /** 终端内 host key TOFU 确认（OpenSSH 风格）。监听 ssh:host_key_prompt 触发。
-     *  yes/no/指纹 均不是秘密，需要回显让用户确认自己的输入。 */
-    let hostKeyInputDisposable: IDisposable | undefined;
-    let hostKeyPromptSessionId: string | null = null;
-    function beginHostKeyPrompt(banner: string, promptSessionId: string) {
-        hostKeyInputDisposable?.dispose();
-        hostKeyPromptSessionId = promptSessionId;
-        hostKeyInputDisposable = beginTerminalPrompt(banner, {
-            echo: true,
-            onSubmit: (v) => {
-                invoke("ssh_host_key_respond", { tabId: promptSessionId, answer: v });
-                hostKeyPromptSessionId = null;
-            },
-            onCancel: () => {
-                invoke("ssh_host_key_cancel", { tabId: promptSessionId });
-                hostKeyPromptSessionId = null;
-            },
-        });
-    }
+    type AuthPromptData = { name?: string; instructions?: string; prompts: { prompt: string; echo: boolean }[] };
+    const promptDescriptionId = $props.id();
+    let sshPrompt: { input: IDisposable; cancel: () => Promise<void> } | undefined;
+    let promptUi = $state<{ pasteId: string; echo: boolean; description: string }>();
+    let discardedComposition = $state.raw<Element | null>(null);
+    const hideAnswer = $derived(promptUi?.echo === false || !!discardedComposition);
 
     function clearSshPromptUi() {
-        authPrompt = null;
-        authValues = [];
-        authPromptSessionId = null;
-        passphraseInputDisposable?.dispose();
-        passphraseInputDisposable = undefined;
-        passphrasePromptSessionId = null;
-        hostKeyInputDisposable?.dispose();
-        hostKeyInputDisposable = undefined;
-        hostKeyPromptSessionId = null;
+        // A timeout can end the question while the IME still owns the input.
+        // xterm draws the preedit in a separate element and may update it again.
+        if (promptUi?.echo === false) {
+            const view = containerEl.querySelector(".composition-view");
+            if (view?.classList.contains("active")) discardedComposition = view;
+            if (view) view.textContent = "";
+        }
+        if (sshPrompt && terminal.textarea) terminal.textarea.value = "";
+        sshPrompt?.input.dispose();
+        sshPrompt = undefined;
+        promptUi = undefined;
+    }
+
+    function finishDiscardedComposition() {
+        if (!discardedComposition) return;
+        discardedComposition.textContent = "";
+        if (terminal.textarea) terminal.textarea.value = "";
+        // xterm also flushes synchronously before the next regular keydown.
+        if (!discardedComposition.classList.contains("active")) discardedComposition = null;
+    }
+
+    // Server-supplied questions are plain text. Never let them drive xterm's
+    // escape sequence handlers or generate input while we wait for a password.
+    function promptText(text: string): string {
+        return text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "").replace(/\r\n?|\n/g, "\r\n");
+    }
+
+    /** Only the pending SSH attempt owns terminal input. A keyboard-interactive
+     * request takes one reply for the whole round, even with zero questions. */
+    async function beginTerminalPrompt(
+        sid: string,
+        { name, instructions, prompts }: AuthPromptData,
+        submit: (responses: string[]) => Promise<void>,
+        cancel: () => Promise<void>,
+    ) {
+        // Direct prompt writes must not overtake queued SSH handshake logs.
+        if (outputFeeder?.pendingBytes()) await outputFeeder.flush();
+        if (!acceptsSessionEvent(sid) || !reservedSessionAttempt.isPending()) return;
+        clearSshPromptUi();
+        terminal.write("\r\n");
+        const header = [name ?? "", instructions ?? ""].filter(Boolean).map(promptText);
+        for (const text of header) terminal.write(text + "\r\n");
+
+        const responses: string[] = [];
+        const buffer: string[] = [];
+        let echoReady = false;
+        function failed(error: unknown) {
+            if (!acceptsSessionEvent(sid) || !reservedSessionAttempt.isPending()) return;
+            reservedSessionAttempt.cancel();
+            announceDisconnected(errMsg(error));
+        }
+
+        function nextQuestion() {
+            const question = prompts[responses.length];
+            if (!question) {
+                submit(responses).catch(failed);
+                return;
+            }
+            const text = promptText(question.prompt);
+            promptUi = {
+                pasteId: crypto.randomUUID(),
+                echo: question.echo,
+                description: [...header, text].join("\n"),
+            };
+            const input = terminal.onData(onData);
+            sshPrompt = { input, cancel };
+            echoReady = false;
+            terminal.write(text, () => {
+                if (!question.echo || sshPrompt?.input !== input) return;
+                // Restoring a pending wrap clamps the cursor to the last cell.
+                // Finish the wrap before saving, then echo any early keystrokes.
+                const wrap = terminal.buffer.active.cursorX >= terminal.cols ? "\r\n" : "";
+                terminal.write(wrap + "\x1b7" + buffer.join(""));
+                echoReady = true;
+            });
+        }
+
+        function finishQuestion(cancelled: boolean) {
+            if (prompts[responses.length].echo && !echoReady) terminal.write(buffer.join(""));
+            clearSshPromptUi();
+            if (cancelled) {
+                terminal.write("^C\r\n");
+                cancel().catch(failed);
+                return;
+            }
+            terminal.write("\r\n");
+            responses.push(buffer.join(""));
+            buffer.length = 0;
+            nextQuestion();
+        }
+
+        function onData(data: string) {
+            if (discardedComposition) return finishDiscardedComposition();
+            const keys = processInput(data);
+            if (keys.startsWith("\x1b")) return; // Arrow, Delete and other xterm key sequences.
+            for (const ch of keys) {
+                if (ch === "\r" || ch === "\n") return finishQuestion(false);
+                if (ch === "\x03") return finishQuestion(true);
+                if (ch === "\x7f" || ch === "\b") {
+                    if (buffer.pop() !== undefined && echoReady) terminal.write("\x1b8\x1b[J" + buffer.join(""));
+                    continue;
+                }
+                if (/[\x00-\x1f\x80-\x9f]/.test(ch)) continue;
+                buffer.push(ch);
+                if (echoReady) terminal.write(ch);
+            }
+        }
+        nextQuestion();
     }
 
     let terminal: Terminal;
@@ -264,18 +270,16 @@
         return registerBack({ enabled: () => showSearch && app.activePaneId() === tabId, handle: closeSearch });
     });
 
-    // The native selection menu belongs to read-only terminal output.
-    // Bind its paste action to this connection, including across reconnects.
+    // The native selection menu can outlive a question. Never reuse its
+    // destination for a later answer, even in the same authentication round.
+    const pasteTarget = $derived(disconnected ? undefined : promptUi?.pasteId ?? sessionId ?? undefined);
     $effect(() => {
-        const sid = sessionId;
-        if (!sid || disconnected) return;
+        const id = pasteTarget;
+        if (!id) return;
         const host = containerEl;
-        const eventName = `terminal:paste:${sid}`;
-        const canPaste = () => !destroyed && !disconnected && sessionId === sid
-            && !app.settingsActive()
-            && app.paneIdsForWorkspace(app.activeWorkspaceId()).includes(tabId);
-        const onPaste = async (event: Event) => {
-            if (!canPaste()) return;
+        const eventName = `terminal:paste:${id}`;
+        const onPaste = (event: Event) => {
+            if (!canPaste(id)) return;
             const { text, error, readClipboard: shouldRead } = (event as CustomEvent<{
                 text?: string; error?: string; readClipboard?: boolean;
             }>).detail ?? {};
@@ -284,13 +288,7 @@
             } else if (typeof text === "string") {
                 pasteText(text);
             } else if (shouldRead === true) {
-                try {
-                    const value = await readClipboard();
-                    // The clipboard permission prompt can outlive this connection or pane.
-                    if (canPaste()) pasteText(value);
-                } catch (error) {
-                    if (canPaste()) toast.error(errMsg(error));
-                }
+                void pasteClipboard();
             }
         };
         host.addEventListener(eventName, onPaste);
@@ -733,6 +731,7 @@
     function announceDisconnected(reason?: string) {
         if (destroyed || disconnected) return;
         disconnected = true;
+        clearSshPromptUi();
         // Stale flood must not keep flowing behind the disconnect banner.
         outputFeeder?.dropPending();
         if (reason) terminal.write(`\r\n\x1b[31m${reason}\x1b[0m\r\n`);
@@ -926,7 +925,11 @@
     }
 
     function pasteText(text: string) {
-        if (!text || disconnected || !sessionId) return;
+        if (!text || disconnected) return;
+        if (!sessionId) {
+            if (sshPrompt) terminal.input(text);
+            return;
+        }
         // Serial/telnet have no bracketed paste and speak the device's EOL —
         // that's exactly sendText's job (newline transform + slow-send).
         if (streamOpts) { sendText(text); return; }
@@ -997,14 +1000,28 @@
         }
         e.preventDefault();
         e.stopPropagation();
-        if (action === "paste") {
-            readClipboard().then(pasteText).catch((error) => toast.error(errMsg(error)));
-        } else if (terminal.hasSelection()) {
+        if (action === "copyPaste" && terminal.hasSelection()) {
             void copySelection().then((copied) => {
                 if (copied) terminal.clearSelection();
             });
         } else {
-            readClipboard().then(pasteText).catch((error) => toast.error(errMsg(error)));
+            void pasteClipboard();
+        }
+    }
+
+    function canPaste(id: string) {
+        return !destroyed && pasteTarget === id && !app.settingsActive()
+            && app.paneIdsForWorkspace(app.activeWorkspaceId()).includes(tabId);
+    }
+
+    async function pasteClipboard() {
+        const id = pasteTarget;
+        if (!id || !canPaste(id)) return;
+        try {
+            const text = await readClipboard();
+            if (canPaste(id)) pasteText(text);
+        } catch (error) {
+            if (canPaste(id)) toast.error(errMsg(error));
         }
     }
 
@@ -1071,18 +1088,19 @@
                 // A stable tab id cannot distinguish a queued event from the
                 // previous attempt after reconnect (classic ABA).
                 listeners.push(await listen<AuthPromptData>(`ssh:auth_prompt:${sid}`, (ev) => {
-                    if (!acceptsSessionEvent(sid)) return;
-                    authPrompt = ev.payload;
-                    authValues = ev.payload.prompts.map(() => "");
-                    authPromptSessionId = sid;
+                    void beginTerminalPrompt(sid, ev.payload,
+                        responses => invoke("ssh_auth_respond", { tabId: sid, responses }),
+                        () => invoke("ssh_auth_cancel", { tabId: sid }));
                 }));
                 listeners.push(await listen<{ prompt: string }>(`ssh:passphrase_prompt:${sid}`, (ev) => {
-                    if (!acceptsSessionEvent(sid)) return;
-                    beginPassphrasePrompt(ev.payload.prompt, sid);
+                    void beginTerminalPrompt(sid, { prompts: [{ prompt: ev.payload.prompt, echo: false }] },
+                        ([passphrase]) => invoke("ssh_passphrase_respond", { tabId: sid, passphrase }),
+                        () => invoke("ssh_passphrase_cancel", { tabId: sid }));
                 }));
                 listeners.push(await listen<{ banner: string }>(`ssh:host_key_prompt:${sid}`, (ev) => {
-                    if (!acceptsSessionEvent(sid)) return;
-                    beginHostKeyPrompt(ev.payload.banner, sid);
+                    void beginTerminalPrompt(sid, { prompts: [{ prompt: ev.payload.banner, echo: true }] },
+                        ([answer]) => invoke("ssh_host_key_respond", { tabId: sid, answer }),
+                        () => invoke("ssh_host_key_cancel", { tabId: sid }));
                 }));
             }
             if (tabType === "aws_native") {
@@ -1137,6 +1155,7 @@
 
         dataDisposable = terminal.onData((data: string) => {
             if (destroyed || disconnected || sessionId !== sid) return;
+            if (discardedComposition) return finishDiscardedComposition();
             if (streamOpts) {
                 maybeReleaseBacklog(data);
                 streamOnData(data);
@@ -1420,8 +1439,10 @@
 
     function setupReconnect() {
         reconnectDisposable?.dispose();
-        reconnectDisposable = terminal.onData(() => {
+        reconnectDisposable = terminal.onData((data) => {
             if (!disconnected) return;
+            if (discardedComposition) return finishDiscardedComposition();
+            if (!data) return;
             reconnectDisposable?.dispose();
             reconnectDisposable = undefined;
             reconnect();
@@ -1570,6 +1591,18 @@
 
         const helper = terminal.textarea ?? containerEl.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea");
         if (helper) {
+            if (isSsh) {
+                helper.setAttribute("aria-describedby", promptDescriptionId);
+                // Run after xterm's deferred onData, even if the IME cancels with no data.
+                helper.addEventListener("compositionend", () => {
+                    if (discardedComposition) setTimeout(finishDiscardedComposition, 0);
+                }, { signal: terminalLifetime.signal });
+                // xterm reads the paste event itself. Prevent a second, native
+                // insertion into the textarea that screen readers can inspect.
+                helper.addEventListener("paste", event => {
+                    if (hideAnswer && event.clipboardData) event.preventDefault();
+                }, { capture: true, signal: terminalLifetime.signal });
+            }
             softKeyboard = setupTerminalSoftKeyboard({
                 helper, host: containerEl, pane: paneEl, touchAvailable: supportsTouch(),
                 keybarAvailable: app.capabilities().terminalKeybar,
@@ -1595,7 +1628,7 @@
 
         app.registerTerminalControls(tabId, {
             getSelection: () => terminal.getSelection(),
-            paste: pasteText,
+            paste: pasteClipboard,
             writeControl,
             sendArrow: sendControlArrow,
             sendText,
@@ -1635,7 +1668,7 @@
                     else toast.info(t("report.point_to_line"));
                     break;
                 }
-                case "term.paste": readClipboard().then(pasteText).catch((error) => toast.error(errMsg(error))); break;
+                case "term.paste": void pasteClipboard(); break;
                 case "term.copy": void copySelection(); break;
             }
         }
@@ -1832,9 +1865,7 @@
     });
 
     onDestroy(() => {
-        const pendingAuthId = authPromptSessionId;
-        const pendingPassphraseId = passphrasePromptSessionId;
-        const pendingHostKeyId = hostKeyPromptSessionId;
+        const pendingPrompt = sshPrompt;
         destroyed = true;
         terminalLifetime.abort();
         connectGeneration += 1;
@@ -1855,20 +1886,8 @@
         resizeDisposable?.dispose();
         resizeDisposable = undefined;
         reconnectDisposable?.dispose();
-        // 关 tab 时若停在 prompt 阶段，主动取消让后端 connect 流程跳出，
-        // 否则 ssh_connect 会在 worker 线程上挂着等用户输入。
-        // The canonical attempt id, not the reusable tab id, identifies the
-        // waiter. ssh_disconnect also clears it; these calls are a defensive
-        // fast path while the close invoke is still in flight.
-        if (pendingPassphraseId) {
-            invoke("ssh_passphrase_cancel", { tabId: pendingPassphraseId }).catch(() => {});
-        }
-        if (pendingHostKeyId) {
-            invoke("ssh_host_key_cancel", { tabId: pendingHostKeyId }).catch(() => {});
-        }
-        if (pendingAuthId) {
-            invoke("ssh_auth_cancel", { tabId: pendingAuthId }).catch(() => {});
-        }
+        // Release the pending waiter even if ssh_disconnect is still in flight.
+        pendingPrompt?.cancel().catch(() => {});
         clearSshPromptUi();
         resizeObs?.disconnect();
         ime229WorkaroundCleanup?.();
@@ -1915,28 +1934,18 @@
             <button class="search-btn" onclick={closeSearch} title="Close">&times;</button>
         </div>
     {/if}
-    {#if authPrompt}
-        <div class="auth-overlay">
-            <div class="auth-dialog">
-                {#if authPrompt.name}<div class="auth-title">{authPrompt.name}</div>{/if}
-                {#if authPrompt.instructions}<div class="auth-instructions">{authPrompt.instructions}</div>{/if}
-                {#each authPrompt.prompts as p, i}
-                    <label class="auth-label">
-                        <span>{p.prompt}</span>
-                        <input
-                            type={p.echo ? "text" : "password"}
-                            bind:value={authValues[i]}
-                            onkeydown={(e) => { if (e.key === "Enter") submitAuth(); }}
-                        />
-                    </label>
-                {/each}
-                <button class="auth-submit" onclick={submitAuth}>Submit</button>
-            </div>
-        </div>
-    {/if}
-    <div class="term-wrap" class:soft-keyboard={softKeyboardRequested} class:no-block-bar={!app.commandBlockBar()}>
+    <div class="term-wrap" class:hide-composition={softKeyboardRequested || hideAnswer}
+         class:no-block-bar={!app.commandBlockBar()}>
         {#if waveColor}<EnvironmentWave color={waveColor} />{/if}
-        <div class="xterm-host" data-terminal-session={disconnected ? undefined : sessionId ?? undefined} bind:this={containerEl}></div>
+        <div class="xterm-host" class:hidden-answer={hideAnswer}
+             data-terminal-session={pasteTarget} bind:this={containerEl}></div>
+        {#if isSsh}
+            <div id={promptDescriptionId} class="prompt-description" role="status" aria-live="polite" aria-atomic="true">
+                {#if promptUi && app.activePaneId() === tabId && !app.settingsActive()}
+                    {#key promptUi.pasteId}<span>{promptUi.description}</span>{/key}
+                {/if}
+            </div>
+        {/if}
         {#if backlogBytes > BACKLOG_INDICATOR_BYTES}
             <div class="backlog-badge">
                 <span>{formatBacklogBytes(backlogBytes)}</span>
@@ -2055,15 +2064,29 @@
         padding: 4px;
     }
 
-    /* An explicitly opened soft keyboard provides its own candidate bar; hide
-       xterm's duplicate inline composition text only while that request is active.
-       Sogou otherwise flashes the duplicate text on backspace.
+    .prompt-description {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+    }
+
+    /* WebKit exposes the helper's IME text to accessibility even when
+       the visible composition overlay is hidden. */
+    .xterm-host.hidden-answer :global(.xterm-helper-textarea) {
+        -webkit-text-security: disc;
+    }
+
+    /* Never show IME preedit text for a hidden answer. An explicitly opened
+       soft keyboard also provides its own candidate bar, so Sogou would
+       otherwise flash duplicate text on backspace.
        MUST be visibility:hidden, NOT display:none: xterm sizes the hidden input
        textarea from this element's getBoundingClientRect() (updateComposition-
        Elements), so display:none zeroes that rect, collapses the textarea, and
        breaks IME input entirely (Sogou can't type). visibility:hidden keeps the
        layout box (real rect, input works) while hiding the paint. */
-    .term-wrap.soft-keyboard :global(.composition-view) {
+    .term-wrap.hide-composition :global(.composition-view) {
         visibility: hidden !important;
     }
 
@@ -2173,63 +2196,5 @@
     .search-btn:hover {
         background: var(--divider);
         color: var(--text);
-    }
-
-    .auth-overlay {
-        position: absolute;
-        inset: 0;
-        z-index: 10;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        background: var(--overlay-strong);
-    }
-
-    .auth-dialog {
-        background: var(--bg);
-        border: 1px solid var(--divider);
-        border-radius: 8px;
-        padding: 20px;
-        min-width: 300px;
-        max-width: 400px;
-        display: flex;
-        flex-direction: column;
-        gap: 12px;
-    }
-
-    .auth-title {
-        font-size: 14px;
-        font-weight: 600;
-        color: var(--text);
-    }
-
-    .auth-instructions {
-        font-size: 12px;
-        color: var(--text-sub);
-    }
-
-    .auth-label {
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-        font-size: 12px;
-        color: var(--text-sub);
-    }
-
-    .auth-label input {
-        padding: 6px 8px;
-        border-radius: 4px;
-        font-size: 13px;
-    }
-
-    .auth-submit {
-        align-self: flex-end;
-        padding: 6px 16px;
-        border-radius: 4px;
-        border: none;
-        background: var(--accent);
-        color: var(--bg);
-        font-size: 13px;
-        cursor: pointer;
     }
 </style>

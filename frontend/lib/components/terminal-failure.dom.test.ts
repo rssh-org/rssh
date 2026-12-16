@@ -24,11 +24,16 @@ const mocks = vi.hoisted(() => {
       onBufferChange: disposable,
     };
     output!: HTMLPreElement;
+    textarea = document.createElement("textarea");
     disposed = false;
     private dataListeners = new Set<(data: string) => void>();
     private titleListeners = new Set<(title: string) => void>();
     constructor(public options: Record<string, unknown>) { Terminal.instances.push(this); }
-    open(host: HTMLElement) { this.output = document.createElement("pre"); host.append(this.output); }
+    open(host: HTMLElement) {
+      this.output = document.createElement("pre");
+      this.textarea.setAttribute("aria-label", "Terminal input");
+      host.append(this.output, this.textarea);
+    }
     write(data: string | Uint8Array, callback?: () => void) {
       this.output.textContent += typeof data === "string" ? data : new TextDecoder().decode(data);
       callback?.();
@@ -79,6 +84,7 @@ let component: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
 let stopViewport: (() => void) | undefined;
 let stopInputTracking: (() => void) | undefined;
+let resolveConnection: (() => void) | undefined;
 let rejectConnection: ((error: Error) => void) | undefined;
 let firstPaneAttempt: string | undefined;
 
@@ -93,6 +99,7 @@ beforeEach(async () => {
   vi.spyOn(toast, "success").mockImplementation(() => {});
   stopInputTracking = installInputTracking();
   mocks.Terminal.instances = [];
+  resolveConnection = undefined;
   rejectConnection = undefined;
   firstPaneAttempt = undefined;
   mocks.listen.mockReset().mockResolvedValue(() => {});
@@ -112,7 +119,10 @@ beforeEach(async () => {
     if (command === "ssh_connect") {
       if (args?.logSessionId !== rootId && !firstPaneAttempt) {
         firstPaneAttempt = args?.sessionId as string;
-        return new Promise((_resolve, reject) => { rejectConnection = reject; });
+        return new Promise((resolve, reject) => {
+          resolveConnection = () => resolve(args?.sessionId);
+          rejectConnection = reject;
+        });
       }
       return args?.sessionId;
     }
@@ -491,6 +501,355 @@ describe("native terminal selection handle context menus", () => {
     await settle();
     expect(target.querySelector(".ctx-menu")).not.toBeNull();
     expect(keyboardMenu.defaultPrevented).toBe(true);
+  });
+});
+
+describe("SSH terminal prompts", () => {
+  const tabId = "ssh:interactive";
+  const password = { prompt: "Password: ", echo: false };
+  const code = { prompt: "Code: ", echo: true };
+
+  function receive(event: string, payload: unknown) {
+    mocks.listen.mock.calls.find(([name]) => name === event + ":" + firstPaneAttempt)![1]({ payload });
+  }
+
+  beforeEach(async () => {
+    app.addTab({ id: tabId, type: "ssh", label: "Interactive", meta: { profileId: "test" } });
+    await vi.waitFor(() => expect(firstPaneAttempt).toBeTruthy());
+  });
+
+  it("announces each active question without exposing answers or changing the terminal label", async () => {
+    const terminal = mocks.Terminal.instances[1];
+    const id = terminal.textarea.getAttribute("aria-describedby");
+    // WebKit flattens descendants of a button in the macOS accessibility tree.
+    expect(terminal.textarea.closest('button, [role="button"]')).toBeNull();
+    expect(id).toBeTruthy();
+    expect(mocks.Terminal.instances[0].textarea.getAttribute("aria-describedby")).not.toBe(id);
+    const status = document.getElementById(id!)!;
+    expect(status.getAttribute("aria-live")).toBe("polite");
+    expect(status.textContent).toBe("");
+    receive("ssh:auth_prompt", { name: "Login", instructions: "Verify\x07 account", prompts: [password, password, code] });
+    await settle();
+    const first = status.querySelector("span");
+    expect(status.textContent).toMatch(/Login\s+Verify account\s+Password:/);
+    expect(terminal.textarea.closest(".hidden-answer")).not.toBeNull();
+    terminal.input("private-answer");
+    await settle();
+    expect(status.textContent).not.toContain("private-answer");
+    terminal.input("\r");
+    await settle();
+    expect(status.querySelector("span")).not.toBe(first);
+    expect(status.textContent).toContain("Password:");
+    app.setActiveWorkspace(rootId);
+    await settle();
+    expect(status.textContent).toBe("");
+    app.setActiveWorkspace(tabId);
+    await settle();
+    expect(status.textContent).toContain("Password:");
+    terminal.input("again\r");
+    await settle();
+    expect(terminal.textarea.closest(".hidden-answer")).toBeNull();
+    expect(status.textContent).toContain("Code:");
+    expect(status.textContent).not.toMatch(/Password|private-answer|again/);
+    terminal.input("\x03");
+    await settle();
+    expect(status.textContent).toBe("");
+    expect(terminal.textarea.getAttribute("aria-label")).toBe("Terminal input");
+  });
+
+  it("keeps the cursor at the prompt when xterm is still parsing handshake logs", async () => {
+    const terminal = mocks.Terminal.instances[1];
+    const write = terminal.write.bind(terminal);
+    let parsed!: () => void;
+    vi.spyOn(terminal, "write").mockImplementationOnce((data, callback) => {
+      write(data);
+      parsed = callback!;
+    });
+    receive("ssh:data", btoa("Connected\r\n"));
+    receive("ssh:data", btoa("Authenticating\r\n"));
+    receive("ssh:auth_prompt", { prompts: [password] });
+    parsed();
+    await settle();
+    expect(terminal.output.textContent).toMatch(/Connected\r\nAuthenticating\r\n\s*Password: $/);
+  });
+
+  it("lets xterm handle a paste without also inserting the password in its accessible textarea", () => {
+    const terminal = mocks.Terminal.instances[1];
+    const paste = () => {
+      const event = new ClipboardEvent("paste", { cancelable: true, clipboardData: new DataTransfer() });
+      terminal.textarea.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    receive("ssh:auth_prompt", { prompts: [password, code] });
+    expect(paste()).toBe(true);
+    terminal.input("secret\r");
+    expect(paste()).toBe(false);
+  });
+
+  it("asks in order, echoes only public answers and submits once per server request", async () => {
+    const terminal = mocks.Terminal.instances[1];
+    receive("ssh:auth_prompt", { name: "Login", instructions: "Step 1\nStep 2", prompts: [password, code] });
+    await settle();
+    expect(target.querySelector(".auth-dialog")).toBeNull();
+    expect(terminal.output.textContent).toContain("Login\r\nStep 1\r\nStep 2\r\nPassword: ");
+    expect(terminal.output.textContent).not.toContain("Code:");
+    expect(terminal.output.closest(".term-wrap")?.classList.contains("hide-composition")).toBe(true);
+    terminal.input("secret😀\x7f");
+    terminal.input("\x1b[D");
+    terminal.input("\x1b[3~");
+    terminal.input("\r");
+    await settle();
+    expect(terminal.output.closest(".term-wrap")?.classList.contains("hide-composition")).toBe(false);
+    expect(terminal.output.textContent).not.toContain("secret");
+    expect(terminal.output.textContent).toContain("Password: \r\nCode: ");
+    expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_auth_respond", expect.anything());
+    terminal.input("123\r");
+    expect(terminal.output.textContent).toContain("Code: \x1b7123\r\n");
+    receive("ssh:auth_prompt", { name: "", instructions: "Approved", prompts: [] });
+    expect(terminal.output.textContent).toContain("Approved");
+    receive("ssh:auth_prompt", { name: "", instructions: "", prompts: [password] });
+    terminal.input("again\r");
+    expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "ssh_auth_respond")).toEqual([
+      ["ssh_auth_respond", { tabId: firstPaneAttempt, responses: ["secret", "123"] }],
+      ["ssh_auth_respond", { tabId: firstPaneAttempt, responses: [] }],
+      ["ssh_auth_respond", { tabId: firstPaneAttempt, responses: ["again"] }],
+    ]);
+    expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_write", expect.anything());
+  });
+
+  it.each(["Login:", "用户名", "Long\r\nLogin:"])("keeps a full-width prompt intact on backspace (%s)", async prompt => {
+    const { Terminal } = await vi.importActual<typeof import("@xterm/xterm")>("@xterm/xterm");
+    const screen = new Terminal({ cols: 6, rows: 5, allowProposedApi: true });
+    const terminal = mocks.Terminal.instances[1];
+    terminal.cols = screen.cols;
+    Object.defineProperty(terminal.buffer, "active", { get: () => screen.buffer.active });
+    vi.spyOn(terminal, "write").mockImplementation((data, done) => screen.write(data, done));
+    try {
+      receive("ssh:auth_prompt", { prompts: [{ prompt, echo: true }] });
+      terminal.input("a");
+      await new Promise<void>(resolve => screen.write("", resolve));
+      terminal.input("\x7f");
+      terminal.input("X\r");
+      await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("ssh_auth_respond", {
+        tabId: firstPaneAttempt, responses: ["X"],
+      }));
+      await new Promise<void>(resolve => screen.write("", resolve));
+      const lines = prompt.split("\r\n");
+      lines.forEach((line, i) => expect(screen.buffer.active.getLine(i + 1)?.translateToString(true)).toBe(line));
+      expect(screen.buffer.active.getLine(lines.length + 1)?.translateToString(true)).toBe("X");
+    } finally {
+      screen.dispose();
+    }
+  });
+
+  it("keeps fast answers and ignores a late cursor save after moving to a hidden question", async () => {
+    const terminal = mocks.Terminal.instances[1];
+    const write = terminal.write.bind(terminal);
+    let parsed!: () => void;
+    vi.spyOn(terminal, "write").mockImplementation((data, callback) => {
+      write(data);
+      if (data === code.prompt) parsed = callback!;
+      else callback?.();
+    });
+    receive("ssh:auth_prompt", { prompts: [code, password] });
+    terminal.input("12\x7f3\r");
+    terminal.input("secret");
+    parsed();
+    terminal.input("\r");
+    expect(terminal.output.textContent).toContain("Code: 13\r\nPassword: \r\n");
+    expect(mocks.invoke).toHaveBeenCalledWith("ssh_auth_respond", {
+      tabId: firstPaneAttempt, responses: ["13", "secret"],
+    });
+  });
+
+  it("keeps the displayed answer in sync after deleting wide and combining characters", async () => {
+    const { Terminal } = await vi.importActual<typeof import("@xterm/xterm")>("@xterm/xterm");
+    const screen = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
+    const terminal = mocks.Terminal.instances[1];
+    const before = terminal.output.textContent!.length;
+    try {
+      receive("ssh:auth_prompt", { prompts: [{ prompt: "User: ", echo: true }] });
+      terminal.input("中\x7fe\u0301\x7f1234\x7f\x7fX\r");
+      await new Promise<void>(resolve => screen.write(terminal.output.textContent!.slice(before), resolve));
+      expect(screen.buffer.active.getLine(1)?.translateToString(true)).toBe("User: e12X");
+      expect(screen.buffer.active.getLine(2)?.translateToString(true)).toBe("");
+      expect(mocks.invoke).toHaveBeenCalledWith("ssh_auth_respond", { tabId: firstPaneAttempt, responses: ["e12X"] });
+    } finally {
+      screen.dispose();
+    }
+  });
+
+  it("renders server text without terminal controls and cancels a partially answered challenge", () => {
+    const terminal = mocks.Terminal.instances[1];
+    const before = terminal.output.textContent!.length;
+    receive("ssh:auth_prompt", {
+      name: "\x1b[2JLogin", instructions: "\x9d52;c;test\x07", prompts: [password, { ...code, prompt: "\x1b[6nCode: " }],
+    });
+    terminal.input("secret\r");
+    app.setCtrl(true);
+    terminal.input("c");
+    terminal.input("ignored\r");
+    const output = terminal.output.textContent!.slice(before).replace("\x1b7", "");
+    expect(output).not.toMatch(/[\x07\x1b\x9d]|secret|ignored/);
+    expect(output).toContain("Code: ^C");
+    expect(mocks.invoke).toHaveBeenCalledWith("ssh_auth_cancel", { tabId: firstPaneAttempt });
+    expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_auth_respond", expect.anything());
+  });
+
+  it("binds clipboard reads to the question that requested them", async () => {
+    const terminal = mocks.Terminal.instances[1];
+    vi.spyOn(runtime, "capabilities").mockReturnValue({ ...runtime.capabilities(), nativeClipboard: true });
+    const previous = mocks.invoke.getMockImplementation()!;
+    let finishRead!: (text: string) => void;
+    mocks.invoke.mockImplementation((command, args) => command === "clipboard_read"
+      ? new Promise<string>(resolve => { finishRead = resolve; }) : previous(command, args));
+    receive("ssh:auth_prompt", { name: "", instructions: "", prompts: [password, code] });
+    const first = app.terminalPaste(tabId);
+    finishRead("pasted");
+    await first;
+    const second = app.terminalPaste(tabId);
+    terminal.input("\r");
+    finishRead("stale");
+    await second;
+    terminal.input("42\r");
+    expect(terminal.output.textContent).not.toMatch(/pasted|stale/);
+    expect(mocks.invoke).toHaveBeenCalledWith("ssh_auth_respond", { tabId: firstPaneAttempt, responses: ["pasted", "42"] });
+    expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_write", expect.anything());
+  });
+
+  it("routes native selection paste only to the question that opened the menu", async () => {
+    const terminal = mocks.Terminal.instances[1];
+    const host = terminal.output.closest<HTMLElement>(".xterm-host")!;
+    vi.spyOn(runtime, "capabilities").mockReturnValue({ ...runtime.capabilities(), nativeClipboard: true });
+    const previous = mocks.invoke.getMockImplementation()!;
+    let finishRead!: (text: string) => void;
+    mocks.invoke.mockImplementation((command, args) => command === "clipboard_read"
+      ? new Promise<string>(resolve => { finishRead = resolve; }) : previous(command, args));
+    receive("ssh:auth_prompt", { prompts: [password, code] });
+    await settle();
+    const first = host.dataset.terminalSession;
+    expect(first).toBeTruthy();
+    host.dispatchEvent(new CustomEvent(`terminal:paste:${first}`, { detail: { text: "pasted" } }));
+    host.dispatchEvent(new CustomEvent(`terminal:paste:${first}`, { detail: { readClipboard: true } }));
+    terminal.input("\r");
+    finishRead("late");
+    await settle();
+    const second = host.dataset.terminalSession;
+    expect(second).toBeTruthy();
+    expect(second).not.toBe(first);
+    host.dispatchEvent(new CustomEvent(`terminal:paste:${first}`, { detail: { text: "stale" } }));
+    host.dispatchEvent(new CustomEvent(`terminal:paste:${second}`, { detail: { text: "42\r" } }));
+    await settle();
+    expect(host.dataset.terminalSession).toBeUndefined();
+    expect(terminal.output.textContent).not.toMatch(/pasted|late|stale/);
+    expect(mocks.invoke).toHaveBeenCalledWith("ssh_auth_respond", { tabId: firstPaneAttempt, responses: ["pasted", "42"] });
+    expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_write", expect.anything());
+  });
+
+  async function startPasswordComposition() {
+    const terminal = mocks.Terminal.instances[1];
+    const helper = terminal.textarea;
+    const view = document.createElement("div");
+    view.className = "composition-view";
+    helper.after(view);
+    receive("ssh:auth_prompt", { prompts: [password] });
+    await settle();
+    view.classList.add("active");
+    helper.dispatchEvent(new Event("compositionstart"));
+    helper.value = view.textContent = "unfinished";
+    helper.dispatchEvent(new Event("compositionupdate"));
+    return { terminal, helper, view };
+  }
+
+  it.each(["commit", "cancel"])("keeps a password private through a late IME %s after timeout", async (action) => {
+    const { terminal, helper, view } = await startPasswordComposition();
+    rejectConnection!(new Error("timeout"));
+    await vi.waitFor(() => expect(app.terminalConnectionStatus(tabId)).toBe("disconnected"));
+    expect(helper.value).toBe("");
+    expect(view.textContent).toBe("");
+    expect(view.closest(".hide-composition")).not.toBeNull();
+    expect(helper.closest(".hidden-answer")).not.toBeNull();
+    expect(document.getElementById(helper.getAttribute("aria-describedby")!)!.textContent).toBe("");
+
+    // xterm updates its own overlay and queues onData before our compositionend listener.
+    helper.value = view.textContent = "late-answer";
+    helper.dispatchEvent(new Event("compositionupdate"));
+    expect(view.closest(".hide-composition")).not.toBeNull();
+    view.classList.remove("active");
+    if (action === "commit") setTimeout(() => terminal.input("late-answer"), 0);
+    helper.dispatchEvent(new Event("compositionend"));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(view.closest(".hide-composition")).toBeNull();
+    expect(helper.closest(".hidden-answer")).toBeNull();
+    expect(helper.value).toBe("");
+    expect(view.textContent).toBe("");
+    expect(app.terminalConnectionStatus(tabId)).toBe("disconnected");
+    expect(terminal.output.textContent).not.toMatch(/unfinished|late-answer|Reconnecting/);
+    terminal.input("\r");
+    await vi.waitFor(() => expect(app.terminalConnectionStatus(tabId)).toBe("connected"));
+    expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_auth_respond", expect.anything());
+    expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_write", expect.anything());
+  });
+
+  it("ignores a cancelled composition even when xterm flushes it on the next keydown", async () => {
+    const { terminal, helper, view } = await startPasswordComposition();
+    rejectConnection!(new Error("timeout"));
+    await vi.waitFor(() => expect(app.terminalConnectionStatus(tabId)).toBe("disconnected"));
+    view.classList.remove("active");
+    terminal.input("");
+    await settle();
+    expect(helper.closest(".hidden-answer")).toBeNull();
+    expect(terminal.output.textContent).not.toContain("Reconnecting");
+    terminal.input("\r");
+    await vi.waitFor(() => expect(app.terminalConnectionStatus(tabId)).toBe("connected"));
+  });
+
+  it("drops the old composition if a paste completes login before the IME commits", async () => {
+    const { terminal, helper, view } = await startPasswordComposition();
+    terminal.input("pasted\r");
+    expect(mocks.invoke).toHaveBeenCalledWith("ssh_auth_respond", { tabId: firstPaneAttempt, responses: ["pasted"] });
+    resolveConnection!();
+    await vi.waitFor(() => expect(app.terminalConnectionStatus(tabId)).toBe("connected"));
+    view.classList.remove("active");
+    helper.dispatchEvent(new Event("compositionend"));
+    terminal.input("late-answer");
+    expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_write", expect.anything());
+    terminal.input("x");
+    expect(mocks.invoke).toHaveBeenCalledWith("ssh_write", { sessionId: firstPaneAttempt, data: [120] });
+  });
+
+  it("drops the active question on failure and ignores old prompts after reconnect", async () => {
+    const terminal = mocks.Terminal.instances[1];
+    const challenge = { name: "", instructions: "", prompts: [password] };
+    receive("ssh:auth_prompt", challenge);
+    terminal.input("unfinished");
+    terminal.textarea.value = "unfinished";
+    rejectConnection!(new Error("timeout"));
+    await vi.waitFor(() => expect(app.terminalConnectionStatus(tabId)).toBe("disconnected"));
+    expect(terminal.textarea.value).toBe("");
+    terminal.input("\r");
+    await vi.waitFor(() => expect(app.terminalConnectionStatus(tabId)).toBe("connected"));
+    receive("ssh:auth_prompt", challenge);
+    terminal.input("ls\r");
+    expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_auth_respond", expect.anything());
+    expect(mocks.invoke).toHaveBeenCalledWith("ssh_write", { sessionId: app.sessionIdForTab(tabId), data: [108, 115, 13] });
+  });
+
+  it("keeps host key and passphrase input separate and cancels the pending question on close", async () => {
+    const terminal = mocks.Terminal.instances[1];
+    receive("ssh:host_key_prompt", { banner: "Trust? " });
+    terminal.input("yes\r");
+    receive("ssh:passphrase_prompt", { prompt: "Key: " });
+    terminal.input("phrase\r");
+    expect(terminal.output.textContent).toContain("Trust? \x1b7yes");
+    expect(terminal.output.textContent).not.toContain("phrase");
+    expect(mocks.invoke).toHaveBeenCalledWith("ssh_host_key_respond", { tabId: firstPaneAttempt, answer: "yes" });
+    expect(mocks.invoke).toHaveBeenCalledWith("ssh_passphrase_respond", { tabId: firstPaneAttempt, passphrase: "phrase" });
+    receive("ssh:auth_prompt", { name: "", instructions: "", prompts: [password] });
+    app.closeTab(tabId);
+    await settle();
+    expect(mocks.invoke).toHaveBeenCalledWith("ssh_auth_cancel", { tabId: firstPaneAttempt });
+    expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_passphrase_cancel", expect.anything());
   });
 });
 

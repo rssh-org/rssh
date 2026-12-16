@@ -47,11 +47,15 @@ function setup({
   const captureMenu = vi.fn();
   const handler = runInNewContext(handlerCode + "\nonTerminalContextMenu", {
     isTouchContextMenu,
-    app: { rightClickAction: () => action, ctrlRightClickMenu: () => modifierMenu },
+    app: {
+      rightClickAction: () => action, ctrlRightClickMenu: () => modifierMenu,
+      settingsActive: () => false, activeWorkspaceId: () => "workspace", paneIdsForWorkspace: () => ["pane"],
+    },
     keymap: { isMac },
     terminal: { hasSelection: () => selected, clearSelection },
     reportCapture: { captureMenu },
     readClipboard, pasteText, copySelection,
+    tabId: "pane", pasteTarget: "connected", destroyed: false,
     toast: { error: vi.fn() }, errMsg: String,
   }) as (event: MouseEvent) => void;
 
@@ -156,13 +160,12 @@ describe("terminal mouse context menu", () => {
   it.each(["paste", "copyPaste"] as const)("%s pastes without opening xterm's menu when there is no selection", async (action) => {
     const ui = setup({ action });
     const event = ui.menu("mouse");
-    await Promise.resolve();
 
     expect(event.defaultPrevented).toBe(true);
     expect(ui.xtermHandler).not.toHaveBeenCalled();
     expect(ui.readClipboard).toHaveBeenCalledOnce();
     expect(ui.captureMenu).not.toHaveBeenCalled();
-    expect(ui.pasteText).toHaveBeenCalledExactlyOnceWith("clipboard text");
+    await vi.waitFor(() => expect(ui.pasteText).toHaveBeenCalledExactlyOnceWith("clipboard text"));
     expect(ui.copySelection).not.toHaveBeenCalled();
   });
 
@@ -194,10 +197,9 @@ describe("terminal mouse context menu", () => {
   it("honors a disabled modifier menu preference", async () => {
     const ui = setup({ action: "paste", modifierMenu: false });
     const event = ui.menu("mouse", { ctrlKey: true });
-    await Promise.resolve();
 
     expect(event.defaultPrevented).toBe(true);
     expect(ui.xtermHandler).not.toHaveBeenCalled();
-    expect(ui.pasteText).toHaveBeenCalledExactlyOnceWith("clipboard text");
+    await vi.waitFor(() => expect(ui.pasteText).toHaveBeenCalledExactlyOnceWith("clipboard text"));
   });
 });

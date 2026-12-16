@@ -41,7 +41,7 @@
     import * as keymap from "../stores/keymap.svelte.ts";
     import {t, errMsg} from "../i18n/index.svelte.ts";
     import {toast} from "../stores/toast.svelte.ts";
-    import {readText as readClipboard, writeText as writeClipboard} from "../clipboard.ts";
+    import {writeText as writeClipboard} from "../clipboard.ts";
     import {initializePrimarySessionWindow} from "./primary-session-window.ts";
     import {isTouchContextMenu} from "../input.ts";
     import {
@@ -1132,10 +1132,9 @@
                     // after the async read, so it wins the focus back from <body>.
                     onClick: () => {
                         app.setActivePane(tab.id);
-                        readClipboard().then(text => {
-                            if (text) app.terminalPaste(tab.id, text);
-                        }).catch((error) => toast.error(errMsg(error)))
-                          .finally(() => app.terminalFocus(tab.id));
+                        void app.terminalPaste(tab.id).finally(() => {
+                            if (app.activePaneId() === tab.id && !app.settingsActive()) app.terminalFocus(tab.id);
+                        });
                     },
                 },
             ];
