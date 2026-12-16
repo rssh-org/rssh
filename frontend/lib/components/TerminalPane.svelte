@@ -126,8 +126,9 @@
     let searchInputEl: HTMLInputElement;
 
     type AuthPromptData = { name?: string; instructions?: string; prompts: { prompt: string; echo: boolean }[] };
+    const promptDescriptionId = $props.id();
     let sshPrompt: { input: IDisposable; cancel: () => Promise<void> } | undefined;
-    let promptUi = $state<{ pasteId: string; echo: boolean }>();
+    let promptUi = $state<{ pasteId: string; echo: boolean; description: string }>();
 
     function clearSshPromptUi() {
         sshPrompt?.input.dispose();
@@ -154,12 +155,12 @@
         if (!acceptsSessionEvent(sid) || !reservedSessionAttempt.isPending()) return;
         clearSshPromptUi();
         terminal.write("\r\n");
-        for (const text of [name, instructions]) {
-            if (text) terminal.write(promptText(text) + "\r\n");
-        }
+        const header = [name ?? "", instructions ?? ""].filter(Boolean).map(promptText);
+        for (const text of header) terminal.write(text + "\r\n");
 
         const responses: string[] = [];
         const buffer: string[] = [];
+        let echoReady = false;
         function failed(error: unknown) {
             if (!acceptsSessionEvent(sid) || !reservedSessionAttempt.isPending()) return;
             reservedSessionAttempt.cancel();
@@ -172,40 +173,52 @@
                 submit(responses).catch(failed);
                 return;
             }
-            terminal.write(promptText(question.prompt));
-            // Save the start of a visible answer. Redraw it on backspace so
-            // xterm handles wide characters, combining marks and line wraps.
-            if (question.echo) terminal.write("\x1b7");
-            promptUi = { pasteId: crypto.randomUUID(), echo: question.echo };
-            sshPrompt = { input: terminal.onData(onData), cancel };
+            const text = promptText(question.prompt);
+            promptUi = {
+                pasteId: crypto.randomUUID(),
+                echo: question.echo,
+                description: [...header, text].join("\n"),
+            };
+            const input = terminal.onData(onData);
+            sshPrompt = { input, cancel };
+            echoReady = false;
+            terminal.write(text, () => {
+                if (!question.echo || sshPrompt?.input !== input) return;
+                // Restoring a pending wrap clamps the cursor to the last cell.
+                // Finish the wrap before saving, then echo any early keystrokes.
+                const wrap = terminal.buffer.active.cursorX >= terminal.cols ? "\r\n" : "";
+                terminal.write(wrap + "\x1b7" + buffer.join(""));
+                echoReady = true;
+            });
+        }
+
+        function finishQuestion(cancelled: boolean) {
+            if (prompts[responses.length].echo && !echoReady) terminal.write(buffer.join(""));
+            clearSshPromptUi();
+            if (cancelled) {
+                terminal.write("^C\r\n");
+                cancel().catch(failed);
+                return;
+            }
+            terminal.write("\r\n");
+            responses.push(buffer.join(""));
+            buffer.length = 0;
+            nextQuestion();
         }
 
         function onData(data: string) {
             const keys = processInput(data);
             if (keys.startsWith("\x1b")) return; // Arrow, Delete and other xterm key sequences.
-            const { echo } = prompts[responses.length];
             for (const ch of keys) {
-                if (ch === "\r" || ch === "\n") {
-                    clearSshPromptUi();
-                    terminal.write("\r\n");
-                    responses.push(buffer.join(""));
-                    buffer.length = 0;
-                    nextQuestion();
-                    return;
-                }
-                if (ch === "\x03") {
-                    clearSshPromptUi();
-                    terminal.write("^C\r\n");
-                    cancel().catch(failed);
-                    return;
-                }
+                if (ch === "\r" || ch === "\n") return finishQuestion(false);
+                if (ch === "\x03") return finishQuestion(true);
                 if (ch === "\x7f" || ch === "\b") {
-                    if (buffer.pop() !== undefined && echo) terminal.write("\x1b8\x1b[J" + buffer.join(""));
+                    if (buffer.pop() !== undefined && echoReady) terminal.write("\x1b8\x1b[J" + buffer.join(""));
                     continue;
                 }
                 if (/[\x00-\x1f\x80-\x9f]/.test(ch)) continue;
                 buffer.push(ch);
-                if (echo) terminal.write(ch);
+                if (echoReady) terminal.write(ch);
             }
         }
         nextQuestion();
@@ -1556,6 +1569,7 @@
 
         const helper = terminal.textarea ?? containerEl.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea");
         if (helper) {
+            if (isSsh) helper.setAttribute("aria-describedby", promptDescriptionId);
             softKeyboard = setupTerminalSoftKeyboard({
                 helper, host: containerEl, pane: paneEl, touchAvailable: supportsTouch(),
                 keybarAvailable: app.capabilities().terminalKeybar,
@@ -1891,6 +1905,13 @@
          class:no-block-bar={!app.commandBlockBar()}>
         {#if waveColor}<EnvironmentWave color={waveColor} />{/if}
         <div class="xterm-host" data-terminal-session={pasteTarget} bind:this={containerEl}></div>
+        {#if isSsh}
+            <div id={promptDescriptionId} class="prompt-description" role="status" aria-live="polite" aria-atomic="true">
+                {#if promptUi && app.activePaneId() === tabId && !app.settingsActive()}
+                    {#key promptUi.pasteId}<span>{promptUi.description}</span>{/key}
+                {/if}
+            </div>
+        {/if}
         {#if backlogBytes > BACKLOG_INDICATOR_BYTES}
             <div class="backlog-badge">
                 <span>{formatBacklogBytes(backlogBytes)}</span>
@@ -2007,6 +2028,14 @@
     }
     .term-wrap.no-block-bar :global(.xterm) {
         padding: 4px;
+    }
+
+    .prompt-description {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
     }
 
     /* Never show IME preedit text for a hidden answer. An explicitly opened

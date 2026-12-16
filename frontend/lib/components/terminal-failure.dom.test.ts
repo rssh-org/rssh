@@ -24,11 +24,16 @@ const mocks = vi.hoisted(() => {
       onBufferChange: disposable,
     };
     output!: HTMLPreElement;
+    textarea = document.createElement("textarea");
     disposed = false;
     private dataListeners = new Set<(data: string) => void>();
     private titleListeners = new Set<(title: string) => void>();
     constructor(public options: Record<string, unknown>) { Terminal.instances.push(this); }
-    open(host: HTMLElement) { this.output = document.createElement("pre"); host.append(this.output); }
+    open(host: HTMLElement) {
+      this.output = document.createElement("pre");
+      this.textarea.setAttribute("aria-label", "Terminal input");
+      host.append(this.output, this.textarea);
+    }
     write(data: string | Uint8Array, callback?: () => void) {
       this.output.textContent += typeof data === "string" ? data : new TextDecoder().decode(data);
       callback?.();
@@ -508,6 +513,41 @@ describe("SSH terminal prompts", () => {
     await vi.waitFor(() => expect(firstPaneAttempt).toBeTruthy());
   });
 
+  it("announces each active question without exposing answers or changing the terminal label", async () => {
+    const terminal = mocks.Terminal.instances[1];
+    const id = terminal.textarea.getAttribute("aria-describedby");
+    expect(id).toBeTruthy();
+    expect(mocks.Terminal.instances[0].textarea.getAttribute("aria-describedby")).not.toBe(id);
+    const status = document.getElementById(id!)!;
+    expect(status.getAttribute("aria-live")).toBe("polite");
+    expect(status.textContent).toBe("");
+    receive("ssh:auth_prompt", { name: "Login", instructions: "Verify\x07 account", prompts: [password, password, code] });
+    await settle();
+    const first = status.querySelector("span");
+    expect(status.textContent).toMatch(/Login\s+Verify account\s+Password:/);
+    terminal.input("private-answer");
+    await settle();
+    expect(status.textContent).not.toContain("private-answer");
+    terminal.input("\r");
+    await settle();
+    expect(status.querySelector("span")).not.toBe(first);
+    expect(status.textContent).toContain("Password:");
+    app.setActiveWorkspace(rootId);
+    await settle();
+    expect(status.textContent).toBe("");
+    app.setActiveWorkspace(tabId);
+    await settle();
+    expect(status.textContent).toContain("Password:");
+    terminal.input("again\r");
+    await settle();
+    expect(status.textContent).toContain("Code:");
+    expect(status.textContent).not.toMatch(/Password|private-answer|again/);
+    terminal.input("\x03");
+    await settle();
+    expect(status.textContent).toBe("");
+    expect(terminal.textarea.getAttribute("aria-label")).toBe("Terminal input");
+  });
+
   it("keeps the cursor at the prompt when xterm is still parsing handshake logs", async () => {
     const terminal = mocks.Terminal.instances[1];
     const write = terminal.write.bind(terminal);
@@ -553,6 +593,51 @@ describe("SSH terminal prompts", () => {
       ["ssh_auth_respond", { tabId: firstPaneAttempt, responses: ["again"] }],
     ]);
     expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_write", expect.anything());
+  });
+
+  it.each(["Login:", "用户名", "Long\r\nLogin:"])("keeps a full-width prompt intact on backspace (%s)", async prompt => {
+    const { Terminal } = await vi.importActual<typeof import("@xterm/xterm")>("@xterm/xterm");
+    const screen = new Terminal({ cols: 6, rows: 5, allowProposedApi: true });
+    const terminal = mocks.Terminal.instances[1];
+    terminal.cols = screen.cols;
+    Object.defineProperty(terminal.buffer, "active", { get: () => screen.buffer.active });
+    vi.spyOn(terminal, "write").mockImplementation((data, done) => screen.write(data, done));
+    try {
+      receive("ssh:auth_prompt", { prompts: [{ prompt, echo: true }] });
+      terminal.input("a");
+      await new Promise<void>(resolve => screen.write("", resolve));
+      terminal.input("\x7f");
+      terminal.input("X\r");
+      await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("ssh_auth_respond", {
+        tabId: firstPaneAttempt, responses: ["X"],
+      }));
+      await new Promise<void>(resolve => screen.write("", resolve));
+      const lines = prompt.split("\r\n");
+      lines.forEach((line, i) => expect(screen.buffer.active.getLine(i + 1)?.translateToString(true)).toBe(line));
+      expect(screen.buffer.active.getLine(lines.length + 1)?.translateToString(true)).toBe("X");
+    } finally {
+      screen.dispose();
+    }
+  });
+
+  it("keeps fast answers and ignores a late cursor save after moving to a hidden question", async () => {
+    const terminal = mocks.Terminal.instances[1];
+    const write = terminal.write.bind(terminal);
+    let parsed!: () => void;
+    vi.spyOn(terminal, "write").mockImplementation((data, callback) => {
+      write(data);
+      if (data === code.prompt) parsed = callback!;
+      else callback?.();
+    });
+    receive("ssh:auth_prompt", { prompts: [code, password] });
+    terminal.input("12\x7f3\r");
+    terminal.input("secret");
+    parsed();
+    terminal.input("\r");
+    expect(terminal.output.textContent).toContain("Code: 13\r\nPassword: \r\n");
+    expect(mocks.invoke).toHaveBeenCalledWith("ssh_auth_respond", {
+      tabId: firstPaneAttempt, responses: ["13", "secret"],
+    });
   });
 
   it("keeps the displayed answer in sync after deleting wide and combining characters", async () => {
