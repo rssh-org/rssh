@@ -39,6 +39,10 @@
     <path d="m8 11 3 2.5L8 16m5 0h3" />
   {:else if name === "check"}
     <path d="m5 12 4 4 10-10" />
+  {:else if name === "chevrons-left"}
+    <path d="m18 6-6 6 6 6m-7-12-6 6 6 6" />
+  {:else if name === "chevrons-right"}
+    <path d="m6 6 6 6-6 6m7-12 6 6-6 6" />
   {:else if name === "cloud-download" || name === "cloud-upload"}
     <path d="M7 18h-1a4 4 0 0 1-.5-8A6.5 6.5 0 0 1 18 9.2 4.5 4.5 0 0 1 18.5 18H17" />
     {#if name === "cloud-upload"}

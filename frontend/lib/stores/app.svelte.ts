@@ -717,12 +717,21 @@ export type SidebarPosition = "left" | "right" | "top" | "bottom";
 // Keep the existing storage keys so users retain their two layout preferences.
 const _SB_KEY_WIDE = "sidebar.position.desktop";
 const _SB_KEY_COMPACT = "sidebar.position.mobile";
+const _SB_KEY_EXPANDED = "sidebar.expanded";
 function _loadSidebarPos(key: string, fallback: SidebarPosition): SidebarPosition {
   const v = localStorage.getItem(key);
   return v === "left" || v === "right" || v === "top" || v === "bottom" ? v : fallback;
 }
 let _sidebarPosWide = $state<SidebarPosition>(_loadSidebarPos(_SB_KEY_WIDE, "top"));
 let _sidebarPosCompact = $state<SidebarPosition>(_loadSidebarPos(_SB_KEY_COMPACT, "top"));
+let _sidebarExpanded = $state(localStorage.getItem(_SB_KEY_EXPANDED) === "true");
+export function sidebarExpanded(): boolean {
+  return _sidebarExpanded && !layout.compact() && (_sidebarPosWide === "left" || _sidebarPosWide === "right");
+}
+export function toggleSidebarExpanded() {
+  _sidebarExpanded = !_sidebarExpanded;
+  safeSetItem(_SB_KEY_EXPANDED, String(_sidebarExpanded));
+}
 export function sidebarPosition(): SidebarPosition {
   return layout.compact() ? _sidebarPosCompact : _sidebarPosWide;
 }

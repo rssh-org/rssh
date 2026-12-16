@@ -489,6 +489,13 @@
     );
     let sbPos = $derived(app.sidebarPosition());
     let isHorizontal = $derived(sbPos === "top" || sbPos === "bottom");
+    let sidebarExpanded = $derived(app.sidebarExpanded());
+    let sidebarFull = $derived(sidebarExpanded || drawerOpen);
+
+    // A resize can restore the expanded sidebar while the touch drawer is open.
+    $effect(() => {
+        if (sidebarExpanded || isHorizontal) drawerOpen = false;
+    });
 
     // AI 面板：仅在 active pane 已连接时可见；位置走 ai.position()
     let aiTabId = $derived(app.activePaneId());
@@ -827,10 +834,8 @@
     // focused row. null when not cycling → MenuButton's CSS (:hover / .fill)
     // governs the width instead. See sidebar-ripple.ts.
     function rowWidth(item: NavItem): number | null {
-        // Drawer wins over ripple: a touch device with a keyboard could have the
-        // swipe drawer open AND hit Ctrl+Tab. Returning null lets MenuButton's
-        // .fill keep rows full-width; the focus ring still tracks the cycle.
-        if (!tabCycling || drawerOpen) return null;
+        // Full-width rows keep their width while the focus ring tracks the cycle.
+        if (!tabCycling || sidebarFull) return null;
         const key = navItemKey(item);
         const idx = navItems.findIndex(n => navItemKey(n) === key);
         return idx < 0 ? null : rippleWidth(Math.abs(idx - focusIdx));
@@ -1321,7 +1326,7 @@
     }
 
     function handleTouchEnd(e: TouchEvent) {
-        if (app.settingsFullscreen()) return;
+        if (app.settingsFullscreen() || sidebarExpanded) return;
         const dx = e.changedTouches[0].clientX - touchStartX;
         const dy = Math.abs(e.changedTouches[0].clientY - touchStartY);
         const pos = app.sidebarPosition();
@@ -1387,6 +1392,7 @@
     class:sb-right={sbPos === "right"}
     class:sb-top={sbPos === "top"}
     class:sb-bottom={sbPos === "bottom"}
+    class:sb-expanded={sidebarExpanded}
     ontouchstart={handleTouchStart}
     ontouchend={handleTouchEnd}
     role="presentation"
@@ -1396,8 +1402,7 @@
         <div class="backdrop" onclick={closeDrawer} role="presentation"></div>
     {/if}
 
-    <!-- Sidebar: 40px rail; each row expands on hover (cliff) or Ctrl+Tab
-         (ripple). Touch swipe opens the full drawer. Position = left | right. -->
+    <!-- The rail reserves layout space. Only transient rows and the touch drawer overlay content. -->
     {#if !app.settingsFullscreen()}
     {#if sbPos === "left" || sbPos === "right"}
     <div class="sidebar-rail">
@@ -1405,17 +1410,19 @@
         class="sidebar" class:open={drawerOpen} class:right={sbPos === "right"}
     >
         <div class="sidebar-inner">
-            {#each navSections.header as item (navItemKey(item))}
-                <MenuButton
-                    {item}
-                    width={rowWidth(item)}
-                    fill={drawerOpen}
-                    active={isActiveItem(item)}
-                    focused={isFocusedItem(item)}
-                    pinnedState={pinned}
-                    onActivate={(e) => activateNavItem(item, e)}
-                />
-            {/each}
+            <div class="sidebar-header">
+                {#each navSections.header as item (navItemKey(item))}
+                    <MenuButton
+                        {item}
+                        width={rowWidth(item)}
+                        fill={sidebarFull}
+                        active={isActiveItem(item)}
+                        focused={isFocusedItem(item)}
+                        pinnedState={pinned}
+                        onActivate={(e) => activateNavItem(item, e)}
+                    />
+                {/each}
+            </div>
 
             <div class="sidebar-list">
                 {#each navSections.middle as item (navItemKey(item))}
@@ -1423,7 +1430,7 @@
                     <MenuButton
                         {item}
                         width={rowWidth(item)}
-                        fill={drawerOpen}
+                        fill={sidebarFull}
                         active={isActiveItem(item)}
                         focused={isFocusedItem(item)}
                         dragOver={tab !== null && dropTabId === tab.id && dragTabId !== tab.id}
@@ -1441,11 +1448,18 @@
             </div>
 
             <div class="sidebar-footer">
+                {#if !layout.compact()}
+                    <MenuButton
+                        item={{ kind: "sidebar-toggle", expanded: sidebarExpanded, right: sbPos === "right" }}
+                        fill={sidebarFull}
+                        onActivate={app.toggleSidebarExpanded}
+                    />
+                {/if}
                 {#each navSections.footer as item (navItemKey(item))}
                     <MenuButton
                         {item}
                         width={rowWidth(item)}
-                        fill={drawerOpen}
+                        fill={sidebarFull}
                         active={isActiveItem(item)}
                         focused={isFocusedItem(item)}
                         pinnedState={pinned}
@@ -1705,15 +1719,16 @@
         height: 100%;
         position: relative;
         display: flex;
-        /* Bar thickness per edge — only the DownloadsScreen popover reads
-           these now, to offset itself off the bar. Layout uses flow. */
+        /* Keep the rail and the Transfers popover's edge offsets in sync. */
+        --sb-width: 40px;
         --sb-left: 0px;
         --sb-right: 0px;
         --sb-top: 0px;
         --sb-bottom: 0px;
     }
-    .shell.sb-left   { flex-direction: row;            --sb-left:   40px; }
-    .shell.sb-right  { flex-direction: row-reverse;    --sb-right:  40px; }
+    .shell.sb-expanded { --sb-width: 240px; }
+    .shell.sb-left   { flex-direction: row;            --sb-left:   var(--sb-width); }
+    .shell.sb-right  { flex-direction: row-reverse;    --sb-right:  var(--sb-width); }
     .shell.sb-top    { flex-direction: column;         --sb-top:    44px; }
     .shell.sb-bottom { flex-direction: column-reverse; --sb-bottom: 44px; }
     .shell.settings-fullscreen {
@@ -1723,22 +1738,16 @@
         --sb-bottom: 0px;
     }
 
-    /* ── Sidebar: rail (40px flow footprint) + transparent overlay ── */
-    /* The rail is a 40px flex item that reserves the sidebar's space in normal
-       flow, so content sits beside it and can never overlap it. */
+    /* ── Sidebar: rail + transparent overlay ── */
     .sidebar-rail {
-        flex: 0 0 40px;
+        flex: 0 0 var(--sb-width);
         position: relative;
         z-index: 200;
-        background: var(--bg);     /* the persistent 40px rail strip */
+        background: var(--bg);
     }
 
-    /* Overlay spanning the full expanded width (260px), transparent and
-       click-through (pointer-events:none); only the rows opt back in, so the
-       gap beside a collapsed row passes clicks through to the content below.
-       The 40px rail look comes from .sidebar-rail's background + .content's
-       divider border. No whole-panel hover-expansion on desktop anymore —
-       each row expands on its own (MenuButton). */
+    /* The overlay leaves room for the touch drawer and hovering rows.
+       Gaps beside collapsed rows pass clicks through to the terminal. */
     .sidebar {
         position: absolute;
         left: 0;
@@ -1749,10 +1758,11 @@
         pointer-events: none;
     }
 
+    .sb-expanded .sidebar { width: 100%; pointer-events: auto; }
     .sidebar.right { left: auto; right: 0; }
 
     /* Right sidebar: rows hug the right edge and grow leftward. */
-    .sidebar.right .sidebar-inner,
+    .sidebar.right .sidebar-header,
     .sidebar.right .sidebar-list,
     .sidebar.right .sidebar-footer { align-items: flex-end; }
 
@@ -1765,10 +1775,8 @@
     }
 
 
-    /* Inner container always 260px — sidebar clips it */
     .sidebar-inner {
-        width: 260px;
-        min-width: 260px;
+        width: 100%;
         height: 100%;
         display: flex;
         flex-direction: column;
@@ -1776,12 +1784,9 @@
         gap: 2px;
     }
 
-    /* Section separators: a 40px-wide line painted via background (not a
-       full-width border) so it stays inside the rail and never spills across
-       the content under the transparent 260px overlay. */
+    /* Long favorites lists must yield space to the footer and a session row. */
+    .sidebar-header,
     .sidebar-list {
-        padding-top: 2px;
-        flex: 1;
         overflow-y: auto;
         /* Scrolls via wheel/drag, but the bar is hidden — the overlay is 260px
            wide and transparent, so a visible bar would float over the terminal.
@@ -1791,9 +1796,15 @@
         display: flex;
         flex-direction: column;
         gap: 2px;
-        background: linear-gradient(var(--divider), var(--divider)) no-repeat top left / 40px 1px;
     }
+    .sidebar-header::-webkit-scrollbar,
     .sidebar-list::-webkit-scrollbar { display: none; }
+
+    .sidebar-list {
+        padding-top: 2px;
+        flex: 1;
+    }
+    .sidebar-list:not(:empty) { min-height: 32px; }
 
     .sidebar-footer {
         padding-top: 6px;
@@ -1801,9 +1812,13 @@
         display: flex;
         flex-direction: column;
         gap: 2px;
-        background: linear-gradient(var(--divider), var(--divider)) no-repeat top left / 40px 1px;
     }
 
+    /* Keep separators inside the rail unless the touch drawer is open. */
+    .sidebar-list,
+    .sidebar-footer {
+        background: linear-gradient(var(--divider), var(--divider)) no-repeat top left / var(--sb-width) 1px;
+    }
     .sidebar.right .sidebar-list,
     .sidebar.right .sidebar-footer { background-position: top right; }
 

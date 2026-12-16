@@ -52,6 +52,79 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+describe("AppShell sidebar", () => {
+  it("keeps the sidebar expanded across navigation without covering or remounting the terminal", async () => {
+    app.setSidebarPosition("left");
+    app.addTab({ id: "ssh:sidebar", type: "ssh", label: "Server" });
+    const target = document.createElement("div");
+    document.body.append(target);
+    component = mount(AppShell, { target });
+    await settle();
+
+    const toggle = target.querySelector<HTMLButtonElement>(".sidebar-footer button[aria-expanded]")!;
+    const session = target.querySelector<HTMLButtonElement>('.sidebar-list button[title="Server"]')!;
+    expect(toggle).toBe(target.querySelector(".sidebar-footer button"));
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    const mouseDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    toggle.dispatchEvent(mouseDown);
+    expect(mouseDown.defaultPrevented).toBe(true);
+    toggle.click();
+    await settle();
+    target.querySelector<HTMLButtonElement>("[data-home-trigger]")!.click();
+    await settle();
+    session.click();
+    await settle();
+    expect(app.activeWorkspaceId()).toBe("ssh:sidebar");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(target.querySelector(".backdrop")).toBeNull();
+    expect(session.classList.contains("fill")).toBe(true);
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", ctrlKey: true }));
+    await settle();
+    expect(target.querySelector(".sidebar .focused")).toBe(toggle.nextElementSibling);
+    expect(target.querySelector(".sidebar .rippling")).toBeNull();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    toggle.click();
+    await settle();
+    expect(target.querySelector(".sidebar .fill")).toBeNull();
+    expect(lifecycle).toEqual({ mounted: 1, destroyed: 0 });
+  });
+
+  it("restores the wide sidebar after changing edges or opening the compact drawer", async () => {
+    app.setSidebarPosition("left");
+    app.toggleSidebarExpanded();
+    const target = document.createElement("div");
+    document.body.append(target);
+    component = mount(AppShell, { target });
+    const toggle = () => target.querySelector<HTMLButtonElement>(".sidebar-footer button[aria-expanded]");
+    for (const position of ["top", "bottom"] as const) {
+      app.setSidebarPosition(position);
+      await settle();
+      expect(target.querySelector(".stripbar button[aria-expanded]")).toBeNull();
+    }
+    app.setSidebarPosition("right");
+    await settle();
+    expect(toggle()!.getAttribute("aria-expanded")).toBe("true");
+    await resize(639);
+    app.setSidebarPosition("left");
+    await settle();
+    expect(toggle()).toBeNull();
+    expect(target.querySelector(".sidebar .fill")).toBeNull();
+    const shell = target.querySelector(".shell")!;
+    const touch = (clientX: number) => new Touch({ identifier: 1, target: shell, clientX });
+    shell.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, touches: [touch(5)] }));
+    shell.dispatchEvent(new TouchEvent("touchend", { bubbles: true, changedTouches: [touch(105)] }));
+    await settle();
+    expect(target.querySelector(".backdrop")).not.toBeNull();
+    await resize(640);
+    expect(target.querySelector(".backdrop")).toBeNull();
+    expect(toggle()!.getAttribute("aria-expanded")).toBe("true");
+    toggle()!.click();
+  });
+});
+
 describe("AppShell compact panels", () => {
   it.each([
     ["ai", "left"], ["ai", "right"], ["sftp", "left"], ["sftp", "right"],
