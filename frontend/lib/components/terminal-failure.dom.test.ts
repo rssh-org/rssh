@@ -84,6 +84,7 @@ let component: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
 let stopViewport: (() => void) | undefined;
 let stopInputTracking: (() => void) | undefined;
+let resolveConnection: (() => void) | undefined;
 let rejectConnection: ((error: Error) => void) | undefined;
 let firstPaneAttempt: string | undefined;
 
@@ -98,6 +99,7 @@ beforeEach(async () => {
   vi.spyOn(toast, "success").mockImplementation(() => {});
   stopInputTracking = installInputTracking();
   mocks.Terminal.instances = [];
+  resolveConnection = undefined;
   rejectConnection = undefined;
   firstPaneAttempt = undefined;
   mocks.listen.mockReset().mockResolvedValue(() => {});
@@ -117,7 +119,10 @@ beforeEach(async () => {
     if (command === "ssh_connect") {
       if (args?.logSessionId !== rootId && !firstPaneAttempt) {
         firstPaneAttempt = args?.sessionId as string;
-        return new Promise((_resolve, reject) => { rejectConnection = reject; });
+        return new Promise((resolve, reject) => {
+          resolveConnection = () => resolve(args?.sessionId);
+          rejectConnection = reject;
+        });
       }
       return args?.sessionId;
     }
@@ -739,6 +744,78 @@ describe("SSH terminal prompts", () => {
     expect(terminal.output.textContent).not.toMatch(/pasted|late|stale/);
     expect(mocks.invoke).toHaveBeenCalledWith("ssh_auth_respond", { tabId: firstPaneAttempt, responses: ["pasted", "42"] });
     expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_write", expect.anything());
+  });
+
+  async function startPasswordComposition() {
+    const terminal = mocks.Terminal.instances[1];
+    const helper = terminal.textarea;
+    const view = document.createElement("div");
+    view.className = "composition-view";
+    helper.after(view);
+    receive("ssh:auth_prompt", { prompts: [password] });
+    await settle();
+    view.classList.add("active");
+    helper.dispatchEvent(new Event("compositionstart"));
+    helper.value = view.textContent = "unfinished";
+    helper.dispatchEvent(new Event("compositionupdate"));
+    return { terminal, helper, view };
+  }
+
+  it.each(["commit", "cancel"])("keeps a password private through a late IME %s after timeout", async (action) => {
+    const { terminal, helper, view } = await startPasswordComposition();
+    rejectConnection!(new Error("timeout"));
+    await vi.waitFor(() => expect(app.terminalConnectionStatus(tabId)).toBe("disconnected"));
+    expect(helper.value).toBe("");
+    expect(view.textContent).toBe("");
+    expect(view.closest(".hide-composition")).not.toBeNull();
+    expect(helper.closest(".hidden-answer")).not.toBeNull();
+    expect(document.getElementById(helper.getAttribute("aria-describedby")!)!.textContent).toBe("");
+
+    // xterm updates its own overlay and queues onData before our compositionend listener.
+    helper.value = view.textContent = "late-answer";
+    helper.dispatchEvent(new Event("compositionupdate"));
+    expect(view.closest(".hide-composition")).not.toBeNull();
+    view.classList.remove("active");
+    if (action === "commit") setTimeout(() => terminal.input("late-answer"), 0);
+    helper.dispatchEvent(new Event("compositionend"));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(view.closest(".hide-composition")).toBeNull();
+    expect(helper.closest(".hidden-answer")).toBeNull();
+    expect(helper.value).toBe("");
+    expect(view.textContent).toBe("");
+    expect(app.terminalConnectionStatus(tabId)).toBe("disconnected");
+    expect(terminal.output.textContent).not.toMatch(/unfinished|late-answer|Reconnecting/);
+    terminal.input("\r");
+    await vi.waitFor(() => expect(app.terminalConnectionStatus(tabId)).toBe("connected"));
+    expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_auth_respond", expect.anything());
+    expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_write", expect.anything());
+  });
+
+  it("ignores a cancelled composition even when xterm flushes it on the next keydown", async () => {
+    const { terminal, helper, view } = await startPasswordComposition();
+    rejectConnection!(new Error("timeout"));
+    await vi.waitFor(() => expect(app.terminalConnectionStatus(tabId)).toBe("disconnected"));
+    view.classList.remove("active");
+    terminal.input("");
+    await settle();
+    expect(helper.closest(".hidden-answer")).toBeNull();
+    expect(terminal.output.textContent).not.toContain("Reconnecting");
+    terminal.input("\r");
+    await vi.waitFor(() => expect(app.terminalConnectionStatus(tabId)).toBe("connected"));
+  });
+
+  it("drops the old composition if a paste completes login before the IME commits", async () => {
+    const { terminal, helper, view } = await startPasswordComposition();
+    terminal.input("pasted\r");
+    expect(mocks.invoke).toHaveBeenCalledWith("ssh_auth_respond", { tabId: firstPaneAttempt, responses: ["pasted"] });
+    resolveConnection!();
+    await vi.waitFor(() => expect(app.terminalConnectionStatus(tabId)).toBe("connected"));
+    view.classList.remove("active");
+    helper.dispatchEvent(new Event("compositionend"));
+    terminal.input("late-answer");
+    expect(mocks.invoke).not.toHaveBeenCalledWith("ssh_write", expect.anything());
+    terminal.input("x");
+    expect(mocks.invoke).toHaveBeenCalledWith("ssh_write", { sessionId: firstPaneAttempt, data: [120] });
   });
 
   it("drops the active question on failure and ignores old prompts after reconnect", async () => {

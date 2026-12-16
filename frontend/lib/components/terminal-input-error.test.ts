@@ -27,7 +27,7 @@ describe("terminal input encoding failures", () => {
     const toast = { error: vi.fn() };
     const context = {
       invoke, toast, errMsg, TextEncoder, console,
-      destroyed: false, disconnected: false, sessionId: "ssh-session", streamOpts: undefined,
+      destroyed: false, disconnected: false, discardedComposition: null, sessionId: "ssh-session", streamOpts: undefined,
       writeCmd: "ssh_write", resizeCmd: "ssh_resize", tabType: "ssh",
       dataDisposable: undefined, resizeDisposable: undefined,
       maybeReleaseBacklog: vi.fn(), processInput: (text: string) => text,

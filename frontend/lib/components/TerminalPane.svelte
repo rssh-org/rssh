@@ -129,13 +129,29 @@
     const promptDescriptionId = $props.id();
     let sshPrompt: { input: IDisposable; cancel: () => Promise<void> } | undefined;
     let promptUi = $state<{ pasteId: string; echo: boolean; description: string }>();
+    let discardedComposition = $state.raw<Element | null>(null);
+    const hideAnswer = $derived(promptUi?.echo === false || !!discardedComposition);
 
     function clearSshPromptUi() {
-        // A timeout can end composition without xterm receiving Enter or Ctrl+C.
+        // A timeout can end the question while the IME still owns the input.
+        // xterm draws the preedit in a separate element and may update it again.
+        if (promptUi?.echo === false) {
+            const view = containerEl.querySelector(".composition-view");
+            if (view?.classList.contains("active")) discardedComposition = view;
+            if (view) view.textContent = "";
+        }
         if (sshPrompt && terminal.textarea) terminal.textarea.value = "";
         sshPrompt?.input.dispose();
         sshPrompt = undefined;
         promptUi = undefined;
+    }
+
+    function finishDiscardedComposition() {
+        if (!discardedComposition) return;
+        discardedComposition.textContent = "";
+        if (terminal.textarea) terminal.textarea.value = "";
+        // xterm also flushes synchronously before the next regular keydown.
+        if (!discardedComposition.classList.contains("active")) discardedComposition = null;
     }
 
     // Server-supplied questions are plain text. Never let them drive xterm's
@@ -209,6 +225,7 @@
         }
 
         function onData(data: string) {
+            if (discardedComposition) return finishDiscardedComposition();
             const keys = processInput(data);
             if (keys.startsWith("\x1b")) return; // Arrow, Delete and other xterm key sequences.
             for (const ch of keys) {
@@ -1138,6 +1155,7 @@
 
         dataDisposable = terminal.onData((data: string) => {
             if (destroyed || disconnected || sessionId !== sid) return;
+            if (discardedComposition) return finishDiscardedComposition();
             if (streamOpts) {
                 maybeReleaseBacklog(data);
                 streamOnData(data);
@@ -1421,8 +1439,10 @@
 
     function setupReconnect() {
         reconnectDisposable?.dispose();
-        reconnectDisposable = terminal.onData(() => {
+        reconnectDisposable = terminal.onData((data) => {
             if (!disconnected) return;
+            if (discardedComposition) return finishDiscardedComposition();
+            if (!data) return;
             reconnectDisposable?.dispose();
             reconnectDisposable = undefined;
             reconnect();
@@ -1573,10 +1593,14 @@
         if (helper) {
             if (isSsh) {
                 helper.setAttribute("aria-describedby", promptDescriptionId);
+                // Run after xterm's deferred onData, even if the IME cancels with no data.
+                helper.addEventListener("compositionend", () => {
+                    if (discardedComposition) setTimeout(finishDiscardedComposition, 0);
+                }, { signal: terminalLifetime.signal });
                 // xterm reads the paste event itself. Prevent a second, native
                 // insertion into the textarea that screen readers can inspect.
                 helper.addEventListener("paste", event => {
-                    if (promptUi?.echo === false && event.clipboardData) event.preventDefault();
+                    if (hideAnswer && event.clipboardData) event.preventDefault();
                 }, { capture: true, signal: terminalLifetime.signal });
             }
             softKeyboard = setupTerminalSoftKeyboard({
@@ -1910,10 +1934,10 @@
             <button class="search-btn" onclick={closeSearch} title="Close">&times;</button>
         </div>
     {/if}
-    <div class="term-wrap" class:hide-composition={softKeyboardRequested || promptUi?.echo === false}
+    <div class="term-wrap" class:hide-composition={softKeyboardRequested || hideAnswer}
          class:no-block-bar={!app.commandBlockBar()}>
         {#if waveColor}<EnvironmentWave color={waveColor} />{/if}
-        <div class="xterm-host" class:hidden-answer={promptUi?.echo === false}
+        <div class="xterm-host" class:hidden-answer={hideAnswer}
              data-terminal-session={pasteTarget} bind:this={containerEl}></div>
         {#if isSsh}
             <div id={promptDescriptionId} class="prompt-description" role="status" aria-live="polite" aria-atomic="true">
