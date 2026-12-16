@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import AppShell from "./AppShell.svelte";
+import { rippleWidth } from "./sidebar-ripple.ts";
 import { lifecycle } from "./test-fixtures/TerminalWorkspace.svelte";
 import * as app from "../stores/app.svelte.ts";
 import * as ai from "../ai/store.svelte.ts";
@@ -53,6 +54,40 @@ afterEach(async () => {
 });
 
 describe("AppShell sidebar", () => {
+  it.each(["left", "right"] as const)("cycles through the %s sidebar toggle in footer order", async (side) => {
+    app.setSidebarPosition(side);
+    app.addTab({ id: "ssh:cycle", type: "ssh", label: "Server" });
+    const target = document.createElement("div");
+    document.body.append(target);
+    component = mount(AppShell, { target });
+    await settle();
+    const toggle = target.querySelector<HTMLButtonElement>(".sidebar-footer button[aria-expanded]")!;
+    const cycle = async (shiftKey = false) => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", ctrlKey: true, shiftKey }));
+      await settle();
+      return target.querySelector(".sidebar .focused");
+    };
+    const confirm = async () => {
+      window.dispatchEvent(new KeyboardEvent("keyup", { key: "Control" }));
+      await settle();
+      expect(target.querySelector(".sidebar .focused, .sidebar .rippling")).toBeNull();
+      expect(app.activeWorkspaceId()).toBe("ssh:cycle");
+    };
+
+    expect(await cycle()).toBe(toggle);
+    expect(toggle.classList.contains("rippling")).toBe(true);
+    expect(toggle.style.width).toBe(`${rippleWidth(0)}px`);
+    expect(await cycle()).toBe(toggle.nextElementSibling);
+    expect(toggle.style.width).toBe(`${rippleWidth(1)}px`);
+    expect(await cycle(true)).toBe(toggle);
+    await confirm();
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(await cycle()).toBe(toggle);
+    expect(target.querySelector(".sidebar .rippling")).toBeNull();
+    await confirm();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  });
+
   it("keeps the sidebar expanded across navigation without covering or remounting the terminal", async () => {
     app.setSidebarPosition("left");
     app.addTab({ id: "ssh:sidebar", type: "ssh", label: "Server" });
@@ -81,7 +116,7 @@ describe("AppShell sidebar", () => {
 
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", ctrlKey: true }));
     await settle();
-    expect(target.querySelector(".sidebar .focused")).toBe(toggle.nextElementSibling);
+    expect(target.querySelector(".sidebar .focused")).toBe(toggle);
     expect(target.querySelector(".sidebar .rippling")).toBeNull();
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await settle();
@@ -110,8 +145,15 @@ describe("AppShell sidebar", () => {
     await resize(639);
     app.setSidebarPosition("left");
     await settle();
-    expect(toggle()).toBeNull();
+    expect(toggle()!.getAttribute("aria-expanded")).toBe("false");
     expect(target.querySelector(".sidebar .fill")).toBeNull();
+    toggle()!.click();
+    await settle();
+    expect(target.querySelector(".backdrop")).not.toBeNull();
+    expect(toggle()!.getAttribute("aria-expanded")).toBe("true");
+    toggle()!.click();
+    await settle();
+    expect(target.querySelector(".backdrop")).toBeNull();
     const shell = target.querySelector(".shell")!;
     const touch = (clientX: number) => new Touch({ identifier: 1, target: shell, clientX });
     shell.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, touches: [touch(5)] }));

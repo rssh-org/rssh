@@ -7,6 +7,7 @@
         | { kind: "new-edit" }
         | { kind: "pin"; profile: Profile }
         | { kind: "pinned-menu" }
+        | { kind: "sidebar-toggle"; expanded: boolean; right: boolean }
         | { kind: "pin-window" }
         | { kind: "downloads" }
         | { kind: "settings" };
@@ -27,11 +28,8 @@
         | { kind: "initial"; text: string }
         | { kind: "svg"; name: AppIconName; filled?: boolean };
 
-    // The layout toggle is a button, but never a Ctrl+Tab destination.
-    type MenuItem = NavItem | { kind: "sidebar-toggle"; expanded: boolean; right: boolean };
-
     interface Props {
-        item: MenuItem;
+        item: NavItem;
         active?: boolean;
         focused?: boolean;
         dragOver?: boolean;
@@ -77,7 +75,7 @@
         onDragEnd,
     }: Props = $props();
 
-    function iconOf(i: MenuItem): MenuIcon {
+    function iconOf(i: NavItem): MenuIcon {
         if (i.kind === "sidebar-toggle") {
             return { kind: "svg", name: i.right === i.expanded ? "chevrons-right" : "chevrons-left" };
         }
@@ -92,7 +90,7 @@
         return { kind: "initial", text: sidebarInitial(i.tab.label) };
     }
 
-    function labelOf(i: MenuItem): string {
+    function labelOf(i: NavItem): string {
         if (i.kind === "sidebar-toggle") return t(i.expanded ? "sidebar.collapse" : "sidebar.expand");
         if (i.kind === "tab") return i.tab.label;
         if (i.kind === "pin") return i.profile.name;
@@ -219,12 +217,8 @@
         transition: width 400ms cubic-bezier(0.34, 1.56, 0.64, 1),
                     background 0.15s, color 0.15s;
     }
-    .sb-item:not(.horizontal, .fill, [aria-expanded]):hover { width: 240px; }
+    .sb-item:not(.horizontal, .fill):hover { width: 240px; }
     .sb-item:not(.horizontal).fill { width: 100%; }
-    .sb-item[aria-expanded] .sb-icon {
-        background: var(--accent-soft);
-        color: var(--accent);
-    }
     /* Ctrl+Tab ripple: lift rows off the same-colored terminal so the full
        expanded silhouette (including non-focused rows) is legible. */
     .sb-item:not(.horizontal).rippling {

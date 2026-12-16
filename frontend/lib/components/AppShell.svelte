@@ -823,6 +823,11 @@
         ],
         middle: app.workspaceTabs().map(t => ({kind: "tab" as const, tab: t})),
         footer: [
+            ...(isHorizontal ? [] : [{
+                kind: "sidebar-toggle" as const,
+                expanded: layout.compact() ? drawerOpen : sidebarExpanded,
+                right: sbPos === "right",
+            }]),
             ...(app.capabilities().windowPin ? [{kind: "pin-window" as const}] : []),
             {kind: "downloads" as const},
             {kind: "settings" as const},
@@ -851,6 +856,7 @@
 
     function isActiveItem(item: NavItem): boolean {
         if (item.kind === "tab") return !app.settingsActive() && item.tab.id === app.activeWorkspaceId();
+        if (item.kind === "sidebar-toggle") return item.expanded;
         if (item.kind === "settings") return app.settingsActive();
         // Downloads is a popover, not a route. "active" only tracks real
         // routes (home / settings). The open/closed state surfaces through
@@ -864,6 +870,11 @@
         else if (item.kind === "pin") connectPinned(item.profile);
         else if (item.kind === "pinned-menu") openPinnedMenu(e);
         else if (item.kind === "tab") selectTab(item.tab.id);
+        else if (item.kind === "sidebar-toggle") {
+            closeDrawer();
+            if (!layout.compact()) app.toggleSidebarExpanded();
+            else if (!item.expanded) openDrawer();
+        }
         else if (item.kind === "pin-window") { togglePin(); closeDrawer(); }
         else if (item.kind === "downloads") selectDownloads();
         else selectSettings();
@@ -1448,13 +1459,6 @@
             </div>
 
             <div class="sidebar-footer">
-                {#if !layout.compact()}
-                    <MenuButton
-                        item={{ kind: "sidebar-toggle", expanded: sidebarExpanded, right: sbPos === "right" }}
-                        fill={sidebarFull}
-                        onActivate={app.toggleSidebarExpanded}
-                    />
-                {/if}
                 {#each navSections.footer as item (navItemKey(item))}
                     <MenuButton
                         {item}

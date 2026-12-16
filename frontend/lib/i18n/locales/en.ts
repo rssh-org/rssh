@@ -58,7 +58,7 @@ const en = {
   "tab.settings": "Settings",
   "tab.downloads": "Transfers",
   "tab.pinned_menu": "Starred profiles",
-  "sidebar.expand": "Keep sidebar expanded",
+  "sidebar.expand": "Expand sidebar",
   "sidebar.collapse": "Collapse sidebar",
   "window.pin": "Pin on Top",
   "downloads.title": "File Transfers",

@@ -60,7 +60,7 @@ const zh: Messages = {
   "tab.settings": "设置",
   "tab.downloads": "传输",
   "tab.pinned_menu": "收藏 Profile",
-  "sidebar.expand": "保持侧栏展开",
+  "sidebar.expand": "展开侧栏",
   "sidebar.collapse": "收起侧栏",
   "window.pin": "窗口置顶",
   "downloads.title": "文件传输",
