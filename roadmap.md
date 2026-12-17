@@ -5,16 +5,13 @@
 - 无活动锁定密码
 - 增加只读
 - 隐藏标题栏
-- home搜索框，改成快速连接 ？
 - 导入阿里云、aws账号资源
-- AI 上下文管理，压缩、历史记忆(rag?)
 - AI 导入～/CLAUDE.md
 - 接入cloudflare https://linux.do/t/topic/2487408/74
 - https://linux.do/t/topic/2487408/70
 - cat profile.html ls折叠/展开，会出现很多clear不掉的行，调整size后clear会清理 ???
 - 移动端增加自定义键盘
 - profile/forward 自定义icon
-- 快捷命令块，增加占位符
 
 
 ![Stars](https://img.shields.io/github/stars/rssh-org/rssh)
