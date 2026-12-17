@@ -7,6 +7,7 @@
         | { kind: "new-edit" }
         | { kind: "pin"; profile: Profile }
         | { kind: "pinned-menu" }
+        | { kind: "sidebar-toggle"; expanded: boolean; right: boolean }
         | { kind: "pin-window" }
         | { kind: "downloads" }
         | { kind: "settings" };
@@ -39,7 +40,7 @@
         /** Vertical sidebar only: inline width override during Ctrl+Tab ripple
          *  (null → CSS :hover / .fill governs). Ignored in horizontal mode. */
         width?: number | null;
-        /** Vertical sidebar only: touch drawer open → row fills full width. */
+        /** Expanded sidebar or touch drawer: row fills the available width. */
         fill?: boolean;
         badge?: string | null;
         redDot?: boolean;
@@ -75,6 +76,9 @@
     }: Props = $props();
 
     function iconOf(i: NavItem): MenuIcon {
+        if (i.kind === "sidebar-toggle") {
+            return { kind: "svg", name: i.right === i.expanded ? "chevrons-right" : "chevrons-left" };
+        }
         if (i.kind === "new-tab") return { kind: "svg", name: "add" };
         if (i.kind === "new-edit") return { kind: "svg", name: "edit" };
         if (i.kind === "pin") return { kind: "initial", text: sidebarInitial(i.profile.name) };
@@ -87,6 +91,7 @@
     }
 
     function labelOf(i: NavItem): string {
+        if (i.kind === "sidebar-toggle") return t(i.expanded ? "sidebar.collapse" : "sidebar.expand");
         if (i.kind === "tab") return i.tab.label;
         if (i.kind === "pin") return i.profile.name;
         if (i.kind === "new-tab") return t("tab.new_terminal");
@@ -136,6 +141,7 @@
     class:fill
     class:rippling
     draggable={draggable ? "true" : undefined}
+    onmousedown={item.kind === "sidebar-toggle" || item.kind === "pin-window" ? (e) => e.preventDefault() : undefined}
     onclick={(e) => onActivate(e)}
     oncontextmenu={onContextMenu}
     ondragstart={onDragStart}
@@ -143,6 +149,7 @@
     ondrop={onDrop}
     ondragend={onDragEnd}
     title={label}
+    aria-expanded={item.kind === "sidebar-toggle" ? item.expanded : undefined}
     data-home-trigger={item.kind === "tab" && item.tab.type === "home" ? "true" : undefined}
     data-transfers-trigger={item.kind === "downloads" ? "true" : undefined}
     style={styleAttr}
@@ -194,8 +201,8 @@
 
     /* ── Vertical sidebar (AppShell): 40px rail ↔ per-row expansion ──
        Each row owns its width. Hover = cliff (only this row grows). Ctrl+Tab
-       sets an inline width (ripple) that overrides these. Touch drawer adds
-       .fill. overflow:hidden clips the label + close button beyond the
+       sets an inline width (ripple) that overrides these. Expanded sidebars
+       and drawers use .fill. overflow:hidden clips the label + close button beyond the
        collapsed 40px so they neither show nor catch clicks until the row
        expands. Placed BEFORE the generic :hover/.active rules so those win the
        equal-specificity background/color ties, while the width rules here keep
@@ -210,8 +217,8 @@
         transition: width 400ms cubic-bezier(0.34, 1.56, 0.64, 1),
                     background 0.15s, color 0.15s;
     }
-    .sb-item:not(.horizontal):hover { width: 240px; }   /* cliff: only the hovered row */
-    .sb-item:not(.horizontal).fill  { width: 100%; }     /* touch drawer: every row full */
+    .sb-item:not(.horizontal, .fill):hover { width: 240px; }
+    .sb-item:not(.horizontal).fill { width: 100%; }
     /* Ctrl+Tab ripple: lift rows off the same-colored terminal so the full
        expanded silhouette (including non-focused rows) is legible. */
     .sb-item:not(.horizontal).rippling {

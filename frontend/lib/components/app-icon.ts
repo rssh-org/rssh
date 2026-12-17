@@ -6,6 +6,8 @@ export const APP_ICON_NAMES = [
   "auto",
   "aws",
   "check",
+  "chevrons-left",
+  "chevrons-right",
   "cloud-download",
   "cloud-upload",
   "copy",

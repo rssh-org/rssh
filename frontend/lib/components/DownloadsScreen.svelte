@@ -167,7 +167,8 @@
        set by the .sb-* variants below to mirror the sidebar's anchor edge. */
     .downloads {
         position: fixed;
-        width: min(460px, calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+        width: min(460px, calc(100vw - var(--sb-left, 0px) - var(--sb-right, 0px)
+            - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
         max-height: 70vh;
         background: var(--bg);
         border: 1px solid var(--divider);

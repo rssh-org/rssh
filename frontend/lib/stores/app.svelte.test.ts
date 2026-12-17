@@ -38,6 +38,22 @@ async function loadAppModule() {
 const local = (id: string) => ({ id, type: "local" as const, label: id });
 
 describe("sidebar layout preferences", () => {
+  it("remembers expansion across reloads and shares it between the two sides", async () => {
+    let app = await loadAppModule();
+    app.setSidebarPosition("left");
+    expect(app.sidebarExpanded()).toBe(false);
+    app.toggleSidebarExpanded();
+    app = await loadAppModule();
+    expect(app.sidebarExpanded()).toBe(true);
+    app.setSidebarPosition("top");
+    expect(app.sidebarExpanded()).toBe(false);
+    app.setSidebarPosition("right");
+    expect(app.sidebarExpanded()).toBe(true);
+    app.toggleSidebarExpanded();
+    app = await loadAppModule();
+    expect(app.sidebarExpanded()).toBe(false);
+  });
+
   it.each([
     "Mozilla/5.0 (Phone; OpenHarmony 5.0)",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)",

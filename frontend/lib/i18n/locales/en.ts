@@ -58,6 +58,8 @@ const en = {
   "tab.settings": "Settings",
   "tab.downloads": "Transfers",
   "tab.pinned_menu": "Starred profiles",
+  "sidebar.expand": "Expand sidebar",
+  "sidebar.collapse": "Collapse sidebar",
   "window.pin": "Pin on Top",
   "downloads.title": "File Transfers",
   "downloads.empty": "No transfers yet — start one from the SFTP browser.",
