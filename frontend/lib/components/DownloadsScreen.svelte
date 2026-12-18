@@ -79,7 +79,7 @@
     });
 </script>
 
-<div class="downloads {`sb-${sbPos}`}" bind:this={popEl} role="dialog" aria-label={t("downloads.title")}>
+<div class="downloads surface-menu {`sb-${sbPos}`}" bind:this={popEl} role="dialog" aria-label={t("downloads.title")}>
     <header>
         <h2>{t("downloads.title")}</h2>
         <div class="header-actions">
@@ -170,10 +170,6 @@
         width: min(460px, calc(100vw - var(--sb-left, 0px) - var(--sb-right, 0px)
             - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
         max-height: 70vh;
-        background: var(--bg);
-        border: 1px solid var(--divider);
-        border-radius: var(--radius-md, 8px);
-        box-shadow: 0 10px 36px rgba(0, 0, 0, 0.28), 0 2px 8px rgba(0, 0, 0, 0.18);
         padding: 14px 16px 12px;
         display: flex;
         flex-direction: column;
@@ -267,8 +263,6 @@
          line 4:      | actions  (span)
        The error row (failed only) sits between progress and actions. */
     .row {
-        background: var(--bg);
-        box-shadow: var(--pressed);
         border-radius: var(--radius-sm);
         padding: calc(10px * var(--density)) calc(14px * var(--density));
         display: grid;

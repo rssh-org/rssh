@@ -63,11 +63,6 @@
 
     // ─── Theme: shape (surface style) ────────────────────────────────
     const shapes = theme.listShapes();
-    let shapeId = $state<theme.ShapeId>(theme.shapeId());
-    async function pickShape(id: theme.ShapeId) {
-        shapeId = id;
-        await theme.setShape(id);
-    }
 
     // ─── Theme: density ──────────────────────────────────────────────
     const densities = theme.listDensities();
@@ -372,10 +367,11 @@
         {#each shapes as s}
             <button
                 class="layout-card"
-                class:active={shapeId === s.id}
-                onclick={() => pickShape(s.id)}
+                class:active={theme.shapeId() === s.id}
+                aria-pressed={theme.shapeId() === s.id}
+                onclick={() => theme.setShape(s.id)}
             >
-                <div class="shape-preview shape-{s.id}">
+                <div class="shape-preview" data-preview-shape={s.id} aria-hidden="true">
                     <div class="shape-card"></div>
                     <div class="shape-btn">Aa</div>
                 </div>
@@ -587,10 +583,7 @@
         box-shadow: 0 0 0 1px color-mix(in srgb, var(--text-dim) 30%, transparent);
     }
 
-    /* Shape preview — each card renders a sample card + button using
-       the shape's own style, NOT the active [data-shape], so users
-       can compare all four side-by-side. Uniform footprint with the
-       palette / position cards. */
+    /* Shape files supply their own elevation, independent of the active shape. */
     .shape-preview {
         width: 100%;
         height: 100px;
@@ -606,7 +599,8 @@
         width: 50px;
         height: 50px;
         background: var(--bg);
-        border-radius: 8px;
+        border-radius: var(--preview-radius, 8px);
+        box-shadow: var(--elevation-mid);
     }
     .shape-btn {
         padding: 6px 12px;
@@ -614,39 +608,8 @@
         font-weight: 600;
         color: var(--white);
         background: var(--accent);
-        border-radius: 8px;
-    }
-
-    /* Neumorphism: dual-shadow embossed surface */
-    .shape-neumorphism .shape-card {
-        box-shadow: 3px 3px 6px var(--shadow-dark), -3px -3px 6px var(--shadow-light);
-    }
-    .shape-neumorphism .shape-btn {
-        box-shadow:
-            2px 2px 5px color-mix(in srgb, var(--accent) 30%, transparent),
-            -1px -1px 4px var(--shadow-light);
-    }
-
-    /* Flat: thin border, no shadow */
-    .shape-flat .shape-card {
-        border: 1px solid var(--divider);
-    }
-    .shape-flat .shape-btn {
-        border: 1px solid var(--accent);
-    }
-
-    /* Material: single-direction drop shadow */
-    .shape-material .shape-card {
-        box-shadow:
-            0 2px 4px color-mix(in srgb, var(--shadow-dark) 50%, transparent),
-            0 4px 12px color-mix(in srgb, var(--shadow-dark) 30%, transparent);
-        border-radius: 12px;
-    }
-    .shape-material .shape-btn {
-        box-shadow:
-            0 2px 4px color-mix(in srgb, var(--accent) 35%, transparent),
-            0 4px 12px color-mix(in srgb, var(--accent) 25%, transparent);
-        border-radius: 12px;
+        border-radius: var(--preview-radius, 8px);
+        box-shadow: var(--shadow-accent);
     }
 
     /* Density: simple segmented control. Three buttons, active one

@@ -587,7 +587,7 @@
                 {t("sftp.upload")} <span class="caret">▾</span>
             </button>
             {#if uploadMenuOpen}
-                <div class="upload-menu" role="menu">
+                <div class="upload-menu surface-menu" role="menu">
                     <button role="menuitem" onclick={() => { closeUploadMenu(); canUploadMultiple ? uploadFiles() : uploadFile(); }}>{canUploadMultiple ? t("sftp.upload_files") : t("sftp.upload")}</button>
                     <button role="menuitem" onclick={() => { closeUploadMenu(); uploadFolder(); }}>{t("sftp.upload_folder")}</button>
                 </div>
@@ -822,10 +822,6 @@
         top: calc(100% + 4px);
         left: 0;
         z-index: 10;
-        background: var(--surface);
-        border: 1px solid var(--divider);
-        border-radius: var(--radius-sm);
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
         min-width: 140px;
         padding: 4px;
         display: flex;

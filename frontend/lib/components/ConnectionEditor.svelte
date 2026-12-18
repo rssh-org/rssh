@@ -55,11 +55,11 @@
         {#each typeOptions as option (option.kind)}
           <label class="type-option">
             <input type="radio" name="connection-type" value={option.kind} bind:group={selectedKind} />
-            <span class="type-card">
-              <span class="type-icon"><AppIcon name={option.icon} size={17} /></span>
-              <span class="type-copy">
-                <span class="type-title">{option.label}</span>
-                <span class="type-sub">{option.description}</span>
+            <span class="choice-card">
+              <span class="choice-icon"><AppIcon name={option.icon} size={17} /></span>
+              <span class="choice-copy">
+                <span class="choice-title">{option.label}</span>
+                <span class="choice-sub">{option.description}</span>
               </span>
             </span>
           </label>
@@ -121,44 +121,6 @@
     clip-path: inset(50%);
     overflow: hidden;
   }
-  .type-card {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-    padding: 10px;
-    border: 1px solid var(--divider);
-    border-radius: var(--radius-sm);
-    background: var(--bg);
-    color: var(--text);
-    transition: border-color 0.15s, background 0.15s, color 0.15s;
-  }
-  .type-option:hover > input:not(:disabled) + .type-card { background: var(--surface); }
-  .type-option > input:checked + .type-card {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, var(--bg));
-    color: var(--accent);
-  }
-  .type-option > input:focus-visible + .type-card {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
-  .type-option > input:disabled + .type-card { cursor: default; opacity: 0.45; }
-  .type-option > input:disabled:checked + .type-card { opacity: 1; }
-  .type-icon {
-    display: grid;
-    place-items: center;
-    flex: 0 0 auto;
-    width: 28px;
-    height: 28px;
-    border-radius: 6px;
-    background: var(--accent-soft);
-    font-size: 12px;
-    font-weight: 700;
-  }
-  .type-copy { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
-  .type-title { overflow: hidden; font-size: 13px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
-  .type-sub { overflow: hidden; color: var(--text-sub); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
   .type-help { margin: 8px 0 0; color: var(--text-dim); font-size: 11px; }
 
   @media (max-width: 760px) {

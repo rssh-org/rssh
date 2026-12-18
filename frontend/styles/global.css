@@ -1,7 +1,5 @@
 @import "@xterm/xterm/css/xterm.css";
-/* Shape implementations — each scoped under [data-shape="..."].
-   Order matters only as far as later files override earlier ones for
-   the same selector; in practice the three files are disjoint. */
+/* Shape files style the active UI and their own Appearance thumbnails. */
 @import "./shapes/neumorphism.css";
 @import "./shapes/flat.css";
 @import "./shapes/material.css";
@@ -49,6 +47,9 @@
   /* ── Overlay backdrops (modal/dialog scrims) ────────── */
   --overlay-soft:   color-mix(in srgb, var(--black) 40%, transparent);
   --overlay-strong: color-mix(in srgb, var(--black) 50%, transparent);
+
+  --shadow-accent: 3px 3px 8px color-mix(in srgb, var(--accent) 30%, transparent),
+                  -2px -2px 6px var(--shadow-light);
 
   /* Floating-popup drop shadow. --shadow-float is the raw value; two semantic
      tokens pick it per surface type, each shape overriding as needed:
@@ -175,10 +176,14 @@ html, body {
    override the visual style without touching components.
    Legacy .neu-* names kept as aliases for back-compat.
    ═══════════════════════════════════════════════════════ */
-.surface-raised    { box-shadow: var(--elevation-mid);     border-radius: var(--radius); background: var(--bg); }
-.surface-raised-sm { box-shadow: var(--elevation-low);     border-radius: var(--radius-sm); background: var(--bg); }
-.surface-pressed   { box-shadow: var(--elevation-pressed); border-radius: var(--radius); background: var(--bg); }
-.surface-flat      { border-radius: var(--radius); background: var(--bg); }
+.surface-raised, .neu-raised, .card, .switch-card {
+  box-shadow: var(--elevation-mid);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.surface-raised-sm, .neu-sm { box-shadow: var(--elevation-low); border-radius: var(--radius-sm); background: var(--bg); }
+.surface-pressed, .neu-pressed { box-shadow: var(--elevation-pressed); border-radius: var(--radius); background: var(--bg); }
+.surface-flat, .neu-flat { border-radius: var(--radius); background: var(--bg); }
 
 /* Floating popup surfaces. Same fill/radius; the shadow token differs by whether
    a scrim backs them (.surface-popup: modal, picker) or not (.surface-menu:
@@ -190,12 +195,6 @@ html, body {
 }
 .surface-popup { box-shadow: var(--shadow-popup); }
 .surface-menu  { box-shadow: var(--shadow-menu); }
-
-/* Legacy aliases — DO NOT use in new code. Use .surface-* above. */
-.neu-raised  { box-shadow: var(--elevation-mid);     border-radius: var(--radius); background: var(--bg); }
-.neu-sm      { box-shadow: var(--elevation-low);     border-radius: var(--radius-sm); background: var(--bg); }
-.neu-pressed { box-shadow: var(--elevation-pressed); border-radius: var(--radius); background: var(--bg); }
-.neu-flat    { border-radius: var(--radius); background: var(--bg); }
 
 /* ═══════════════════════════════════════════════════════
    Form Elements
@@ -242,61 +241,77 @@ label {
   letter-spacing: 0.5px;
 }
 
-/* Checkbox & Radio */
+/* Native checkbox and radio share a dot. Neumorphism overrides the lid
+   and well, including the checked animation, in its own shape file. */
 input[type="checkbox"], input[type="radio"] {
   appearance: none;
   -webkit-appearance: none;
   width: 18px;
   height: 18px;
   border-radius: 4px;
-  background: var(--surface);
-  box-shadow: var(--pressed);
-  border: 1.5px solid transparent;
+  background: var(--check-bg, var(--surface));
+  box-shadow: none;
+  border: var(--check-border, 1.5px solid transparent);
   cursor: pointer;
   position: relative;
-  transition: all 0.15s;
+  transition: border-color 0.15s;
   padding: 0;
   flex-shrink: 0;
 }
 input[type="radio"] { border-radius: 50%; }
-input[type="checkbox"]:checked, input[type="radio"]:checked {
-  background: var(--accent);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 40%, transparent);
+input:is([type="checkbox"], [type="radio"]):checked {
   border-color: var(--accent);
   transform: scale(1.1);
   outline: 3px solid color-mix(in srgb, var(--accent) 30%, transparent);
   outline-offset: 1px;
 }
-input[type="checkbox"]:checked::after {
+input:is([type="checkbox"], [type="radio"])::after {
   content: "";
   position: absolute;
-  left: 5px; top: 2px;
-  width: 5px; height: 9px;
-  border: solid var(--white);
-  border-width: 0 2px 2px 0;
-  transform: rotate(45deg);
-}
-input[type="radio"]:checked::after {
-  content: "";
-  position: absolute;
-  left: 4px; top: 4px;
-  width: 8px; height: 8px;
+  top: 50%;
+  left: 50%;
+  width: var(--check-dot-size, 8px);
+  height: var(--check-dot-size, 8px);
   border-radius: 50%;
-  background: var(--white);
+  background: var(--accent);
+  transform: translate(-50%, -50%) scale(0);
+  transition: transform var(--check-transition, 0.15s ease-out);
+}
+input:is([type="checkbox"], [type="radio"]):checked::after {
+  transform: translate(-50%, -50%) scale(1);
 }
 
-/* Shared custom radio indicator — the 20px circle used next to a hidden
-   .radio-state input (ShellSettings local-shell picker, AiSettings provider
-   list). Base shape only; theme variants live in shapes/*.css. Bare default
-   (no shape matched) is a transparent circle. */
-.shell-radio-indicator {
-  position: relative;
-  flex-shrink: 0;
-  border-radius: 50%;
-  height: 20px;
-  width: 20px;
-  overflow: hidden;
+/* Shell and provider pickers use a larger radio next to a descriptive label. */
+.radio-option, .radio-label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
 }
+.radio-label { cursor: pointer; min-height: 20px; }
+.radio-option input[type="radio"] {
+  width: 20px;
+  height: 20px;
+  transform: none;
+  outline: none;
+}
+.radio-option input[type="radio"]:focus-visible,
+.switch input:focus-visible + .slider {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.setting-row { display: flex; align-items: center; gap: 12px; }
+.setting-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.setting-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.setting-title.on { color: var(--accent); }
+.setting-desc { font-size: 11px; color: var(--text-dim); line-height: 1.5; }
+.setting-divider { height: 1px; background: var(--divider); margin: 2px -18px; }
 
 /* ═══════════════════════════════════════════════════════
    Switch Toggle (card-style, like Flutter verbose log)
@@ -306,9 +321,6 @@ input[type="radio"]:checked::after {
   align-items: center;
   gap: calc(12px * var(--density));
   padding: calc(14px * var(--density)) calc(16px * var(--density));
-  background: var(--bg);
-  box-shadow: var(--raised);
-  border-radius: var(--radius);
 }
 .switch-card-body { flex: 1; }
 .switch-card-title {
@@ -398,7 +410,7 @@ input[type="radio"]:checked::after {
 .btn-accent {
   background: var(--accent);
   color: var(--white);
-  box-shadow: 3px 3px 8px color-mix(in srgb, var(--accent) 30%, transparent), -2px -2px 6px var(--shadow-light);
+  box-shadow: var(--shadow-accent);
 }
 .btn-accent:hover { box-shadow: 4px 4px 12px color-mix(in srgb, var(--accent) 40%, transparent), -3px -3px 8px var(--shadow-light); }
 .btn-accent:active { box-shadow: inset 2px 2px 5px color-mix(in srgb, var(--black) 30%, transparent); }
@@ -423,12 +435,71 @@ input[type="radio"]:checked::after {
 /* ═══════════════════════════════════════════════════════
    Cards & Sections
    ═══════════════════════════════════════════════════════ */
-.card {
+.card { padding: var(--space-4); }
+
+/* Choice cards use the button's pressed state or its sibling radio's checked
+   state. Layout and provider-specific colors stay with the picker. */
+.choice-card {
+  --choice-color: var(--accent);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  min-width: 0;
+  max-width: 100%;
+  padding: 10px;
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-sm);
   background: var(--bg);
-  box-shadow: var(--raised);
-  border-radius: var(--radius);
-  padding: calc(16px * var(--density));
+  color: var(--text);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
 }
+.choice-card:enabled[aria-pressed="false"]:hover,
+input:enabled:not(:checked) + .choice-card:hover {
+  background: var(--surface);
+}
+.choice-card[aria-pressed="true"],
+input:checked + .choice-card {
+  border-color: var(--choice-color);
+  background: color-mix(in srgb, var(--choice-color) 12%, var(--bg));
+  color: var(--choice-color);
+}
+.choice-card:focus-visible,
+input:focus-visible + .choice-card {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.choice-card:disabled,
+input:disabled + .choice-card { cursor: default; }
+.choice-card:disabled[aria-pressed="false"],
+input:disabled:not(:checked) + .choice-card { opacity: 0.45; }
+.choice-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+}
+.choice-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.choice-title,
+.choice-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.choice-title { font-size: 13px; font-weight: 650; }
+.choice-sub { font-size: 11px; color: var(--text-sub); }
+
 .section-label {
   font-size: 11px;
   font-weight: 700;

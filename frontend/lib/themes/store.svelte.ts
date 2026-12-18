@@ -52,13 +52,13 @@ let _paletteId = $state<PaletteId>(DEFAULT_PALETTE_ID);
    [data-shape="..."] on <html>.
    ─────────────────────────────────────────────────────────────── */
 
-export type ShapeId = "neumorphism" | "flat" | "material";
-
-export const SHAPES: readonly { id: ShapeId; label: string }[] = [
+export const SHAPES = [
   { id: "neumorphism", label: "Neumorphism" },
   { id: "flat",        label: "Flat" },
   { id: "material",    label: "Material" },
-];
+] as const;
+
+export type ShapeId = (typeof SHAPES)[number]["id"];
 
 const DEFAULT_SHAPE_ID: ShapeId = "neumorphism";
 
@@ -69,7 +69,7 @@ function applyShape(id: ShapeId): void {
 }
 
 export function shapeId(): ShapeId { return _shapeId; }
-export function listShapes(): readonly { id: ShapeId; label: string }[] { return SHAPES; }
+export function listShapes() { return SHAPES; }
 
 export async function setShape(id: ShapeId): Promise<void> {
   _shapeId = id;
@@ -445,7 +445,7 @@ export async function setPalette(id: PaletteId): Promise<void> {
 }
 
 function isShapeId(v: string | null | undefined): v is ShapeId {
-  return v === "neumorphism" || v === "flat" || v === "material";
+  return SHAPES.some(shape => shape.id === v);
 }
 
 /**

@@ -4,6 +4,7 @@ import AppearanceSettings from "./AppearanceSettings.svelte";
 import * as ai from "../ai/store.svelte.ts";
 import * as layout from "../stores/layout.svelte.ts";
 import * as runtime from "../stores/runtime.svelte.ts";
+import * as theme from "../themes/store.svelte.ts";
 import { setLocale, t } from "../i18n/index.svelte.ts";
 
 const invokeMock = vi.hoisted(() => vi.fn());
@@ -51,6 +52,37 @@ afterEach(async () => {
   stopViewport = undefined;
   ai.setPosition("right");
   document.body.innerHTML = "";
+});
+
+describe("surface style", () => {
+  it("shows the live selection and saves each style independently of the terminal palette", async () => {
+    const target = document.createElement("div");
+    document.body.append(target);
+    component = mount(AppearanceSettings, { target });
+    await settle();
+    const buttons = [...target.querySelectorAll(".shape-preview")].map(preview => preview.closest("button")!);
+    const shapes = theme.listShapes();
+    expect(buttons).toHaveLength(shapes.length);
+    const initial = theme.shapeId();
+    const terminal = theme.currentTermTheme();
+    try {
+      for (const [index, shape] of shapes.entries()) {
+        const button = buttons[index];
+        expect(button.textContent).toContain(shape.label);
+        button.click();
+        await settle();
+        expect(buttons.filter(b => b.getAttribute("aria-pressed") === "true")).toEqual([button]);
+        expect(document.documentElement.dataset.shape).toBe(shape.id);
+        expect(invokeMock).toHaveBeenCalledWith("set_setting", { key: "theme.shape", value: shape.id });
+        expect(theme.currentTermTheme()).toEqual(terminal);
+      }
+    } finally {
+      await theme.setShape(initial);
+    }
+    await settle();
+    expect(buttons.find(b => b.getAttribute("aria-pressed") === "true")?.textContent)
+      .toContain(shapes.find(s => s.id === initial)!.label);
+  });
 });
 
 describe("appearance AI panel position", () => {

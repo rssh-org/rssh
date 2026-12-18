@@ -46,7 +46,7 @@
   onDestroy(() => clearInterval(timer));
 </script>
 
-<div bind:this={el} bind:offsetHeight={measuredH} class="preview-popover" style="right: {right}px; top: {top}px; width: min(560px, calc(100vw - {right + GAP}px));">
+<div bind:this={el} bind:offsetHeight={measuredH} class="preview-popover surface-menu" style="right: {right}px; top: {top}px; width: min(560px, calc(100vw - {right + GAP}px));">
   <pre style:font-size="{theme.termFontSize()}px">{text}</pre>
 </div>
 
@@ -62,9 +62,6 @@
     pointer-events: none;
     background: var(--term-bg);
     color: var(--term-fg);
-    border: 1px solid var(--divider);
-    border-radius: var(--radius-sm);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
     padding: 8px 10px;
   }
 

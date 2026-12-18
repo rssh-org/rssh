@@ -606,13 +606,12 @@
                 />
             {:else}
                 <div class="provider-row">
-                    <div class="provider-info">
+                    <div class="provider-info radio-option">
                         <input type="radio" id={`ai-provider-r-${p.id}`} name="ai-provider" class="radio-state"
                                checked={activeId === p.id}
                                onchange={() => activate(p.id)}
                                disabled={activating} />
                         <label for={`ai-provider-r-${p.id}`} class="radio-label" title={t("ai.settings.provider.activate")}>
-                            <span class="shell-radio-indicator" aria-hidden="true"></span>
                             <div class="provider-text">
                                 <div class="provider-name" title={p.name}>{p.name}</div>
                                 <div class="provider-sub" title={p.protocol === "codex-subscription" ? `${protocolLabel(p.protocol)} · ${p.model}` : `${protocolLabel(p.protocol)} · ${p.endpoint} · ${p.model}`}>
@@ -676,14 +675,14 @@
     <!-- 自动模式与 per-tool 自动批准合在一个 .card.surface-raised（参考 SyncScreen）。
          视觉上是一组语义关联的配置，不再拆成两个浮空卡片。 -->
     <div class="card surface-raised auto-mode-card" class:on={autoMode}>
-        <div class="auto-mode-head">
-            <div class="auto-mode-head-body">
-                <div id="auto-mode-title" class="auto-mode-title"
+        <div class="setting-row">
+            <div class="setting-body">
+                <div id="auto-mode-title" class="setting-title auto-mode-title"
                      class:on={autoMode} class:off={!autoMode}>
                     <AppIcon name="auto" />
                     {t("ai.settings.danger.label")}
                 </div>
-                <div id="auto-mode-desc" class="auto-mode-desc">{t("ai.settings.danger.desc")}</div>
+                <div id="auto-mode-desc" class="setting-desc">{t("ai.settings.danger.desc")}</div>
                 {#if autoModeNote}
                     <div class="auto-mode-err">{autoModeNote}</div>
                 {/if}
@@ -702,7 +701,7 @@
             </DangerModeToggle>
         </div>
 
-        <div class="card-divider"></div>
+        <div class="setting-divider"></div>
 
         <!-- per-tool 自动批准。danger_mode 关时整组 disabled —— 视觉灰显，不隐藏，
              让用户知道这些选项存在、是怎么分粒度的；开启自动模式时立刻可用。 -->
@@ -878,7 +877,7 @@
             {/each}
         </div>
 
-        <div class="card-divider"></div>
+        <div class="setting-divider"></div>
 
         <!-- 可用性过滤 —— 只读说明，非安全拦截。tips-group / tips-list 同 ShellSettings。 -->
         <div class="tips-group">
@@ -1031,8 +1030,6 @@
         resize: vertical;
         min-height: 240px;
     }
-    /* Provider 列表行：激活单选照搬 ShellSettings 的 radio 骨架（隐藏 .radio-state +
-       label 内 .shell-radio-indicator，indicator 视觉走全局样式）+ 操作。 */
     .provider-row {
         display: flex;
         justify-content: space-between;
@@ -1043,34 +1040,11 @@
     }
     .provider-row:last-of-type { border-bottom: none; }
     .provider-info {
-        position: relative;
-        display: flex;
-        align-items: center;
-        gap: 10px;
         min-width: 0;
         flex: 0 1 auto;
         width: fit-content;
     }
-    /* 隐藏但可聚焦的真 input —— 同 ShellSettings .radio-state。pointer-events:none
-       让点击穿透到 label，label[for] 转发 focus。 */
-    .radio-state {
-        position: absolute;
-        top: 0;
-        right: 0;
-        width: 1px;
-        height: 1px;
-        opacity: 1e-5;
-        pointer-events: none;
-        margin: 0;
-        padding: 0;
-        box-shadow: none;
-    }
     .radio-label {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        cursor: pointer;
-        min-height: 20px;
         /* min-width:0 lets the label shrink below its text's min-content so
            the ellipsis on .provider-text can engage (flex items default to
            min-width:auto and refuse to shrink). */
@@ -1170,44 +1144,10 @@
         flex: 1;
     }
 
-    /* 主开关行：title/desc 在左，switch 在右；不再依赖全局 .switch-card 容器。 */
-    .auto-mode-head {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-    }
-    .auto-mode-head-body {
-        flex: 1;
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-    }
-    .auto-mode-title {
-        display: flex;
-        align-items: center;
-        gap: 7px;
-        font-size: 13px;
-        font-weight: 600;
-        color: var(--text);
-        text-transform: uppercase;
-        letter-spacing: 0.04em;
-    }
-    .auto-mode-title.on { color: var(--accent); }
-    .auto-mode-desc {
-        font-size: 11px;
-        color: var(--text-dim);
-        line-height: 1.5;
-    }
+    .auto-mode-title { display: flex; align-items: center; gap: 7px; }
     .auto-mode-err {
         font-size: 12px;
         color: var(--error);
-    }
-
-    /* 卡片内分隔线：用负边距贯穿到卡片左右边缘，视觉上是"横切"而非缩进线。 */
-    .card-divider {
-        height: 1px;
-        background: var(--divider);
-        margin: 2px -18px;
     }
 
     /* per-tool 自动批准 —— 嵌在 .auto-mode-card 内，不再有自己的 bg/border。 */
