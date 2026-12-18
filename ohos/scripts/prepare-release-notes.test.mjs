@@ -48,6 +48,11 @@ test('release notes paginate and also accept an already published release and v-
   assert.match(f.calls[1].url, /page=2$/);
 });
 
+test('a matching tag supplies notes even when GitHub marks the release as a prerelease', async () => {
+  const f = fixture([{ body: [{ ...release, draft: false, prerelease: true }] }]);
+  assert.equal((await githubReleaseNotes(options, f)).notes, release.body);
+});
+
 test('long notes are truncated without splitting a Unicode character or replacing the actual content', async () => {
   const notes = 'a'.repeat(MAX_RELEASE_NOTES_LENGTH - 1) + '😀继续说明';
   const f = fixture([{ body: [{ ...release, body: notes }] }]);
@@ -72,7 +77,6 @@ for (const [name, body, expected] of [
   ['empty notes', [{ ...release, body: ' \n ' }], /has no release notes.*rerun/],
   ['null notes', [{ ...release, body: null }], /has no release notes/],
   ['non-string notes', [{ ...release, body: { secret: 'DO-NOT-LOG' } }], /has no release notes/],
-  ['prerelease', [{ ...release, prerelease: true }], /must be a stable release/],
   ['duplicate tags', [release, release], /Multiple GitHub Releases/],
   ['non-list result', { message: 'DO-NOT-LOG' }, /invalid release list/],
   ['malformed release', [null], /invalid release list/],
