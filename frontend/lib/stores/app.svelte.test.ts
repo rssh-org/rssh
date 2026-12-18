@@ -92,18 +92,19 @@ describe("sidebar layout preferences", () => {
 });
 
 describe("recent Home connections", () => {
-  it("uses the native source's SSH default and allows a one-time shell override", async () => {
+  it("uses the instance's SSH preference and drops SSH options when switching back to shell", async () => {
     const app = await loadAppModule();
     const instance = { source_id: "source", region: "us-east-1", instance_id: "i-0123", account_id: "123456789012" };
     const ssh = { credential_id: "cred", document_name: "ssh-session-mgmt" };
     const target = { id: "ec2", source_id: "source", source_name: "AWS", platform: "aws_native" as const,
       name: "Production", sub: "EC2", connector_spec: { type: "aws_native" as const, ...instance, ssh } };
-    app.connectDynamicTarget(target);
+    app.connectDynamicTarget(target, undefined, ssh);
     expect(app.activeTab()?.type).toBe("ssh");
     expect(JSON.parse(app.activeTab()!.meta!.awsSshTarget)).toEqual({ ...instance, ...ssh });
     expect(app.recentHomeItemIds()).toEqual(["dynamic:source:ec2"]);
     app.connectDynamicTarget(target, undefined, null);
     expect(app.activeTab()?.type).toBe("aws_native");
+    expect(JSON.parse(app.activeTab()!.meta!.connectorSpec).ssh).toBeNull();
     expect(app.recentHomeItemIds()).toEqual(["dynamic:source:ec2"]);
   });
 
@@ -113,11 +114,11 @@ describe("recent Home connections", () => {
     app.connectDynamicTarget({
       id: "aws_native:123456789012:us-east-1:i-0123456789abcdef0", source_id: spec.source_id,
       source_name: "AWS Native", platform: "aws_native", name: "Production EC2", sub: "us-east-1", connector_spec: spec,
-    });
+    }, undefined, null);
     const tab = app.activeTab()!;
     expect(tab.type).toBe("aws_native");
     expect(tab.id).toMatch(/^aws_native:/);
-    expect(JSON.parse(tab.meta!.connectorSpec)).toEqual(spec);
+    expect(JSON.parse(tab.meta!.connectorSpec)).toEqual({ ...spec, ssh: null });
     expect(app.isAiCapableTabType(tab.type)).toBe(true);
     expect(app.aiTargetKind("aws_native")).toBe("ssm");
     expect(app.recentHomeItemIds()).toEqual(["dynamic:native-source:aws_native:123456789012:us-east-1:i-0123456789abcdef0"]);
@@ -130,7 +131,7 @@ describe("recent Home connections", () => {
     app.connectDynamicTarget({
       id: "aws_ssm:123456789012:us-east-1:i-0123456789abcdef0", source_id: "aws-source",
       source_name: "AWS SSM", platform: "aws_ssm", name: "Production EC2", sub: "us-east-1", connector_spec: spec,
-    });
+    }, undefined, null);
 
     const tab = app.activeTab()!;
     expect(tab.type).toBe("aws_ssm");

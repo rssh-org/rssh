@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 
 use crate::error::AppResult;
 
-const SCHEMA_VERSION: u32 = 37;
+const SCHEMA_VERSION: u32 = 38;
 
 fn column_exists(conn: &Connection, table: &str, col: &str) -> AppResult<bool> {
     let mut stmt = conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?;
@@ -799,6 +799,17 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
         }
     }
 
+    if version < 38 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS dynamic_connection_preferences (
+                source_id       TEXT NOT NULL,
+                instance_key    TEXT NOT NULL,
+                connection_json TEXT NOT NULL,
+                PRIMARY KEY (source_id, instance_key)
+            );",
+        )?;
+    }
+
     if version < SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -808,6 +819,48 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn migration_38_preserves_sources_without_creating_instance_preferences() {
+        let conn = Connection::open_in_memory().unwrap();
+        let sources = r#"[{
+            "id":"36e17e62-4378-4e4d-afe6-e587618dd600","name":"Dev","enabled":true,
+            "platform":"aws_native","region":"us-west-2",
+            "ssh":{"credential_id":"ops","document_name":"AWS-StartSSHSession"}
+        }]"#;
+        conn.execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             PRAGMA user_version = 37;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO settings VALUES ('dynamic_discovery_sources', ?1)",
+            [sources],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dynamic_connection_preferences",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        let raw: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='dynamic_discovery_sources'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw, sources);
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
     #[test]
     fn migration_37_defaults_existing_conversations_and_preserves_selected_shell() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();

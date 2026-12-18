@@ -161,7 +161,7 @@ export type DynamicDiscoverySource =
   | { id: string; name: string; enabled: boolean; platform: "docker"; context: string; shell: string }
   | { id: string; name: string; enabled: boolean; platform: "k8s"; context: string; namespace: string | null; shell: string }
   | { id: string; name: string; enabled: boolean; platform: "aws_ssm"; profile: string; region: string; only_ssm_available: boolean }
-  | { id: string; name: string; enabled: boolean; platform: "aws_native"; region: string; only_ssm_available: boolean; ssh?: AwsSsmSshOptions | null };
+  | { id: string; name: string; enabled: boolean; platform: "aws_native"; region: string; only_ssm_available: boolean };
 export interface DynamicDiscoveryContext {
   platform: DynamicPlatform;
   name: string;
@@ -1006,13 +1006,12 @@ export function connectTelnetProfile(tp: TelnetProfile, targetPaneId?: string) {
 
 export function connectDynamicTarget(
   target: DynamicDiscoveredTarget,
-  targetPaneId?: string,
-  sshOverride?: AwsSsmSshOptions | null,
+  targetPaneId: string | undefined,
+  ssh: AwsSsmSshOptions | null,
   tag?: Pick<DiscoveryTag, "color" | "terminal_waves_enabled">,
 ) {
   const spec = target.connector_spec;
-  const ssh = spec.type === "aws_native" ? (sshOverride === undefined ? spec.ssh : sshOverride) : null;
-  const tabType = ssh ? "ssh" : connectorTabType(spec);
+  const tabType = spec.type === "aws_native" && ssh ? "ssh" : connectorTabType(spec);
   const meta: Record<string, string> = {
     dynamicTargetId: target.id, sourceId: target.source_id, sourceName: target.source_name,
   };
@@ -1027,7 +1026,7 @@ export function connectDynamicTarget(
     });
     meta.host = spec.instance_id;
   } else {
-    meta.connectorSpec = JSON.stringify(spec);
+    meta.connectorSpec = JSON.stringify(spec.type === "aws_native" ? { ...spec, ssh: null } : spec);
   }
   openTab({
     id: `${tabType}:${crypto.randomUUID()}`,

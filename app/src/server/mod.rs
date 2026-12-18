@@ -783,6 +783,22 @@ async fn dispatch_async(
             )
             .await,
         ),
+        "get_aws_connection_preferences" => {
+            ok(crate::commands::discovery::get_aws_connection_preferences(
+                state,
+                arg(&args, "targets")?,
+            )
+            .await)
+        }
+        "save_aws_connection_preference" => {
+            ok(crate::commands::discovery::save_aws_connection_preference(
+                state,
+                arg(&args, "target")?,
+                arg(&args, "ssh")?,
+                arg(&args, "otherTargets")?,
+            )
+            .await)
+        }
         "dynamic_discovery_tool_status" => ok(
             crate::commands::discovery::dynamic_discovery_tool_status(arg(&args, "platform")?)
                 .await,
@@ -791,9 +807,11 @@ async fn dispatch_async(
             crate::commands::discovery::list_dynamic_discovery_contexts(arg(&args, "platform")?)
                 .await,
         ),
-        "discover_dynamic_targets" => {
-            ok(crate::commands::discovery::discover_dynamic_targets(state).await)
-        }
+        "discover_dynamic_targets" => ok(crate::commands::discovery::discover_dynamic_targets(
+            state,
+            arg(&args, "sourceId")?,
+        )
+        .await),
         "aws_signin_status" => ok(crate::commands::aws_signin::aws_signin_status(
             state,
             arg(&args, "sourceId")?,
@@ -2842,6 +2860,204 @@ mod tests {
             run("list_discovery_tags", json!({})).await.unwrap(),
             json!([])
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn headless_aws_connection_preference_checks_target_and_stale_edits() {
+        let (state, _dir) = test_state();
+        let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let id = uuid::Uuid::new_v4().to_string();
+        let source = json!({"id":id, "name":"Test", "enabled":true,
+            "platform":"aws_native", "region":"us-east-1"});
+        let save_sources = |sources: Value| {
+            dispatch_async(
+                &state,
+                &owner,
+                "save_dynamic_discovery_sources",
+                json!({"sources": sources}),
+                &tx,
+            )
+        };
+        save_sources(json!([source])).await.unwrap();
+        let login = || {
+            state.secret_store.set(
+                &rssh_core::aws::auth::credential_key(&id),
+                &json!({"account_id":"123456789012", "signin_region":"us-east-1", "arn":"test",
+                "access_key_id":"", "secret_access_key":"", "session_token":"", "expires_at":0,
+                "refresh_token":"", "dpop_key":""})
+                .to_string(),
+            )
+        };
+        login().unwrap();
+        let mut target = json!({"type":"aws_native", "source_id":id, "account_id":"123456789012",
+            "region":"us-east-1", "instance_id":"i-0123456789abcdef0"});
+        let ssh = json!({"credential_id":"ops", "document_name":"ssh-session-mgmt"});
+        let save = |target: &Value, ssh: &Value| {
+            dispatch_async(
+                &state,
+                &owner,
+                "save_aws_connection_preference",
+                json!({"target":target, "ssh":ssh}),
+                &tx,
+            )
+        };
+        let error = save(&target, &ssh).await.unwrap_err();
+        assert!(
+            error.as_str().unwrap().contains("credential_not_found"),
+            "{error}"
+        );
+        crate::db::credential::insert(
+            &state.db,
+            &serde_json::from_value(json!({
+                "id":"ops", "name":"Ops", "username":"ec2-user", "type":"agent"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // CLI hex digits can differ in case from the discovered ID, even on reset.
+        let set_cli = |instance, options| {
+            crate::commands::discovery::set_aws_instance_connection(
+                &state.db,
+                &state.aws_auth,
+                &state.data_dir,
+                &id,
+                instance,
+                options,
+            )
+        };
+        assert!(set_cli("i-1", None).is_err());
+        let cli_id = "i-0123456789ABCDEF0";
+        set_cli(cli_id, Some(serde_json::from_value(ssh.clone()).unwrap())).unwrap();
+        let read = |targets: Value| {
+            dispatch_async(
+                &state,
+                &owner,
+                "get_aws_connection_preferences",
+                json!({"targets":targets}),
+                &tx,
+            )
+        };
+        let mut batch = vec![target.clone()];
+        for (field, value) in [
+            ("source_id", json!(uuid::Uuid::new_v4())),
+            ("account_id", json!("111111111111")),
+            ("region", json!("us-west-2")),
+            ("instance_id", json!("i-01234567")),
+        ] {
+            let mut other = target.clone();
+            other[field] = value;
+            batch.push(other);
+        }
+        batch.push(target.clone());
+        assert_eq!(
+            read(json!(batch)).await.unwrap(),
+            json!([ssh, null, null, null, null, ssh])
+        );
+        let mut invalid = target.clone();
+        invalid["instance_id"] = json!("i-1");
+        assert!(read(json!([target, invalid])).await.is_err());
+        invalid["type"] = json!("aws_ssm");
+        invalid["profile"] = json!("default");
+        invalid["instance_id"] = target["instance_id"].clone();
+        assert!(read(json!([invalid])).await.is_err());
+        let error = save(&target, &Value::Null).await.unwrap_err();
+        assert!(error
+            .as_str()
+            .unwrap()
+            .contains("dynamic_discovery_sources_changed"));
+        let mut other = target.clone();
+        other["account_id"] = json!("111111111111");
+        let error = save(&other, &ssh).await.unwrap_err();
+        assert!(error.as_str().unwrap().contains("aws_identity_mismatch"));
+        target["ssh"] = ssh.clone();
+        save(&target, &Value::Null).await.unwrap();
+        target["ssh"] = Value::Null;
+        save(&target, &ssh).await.unwrap();
+        set_cli(cli_id, None).unwrap();
+        let mut stale = target.clone();
+        stale["ssh"] = ssh.clone();
+        assert_eq!(read(json!([stale])).await.unwrap(), json!([null]));
+        save(&target, &ssh).await.unwrap();
+        save_sources(json!([])).await.unwrap();
+        assert!(save(&target, &ssh).await.is_err());
+        save_sources(json!([source])).await.unwrap();
+        login().unwrap();
+        // Reusing the source ID must not resurrect its old SSH preferences.
+        save(&target, &Value::Null).await.unwrap();
+
+        let save_both = |target: &Value, other: &Value, ssh: &Value| {
+            dispatch_async(
+                &state,
+                &owner,
+                "save_aws_connection_preference",
+                json!({"target":target, "otherTargets":[other], "ssh":ssh}),
+                &tx,
+            )
+        };
+        let mut peer = target.clone();
+        peer["instance_id"] = json!("i-01234567");
+        for (field, value) in [
+            ("source_id", "another"),
+            ("account_id", "999999999999"),
+            ("region", "us-west-2"),
+            ("instance_id", "i-1"),
+            ("instance_id", "i-0123456789abcdef0"),
+        ] {
+            let mut invalid = peer.clone();
+            invalid[field] = json!(value);
+            assert!(save_both(&target, &invalid, &ssh).await.is_err(), "{field}");
+        }
+        save_both(&target, &peer, &ssh).await.unwrap();
+        target["ssh"] = ssh.clone();
+        // The peer is stale. Clearing both must leave the first instance intact.
+        let error = save_both(&target, &peer, &Value::Null).await.unwrap_err();
+        assert!(error
+            .as_str()
+            .unwrap()
+            .contains("dynamic_discovery_sources_changed"));
+        peer["ssh"] = ssh;
+        save_both(&target, &peer, &Value::Null).await.unwrap();
+        target["ssh"] = Value::Null;
+        peer["ssh"] = Value::Null;
+        save_both(&target, &peer, &Value::Null).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn headless_dynamic_discovery_limits_refresh_to_the_requested_source() {
+        let (state, _dir) = test_state();
+        let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        // Each enabled source would report a missing login without making a network request.
+        let sources = ["one", "two", "disabled"].map(|name| {
+            json!({
+                "id": uuid::Uuid::new_v4(), "name": name, "enabled": name != "disabled",
+                "platform": "aws_native", "region": "us-east-1"
+            })
+        });
+        dispatch_async(
+            &state,
+            &owner,
+            "save_dynamic_discovery_sources",
+            json!({ "sources": sources }),
+            &tx,
+        )
+        .await
+        .unwrap();
+        let discover = |args| dispatch_async(&state, &owner, "discover_dynamic_targets", args, &tx);
+        let one = discover(json!({ "sourceId": sources[1]["id"] }))
+            .await
+            .unwrap();
+        assert_eq!(one["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(one["errors"][0]["source_id"], sources[1]["id"]);
+        for id in [sources[2]["id"].clone(), json!("removed")] {
+            assert_eq!(
+                discover(json!({ "sourceId": id })).await.unwrap(),
+                json!({ "targets": [], "errors": [] }),
+            );
+        }
+        let all = discover(json!({})).await.unwrap();
+        assert_eq!(all["errors"].as_array().unwrap().len(), 2);
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -7,15 +7,18 @@ use futures_util::{stream, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::aws::auth::AwsAuth;
+use crate::db::discovery::{self as preferences, SOURCES_SETTING_KEY};
+use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    validate_name, ConnectorSpec, DiscoveryTag, DynamicDiscoveredTarget, DynamicDiscoveryConfig,
-    DynamicDiscoveryContext, DynamicDiscoveryError, DynamicDiscoveryPlatform,
-    DynamicDiscoverySnapshot, DynamicDiscoverySource, DynamicDiscoveryToolStatus,
+    validate_name, AwsSsmSshOptions, ConnectorSpec, DiscoveryTag, DynamicDiscoveredTarget,
+    DynamicDiscoveryConfig, DynamicDiscoveryContext, DynamicDiscoveryError,
+    DynamicDiscoveryPlatform, DynamicDiscoverySnapshot, DynamicDiscoverySource,
+    DynamicDiscoveryToolStatus,
 };
 use crate::state::AppState;
 
-pub(crate) const SOURCES_SETTING_KEY: &str = "dynamic_discovery_sources";
 const TAGS_SETTING_KEY: &str = "dynamic_discovery_tags";
 
 struct CapturedOutput {
@@ -419,14 +422,11 @@ fn validate_sources(sources: &[DynamicDiscoverySource]) -> AppResult<()> {
         }
         validate_name(&source.name)?;
         match &source.config {
-            DynamicDiscoveryConfig::AwsNative { region, ssh, .. } => {
+            DynamicDiscoveryConfig::AwsNative { region, .. } => {
                 if uuid::Uuid::parse_str(&source.id).is_err() {
                     return Err(crate::aws::api::failure("aws_source_invalid"));
                 }
                 crate::aws::api::validate_region(region)?;
-                if let Some(options) = ssh {
-                    options.validate()?;
-                }
             }
             DynamicDiscoveryConfig::Docker { context, shell } => {
                 validate_arg("context", context)?;
@@ -464,16 +464,135 @@ fn validate_sources(sources: &[DynamicDiscoverySource]) -> AppResult<()> {
 pub(crate) fn save_dynamic_discovery_sources_to_db(
     db: &crate::db::Db,
     mut sources: Vec<DynamicDiscoverySource>,
+    removed: &[&str],
 ) -> AppResult<()> {
     normalize_sources(&mut sources);
     validate_sources(&sources)?;
     let raw = serde_json::to_string(&sources)
         .map_err(|e| AppError::other("serde_failed", json!({ "err": e.to_string() })))?;
-    crate::db::settings::set(db, SOURCES_SETTING_KEY, &raw)
+    preferences::save_sources(db, &raw, removed)
 }
 
 pub fn list_dynamic_discovery_sources(state: &AppState) -> AppResult<Vec<DynamicDiscoverySource>> {
     read_sources(&state)
+}
+
+/// Resolve the scope under the same lock used for sign-in and source removal.
+fn aws_connection_scope(db: &Db, auth: &AwsAuth, source_id: &str) -> AppResult<(String, String)> {
+    let sources = read_dynamic_discovery_sources_from_db(db)?;
+    let Some(DynamicDiscoverySource {
+        enabled: true,
+        config: DynamicDiscoveryConfig::AwsNative { region, .. },
+        ..
+    }) = sources.into_iter().find(|s| s.id == source_id)
+    else {
+        return Err(AppError::config(
+            "dynamic_discovery_sources_changed",
+            json!({}),
+        ));
+    };
+    let account = auth
+        .status(source_id)?
+        .account_id
+        .ok_or_else(|| crate::aws::api::failure("aws_login_required"))?;
+    Ok((account, region))
+}
+
+/// A CLI edit explicitly sets the preference for the currently signed-in account.
+pub fn set_aws_instance_connection(
+    db: &Db,
+    auth: &AwsAuth,
+    data_dir: &Path,
+    source_id: &str,
+    instance_id: &str,
+    ssh: Option<AwsSsmSshOptions>,
+) -> AppResult<()> {
+    crate::aws::auth::with_auth_lock(data_dir, || {
+        let (account, region) = aws_connection_scope(db, auth, source_id)?;
+        let instance_id = instance_id.to_ascii_lowercase();
+        super::aws_ssm::validate_target(&region, &instance_id, &account)?;
+        let key = crate::aws::discovery::instance_key(&account, &region, &instance_id)?;
+        preferences::save_aws_preferences(db, source_id, &[(key, None)], ssh.as_ref())
+    })
+}
+
+/// Read one local snapshot in request order, ignoring each card's cached SSH options.
+pub async fn get_aws_connection_preferences(
+    state: &AppState,
+    targets: Vec<ConnectorSpec>,
+) -> AppResult<Vec<Option<AwsSsmSshOptions>>> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut keys = Vec::with_capacity(targets.len());
+        for target in targets {
+            let ConnectorSpec::AwsNative {
+                source_id,
+                account_id,
+                region,
+                instance_id,
+                ..
+            } = target
+            else {
+                return Err(crate::aws::api::failure("aws_source_invalid"));
+            };
+            if uuid::Uuid::parse_str(&source_id).is_err() {
+                return Err(crate::aws::api::failure("aws_source_invalid"));
+            }
+            super::aws_ssm::validate_target(&region, &instance_id, &account_id)?;
+            let key = crate::aws::discovery::instance_key(&account_id, &region, &instance_id)?;
+            keys.push((source_id, key));
+        }
+        preferences::aws_preferences_for_keys(&db, &keys)
+    })
+    .await
+    .map_err(|e| AppError::other("task_join_failed", json!({ "err": e.to_string() })))?
+}
+
+/// The dialog can outlive the source, its login, or another window's edit.
+pub async fn save_aws_connection_preference(
+    state: &AppState,
+    target: ConnectorSpec,
+    ssh: Option<AwsSsmSshOptions>,
+    other_targets: Option<Vec<ConnectorSpec>>,
+) -> AppResult<()> {
+    let db = state.db.clone();
+    let auth = state.aws_auth.clone();
+    super::run_data_dir_task(state, move |dir| {
+        let ConnectorSpec::AwsNative { source_id, .. } = &target else {
+            return Err(crate::aws::api::failure("aws_source_invalid"));
+        };
+        crate::aws::auth::with_auth_lock(dir, || {
+            let (account, current_region) = aws_connection_scope(&db, &auth, source_id)?;
+            let mut seen = HashSet::new();
+            let mut instances = Vec::new();
+            for spec in std::iter::once(&target).chain(other_targets.iter().flatten()) {
+                let ConnectorSpec::AwsNative {
+                    source_id: id,
+                    account_id,
+                    region,
+                    instance_id,
+                    ssh: expected,
+                } = spec
+                else {
+                    return Err(crate::aws::api::failure("aws_source_invalid"));
+                };
+                if id != source_id || region != &current_region || !seen.insert(instance_id) {
+                    return Err(AppError::config(
+                        "dynamic_discovery_sources_changed",
+                        json!({}),
+                    ));
+                }
+                if account_id != &account {
+                    return Err(crate::aws::api::failure("aws_identity_mismatch"));
+                }
+                super::aws_ssm::validate_target(region, instance_id, account_id)?;
+                let key = crate::aws::discovery::instance_key(account_id, region, instance_id)?;
+                instances.push((key, Some(expected)));
+            }
+            preferences::save_aws_preferences(&db, source_id, &instances, ssh.as_ref())
+        })
+    })
+    .await?
 }
 
 pub fn save_dynamic_discovery_sources(
@@ -650,7 +769,8 @@ fn save_dynamic_discovery_sources_locked(
         for (source_id, _, _) in &removed {
             crate::aws::auth::clear_credentials(secrets, data_dir, source_id)?;
         }
-        save_dynamic_discovery_sources_to_db(db, sources)
+        let removed_ids: Vec<_> = removed.iter().map(|(id, _, _)| *id).collect();
+        save_dynamic_discovery_sources_to_db(db, sources, &removed_ids)
     })();
     if let Err(error) = result {
         let mut rollback_error = None;
@@ -803,11 +923,17 @@ async fn list_aws_profiles() -> AppResult<Vec<DynamicDiscoveryContext>> {
         .collect())
 }
 
-pub async fn discover_dynamic_targets(state: &AppState) -> AppResult<DynamicDiscoverySnapshot> {
-    let sources = read_sources(&state)?;
+pub async fn discover_dynamic_targets(
+    state: &AppState,
+    source_id: Option<String>,
+) -> AppResult<DynamicDiscoverySnapshot> {
+    let mut sources = read_sources(state)?;
+    if let Some(id) = source_id {
+        sources.retain(|source| source.id == id);
+    }
     Ok(discover_sources_with(sources, |source| async move {
         if matches!(source.config, DynamicDiscoveryConfig::AwsNative { .. }) {
-            crate::aws::discovery::discover(&state.aws_auth, &source).await
+            crate::aws::discovery::discover(&state.db, &state.aws_auth, &source).await
         } else {
             discover_source(&source).await
         }
@@ -1428,7 +1554,6 @@ mod tests {
                 config: DynamicDiscoveryConfig::AwsNative {
                     region: "us-east-1".into(),
                     only_ssm_available: false,
-                    ssh: None,
                 },
             })
             .collect();
@@ -1498,7 +1623,6 @@ mod tests {
             config: DynamicDiscoveryConfig::AwsNative {
                 region: "us-east-1".into(),
                 only_ssm_available: false,
-                ssh: None,
             },
         };
         let first = source("First");
@@ -1506,7 +1630,7 @@ mod tests {
         let first_id = first.id.clone();
         let added_id = added.id.clone();
         let added_key = crate::aws::auth::credential_key(&added.id);
-        save_dynamic_discovery_sources_to_db(&db, vec![first]).unwrap();
+        save_dynamic_discovery_sources_to_db(&db, vec![first], &[]).unwrap();
         let (locked_tx, locked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let (updating_tx, updating_rx) = mpsc::channel();
@@ -1629,11 +1753,10 @@ mod tests {
                     config: DynamicDiscoveryConfig::AwsNative {
                         region: "us-east-1".into(),
                         only_ssm_available: false,
-                        ssh: None,
                     },
                 })
                 .collect();
-            save_dynamic_discovery_sources_to_db(&db, sources.clone()).unwrap();
+            save_dynamic_discovery_sources_to_db(&db, sources.clone(), &[]).unwrap();
             let keys: Vec<_> = sources
                 .iter()
                 .map(|s| crate::aws::auth::credential_key(&s.id))
@@ -1675,7 +1798,7 @@ mod tests {
         }))
         .unwrap();
         let db = crate::db::Db::open_in_memory().unwrap();
-        save_dynamic_discovery_sources_to_db(&db, vec![source]).unwrap();
+        save_dynamic_discovery_sources_to_db(&db, vec![source], &[]).unwrap();
         let saved = read_dynamic_discovery_sources_from_db(&db).unwrap();
         let value = serde_json::to_value(&saved[0]).unwrap();
         assert_eq!(value["profile"], "");
@@ -1745,7 +1868,7 @@ mod tests {
         value["shell"] = "cmd".into();
         let source = serde_json::from_value(value).unwrap();
         let db = crate::db::Db::open_in_memory().unwrap();
-        save_dynamic_discovery_sources_to_db(&db, vec![source]).unwrap();
+        save_dynamic_discovery_sources_to_db(&db, vec![source], &[]).unwrap();
         let saved = read_dynamic_discovery_sources_from_db(&db).unwrap();
         assert!(serde_json::to_value(&saved[0])
             .unwrap()
@@ -1977,7 +2100,7 @@ mod tests {
         };
         *namespace = Some(" all ".into());
 
-        save_dynamic_discovery_sources_to_db(&db, vec![source]).unwrap();
+        save_dynamic_discovery_sources_to_db(&db, vec![source], &[]).unwrap();
 
         let saved = read_dynamic_discovery_sources_from_db(&db).unwrap();
         let DynamicDiscoveryConfig::K8s { namespace, .. } = &saved[0].config else {
@@ -2001,7 +2124,7 @@ mod tests {
         };
         *namespace = Some(" * ".into());
 
-        save_dynamic_discovery_sources_to_db(&db, vec![empty, star]).unwrap();
+        save_dynamic_discovery_sources_to_db(&db, vec![empty, star], &[]).unwrap();
 
         let saved = read_dynamic_discovery_sources_from_db(&db).unwrap();
         assert!(saved.iter().all(|source| matches!(

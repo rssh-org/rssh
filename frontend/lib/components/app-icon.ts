@@ -21,6 +21,7 @@ export const APP_ICON_NAMES = [
   "link",
   "pin",
   "play",
+  "refresh",
   "save",
   "serial",
   "settings",
