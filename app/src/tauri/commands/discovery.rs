@@ -43,6 +43,14 @@ pub fn list_dynamic_discovery_sources(
 }
 
 #[tauri::command]
+pub async fn get_aws_connection_preferences(
+    state: State<'_, Arc<AppState>>,
+    targets: Vec<ConnectorSpec>,
+) -> AppResult<Vec<Option<AwsSsmSshOptions>>> {
+    rssh_core::commands::discovery::get_aws_connection_preferences(state.inner(), targets).await
+}
+
+#[tauri::command]
 pub async fn save_aws_connection_preference(
     state: State<'_, Arc<AppState>>,
     target: ConnectorSpec,

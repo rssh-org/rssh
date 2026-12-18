@@ -62,10 +62,13 @@
         const rect = triggerEl.getBoundingClientRect();
         if (!rect.height) return; // A hidden pane can retain its open select.
         triggerH = rect.height;
-        // A scrollable dialog clips the list even when the viewport has room.
+        // Both the dialog and the area visible above an on-screen keyboard limit the list.
         const dialog = triggerEl.closest('[role="dialog"]')?.getBoundingClientRect();
-        const below = Math.min(window.innerHeight, dialog?.bottom ?? Infinity) - rect.bottom;
-        const above = rect.top - Math.max(0, dialog?.top ?? 0);
+        const viewport = window.visualViewport;
+        const top = viewport?.offsetTop ?? 0;
+        const bottom = top + (viewport?.height ?? window.innerHeight);
+        const below = Math.min(bottom, dialog?.bottom ?? Infinity) - rect.bottom;
+        const above = rect.top - Math.max(top, dialog?.top ?? 0);
         dropUp = below < maxListHeight && above > below;
         listHeight = Math.max(0, Math.min(maxListHeight, (dropUp ? above : below) - 4));
     }
@@ -124,11 +127,16 @@
 
     $effect(() => {
         if (!open) return;
+        const viewport = window.visualViewport;
         window.addEventListener("resize", pickPlacement);
         window.addEventListener("scroll", pickPlacement, true);
+        viewport?.addEventListener("resize", pickPlacement);
+        viewport?.addEventListener("scroll", pickPlacement);
         return () => {
             window.removeEventListener("resize", pickPlacement);
             window.removeEventListener("scroll", pickPlacement, true);
+            viewport?.removeEventListener("resize", pickPlacement);
+            viewport?.removeEventListener("scroll", pickPlacement);
         };
     });
 </script>

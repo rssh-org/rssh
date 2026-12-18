@@ -783,6 +783,13 @@ async fn dispatch_async(
             )
             .await,
         ),
+        "get_aws_connection_preferences" => {
+            ok(crate::commands::discovery::get_aws_connection_preferences(
+                state,
+                arg(&args, "targets")?,
+            )
+            .await)
+        }
         "save_aws_connection_preference" => {
             ok(crate::commands::discovery::save_aws_connection_preference(
                 state,
@@ -2922,6 +2929,38 @@ mod tests {
         assert!(set_cli("i-1", None).is_err());
         let cli_id = "i-0123456789ABCDEF0";
         set_cli(cli_id, Some(serde_json::from_value(ssh.clone()).unwrap())).unwrap();
+        let read = |targets: Value| {
+            dispatch_async(
+                &state,
+                &owner,
+                "get_aws_connection_preferences",
+                json!({"targets":targets}),
+                &tx,
+            )
+        };
+        let mut batch = vec![target.clone()];
+        for (field, value) in [
+            ("source_id", json!(uuid::Uuid::new_v4())),
+            ("account_id", json!("111111111111")),
+            ("region", json!("us-west-2")),
+            ("instance_id", json!("i-01234567")),
+        ] {
+            let mut other = target.clone();
+            other[field] = value;
+            batch.push(other);
+        }
+        batch.push(target.clone());
+        assert_eq!(
+            read(json!(batch)).await.unwrap(),
+            json!([ssh, null, null, null, null, ssh])
+        );
+        let mut invalid = target.clone();
+        invalid["instance_id"] = json!("i-1");
+        assert!(read(json!([target, invalid])).await.is_err());
+        invalid["type"] = json!("aws_ssm");
+        invalid["profile"] = json!("default");
+        invalid["instance_id"] = target["instance_id"].clone();
+        assert!(read(json!([invalid])).await.is_err());
         let error = save(&target, &Value::Null).await.unwrap_err();
         assert!(error
             .as_str()
@@ -2936,6 +2975,9 @@ mod tests {
         target["ssh"] = Value::Null;
         save(&target, &ssh).await.unwrap();
         set_cli(cli_id, None).unwrap();
+        let mut stale = target.clone();
+        stale["ssh"] = ssh.clone();
+        assert_eq!(read(json!([stale])).await.unwrap(), json!([null]));
         save(&target, &ssh).await.unwrap();
         save_sources(json!([])).await.unwrap();
         assert!(save(&target, &ssh).await.is_err());

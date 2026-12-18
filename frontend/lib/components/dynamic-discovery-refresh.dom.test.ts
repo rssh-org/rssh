@@ -56,6 +56,7 @@ afterEach(async () => {
   app.closeSettings();
   document.body.innerHTML = "";
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("shared discovery refresh controls", () => {
@@ -329,6 +330,67 @@ describe("shared discovery refresh controls", () => {
   const aws = { ...target, id: "ec2", source_id: "native", source_name: "AWS", name: "My EC2", platform: "aws_native",
     connector_spec: { type: "aws_native", ...instance } };
 
+  it("uses CLI edits for card and dialog launches without waiting for discovery", async () => {
+    capabilities.cloudDiscovery = true;
+    const ssh = { credential_id: "new", document_name: "AWS-StartSSHSession" };
+    let saved: app.AwsSsmSshOptions | null = null;
+    invokeMock.mockImplementation(async command => {
+      if (command === "list_dynamic_discovery_sources") return [source];
+      if (command === "list_credentials") return [{ id: "new", name: "Ops", username: "ec2-user" }];
+      if (command === "discover_dynamic_targets") return {
+        targets: [{ ...aws, connector_spec: { ...aws.connector_spec, ssh: { ...ssh, credential_id: "deleted" } } }], errors: [],
+      };
+      if (command === "get_aws_connection_preferences") return [saved];
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    const card = home.querySelector<HTMLButtonElement>(".card-btn")!;
+    card.click();
+    await settle();
+    expect(app.activeTab()?.type).toBe("aws_native");
+    expect(JSON.parse(app.activeTab()!.meta!.connectorSpec).ssh).toBeNull();
+    app.closeTab(app.activeTabId());
+    await settle();
+    expect(card.querySelector(".card-sub")?.textContent).toContain("SSM Shell");
+    saved = ssh;
+    card.click();
+    await settle();
+    expect(JSON.parse(app.activeTab()!.meta!.awsSshTarget)).toEqual({ ...instance, ...ssh });
+    app.closeTab(app.activeTabId());
+    await settle();
+    expect(card.querySelector(".card-sub")?.textContent).toContain("SSH over SSM");
+    home.querySelector<HTMLButtonElement>(".method-btn")!.click();
+    await settle();
+    expect(home.querySelector(".rssh-select-trigger")?.textContent).toContain("Ops");
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "discover_dynamic_targets")).toHaveLength(1);
+  });
+
+  it("does not open a cached connection after a failed read or source removal", async () => {
+    capabilities.cloudDiscovery = true;
+    let finish!: (result: unknown) => void;
+    invokeMock.mockImplementation(async command => {
+      if (command === "list_dynamic_discovery_sources") return [source];
+      if (command === "discover_dynamic_targets") return { targets: [aws], errors: [] };
+      if (command === "get_aws_connection_preferences") return new Promise(resolve => { finish = resolve; });
+      return [];
+    });
+    await discovery.refresh();
+    const home = render(HomeScreen);
+    await settle();
+    const card = home.querySelector<HTMLButtonElement>(".card-btn")!;
+    invokeMock.mockRejectedValueOnce(new Error("failed to read preferences"));
+    card.click();
+    await settle();
+    expect(app.activeTabId()).toBe("home");
+    card.click();
+    discovery.invalidateSourceResults(new Set([source.id]));
+    finish([null]);
+    await settle();
+    expect(app.activeTabId()).toBe("home");
+  });
+
   it("shows the current SSH over SSM destination and keeps the method button independent", async () => {
     capabilities.cloudDiscovery = true;
     const ssh = { credential_id: "private-id", document_name: "AWS-StartSSHSession", port_number: 2222 };
@@ -336,6 +398,7 @@ describe("shared discovery refresh controls", () => {
     invokeMock.mockImplementation(async command => {
       if (command === "list_dynamic_discovery_sources") return [source];
       if (command === "discover_dynamic_targets") return { targets, errors: [] };
+      if (command === "get_aws_connection_preferences") return [ssh];
       if (command === "list_credentials") return [{ id: "private-id", name: "Running", username: "ec2-user", type: "key", secret: "sensitive" }];
       return [];
     });
@@ -374,6 +437,7 @@ describe("shared discovery refresh controls", () => {
     invokeMock.mockImplementation(async (command, args) => {
       if (command === "list_dynamic_discovery_sources") return [source];
       if (command === "discover_dynamic_targets") return { targets: [{ ...aws, name }], errors: [] };
+      if (command === "get_aws_connection_preferences") return [null];
       if (command === "list_discovery_tags") return tags;
       if (command === "save_discovery_tags") tags = args.tags;
       if (command === "match_discovery_tags") return pending;
@@ -413,6 +477,7 @@ describe("shared discovery refresh controls", () => {
         { ...aws, name: "Other EC2", id: "other", connector_spec: { ...aws.connector_spec, instance_id: "i-99999999" } },
       ], errors: [] };
       if (command === "list_dynamic_discovery_sources") return [source];
+      if (command === "get_aws_connection_preferences") return [saved];
       if (command === "save_aws_connection_preference") {
         if (savedElsewhere) throw '__rssh_err__|{"code":"dynamic_discovery_sources_changed","params":{}}';
         saved = args.ssh;
@@ -511,6 +576,7 @@ describe("shared discovery refresh controls", () => {
     invokeMock.mockImplementation(async command => {
       if (command === "list_dynamic_discovery_sources") return [source];
       if (command === "discover_dynamic_targets") return { targets: [aws], errors: [] };
+      if (command === "get_aws_connection_preferences") return [null];
       if (command === "list_credentials") return credentials;
       return [];
     });
@@ -545,6 +611,32 @@ describe("shared discovery refresh controls", () => {
     await settle();
     expect(trigger.textContent).toContain("Key 29 (ops)");
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    // The keyboard and zoom can move the visible area inside the same dialog.
+    const viewport = Object.assign(new EventTarget(), { height: 280, offsetTop: 0 });
+    vi.stubGlobal("visualViewport", viewport);
+    const rect = new DOMRect(20, 240, 300, 36);
+    position.mockReturnValue(rect);
+    trigger.click();
+    await settle();
+    const reopened = dialog.querySelector<HTMLElement>(".rssh-select-list")!;
+    expect(trigger.closest(".drop-up")).not.toBeNull();
+    viewport.offsetTop = 120;
+    viewport.dispatchEvent(new Event("scroll"));
+    await settle();
+    expect(trigger.closest(".drop-up")).toBeNull();
+    expect(parseFloat(reopened.style.maxHeight)).toBe(viewport.offsetTop + viewport.height - rect.top - 4);
+    viewport.height = 190;
+    viewport.dispatchEvent(new Event("resize"));
+    await settle();
+    expect(trigger.closest(".drop-up")).not.toBeNull();
+    expect(parseFloat(reopened.style.maxHeight)).toBe(rect.bottom - viewport.offsetTop - 4);
+    trigger.click();
+    await settle();
+    position.mockClear();
+    viewport.dispatchEvent(new Event("scroll"));
+    viewport.dispatchEvent(new Event("resize"));
+    expect(position).not.toHaveBeenCalled();
   });
 
   it("only overwrites other discovered instances on Connect, including when resetting to Shell", async () => {
@@ -561,6 +653,7 @@ describe("shared discovery refresh controls", () => {
         })), errors: [],
       };
       if (command === "list_credentials") return [{ id: "ops", name: "Ops", username: "ec2-user" }];
+      if (command === "get_aws_connection_preferences") return [ssh];
       return [];
     });
     await discovery.refresh();
@@ -607,6 +700,7 @@ describe("shared discovery refresh controls", () => {
       if (command === "discover_dynamic_targets") return {
         targets: [aws, { ...aws, id: peer.instance_id, name: "Other", connector_spec: peer }], errors: [],
       };
+      if (command === "get_aws_connection_preferences") return [null];
       if (command === "save_aws_connection_preference") throw new Error("conflict");
       return [];
     });
@@ -650,6 +744,7 @@ describe("shared discovery refresh controls", () => {
       if (command === "discover_dynamic_targets") return { targets: [{ ...aws, connector_spec: { ...aws.connector_spec, ssh } }], errors: [] };
       if (command === "list_dynamic_discovery_sources") return [source];
       if (command === "list_credentials") return [{ id: currentCredential, name: "Ops", username: "ec2-user" }];
+      if (command === "get_aws_connection_preferences") return [ssh];
       return [];
     });
     await discovery.refresh();
@@ -659,7 +754,7 @@ describe("shared discovery refresh controls", () => {
     await discovery.refresh(source.id);
     await settle();
     home.querySelector<HTMLButtonElement>(".card-btn")!.click();
-    await settle();
+    await vi.waitFor(() => expect(home.querySelector('[role="dialog"]')).not.toBeNull());
     expect(app.activeTabId()).toBe("home");
     expect(home.querySelector<HTMLInputElement>('input[value="ssh"]')?.checked).toBe(true);
     expect(home.querySelector('[role="alert"]')?.textContent).toContain(t("error.cred_not_found"));
@@ -685,6 +780,7 @@ describe("shared discovery refresh controls", () => {
     invokeMock.mockImplementation(async (command) => {
       if (command === "list_dynamic_discovery_sources") return [source];
       if (command === "discover_dynamic_targets") return { targets: [{ ...aws, connector_spec: { ...aws.connector_spec, account_id: account } }], errors: [] };
+      if (command === "get_aws_connection_preferences") return [null];
       return [];
     });
     await discovery.refresh();
@@ -719,6 +815,7 @@ describe("shared discovery refresh controls", () => {
     invokeMock.mockImplementation(async command => {
       if (command === "list_dynamic_discovery_sources") return [source];
       if (command === "discover_dynamic_targets") return { targets: [aws], errors: [] };
+      if (command === "get_aws_connection_preferences") return [null];
       if (command === "save_aws_connection_preference") return new Promise<void>(resolve => { finish = resolve; });
       return [];
     });

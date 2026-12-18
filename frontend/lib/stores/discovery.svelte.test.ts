@@ -552,7 +552,7 @@ describe("dynamic discovery refresh", () => {
     const targets = [instance, { ...instance, source_id: "other" }, { ...instance, region: "us-west-2" },
       { ...instance, account_id: "987654321012" }, { ...instance, instance_id: "i-87654321" }]
       .map(spec => ({ source_id: spec.source_id, connector_spec: spec }));
-    invokeMock.mockResolvedValueOnce({ targets, errors: [] });
+    invokeMock.mockResolvedValueOnce({ targets: structuredClone(targets), errors: [] });
     await discovery.refresh();
     let finish!: (value: unknown) => void;
     invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
@@ -563,15 +563,51 @@ describe("dynamic discovery refresh", () => {
     const saved = { ...instance, ssh };
     expect(discovery.targets()[0].connector_spec).toEqual(saved);
     const added = { ...instance, instance_id: "i-99999999" };
+    invokeMock.mockResolvedValueOnce(overwrite ? [ssh, ssh] : [ssh]);
     finish({ targets: [...targets.map(item => ({ ...item, status: "fresh" })),
       { source_id: added.source_id, connector_spec: added }], errors: [] });
     await pending;
+    expect(invokeMock).toHaveBeenLastCalledWith("get_aws_connection_preferences", { targets: [instance, ...peers] });
     const peer = targets[4].connector_spec;
     expect(discovery.targets().map(t => t.connector_spec)).toEqual([
       saved, ...targets.slice(1, 4).map(t => t.connector_spec), overwrite ? { ...peer, ssh } : peer, added,
     ]);
     expect(discovery.targets()[0].status).toBe("fresh");
     expect(discoverCalls()).toHaveLength(2);
+  });
+
+  it.each([null, { ...ssh, credential_id: "cli" }])("keeps a newer CLI edit during a slow refresh (%j)", async latest => {
+    let finish!: (value: unknown) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const pending = discovery.refresh(instance.source_id);
+    await discovery.saveAwsConnectionPreference(instance, ssh);
+    invokeMock.mockResolvedValueOnce([latest]);
+    const updated = { ...instance, ssh: latest };
+    finish({ targets: [{ source_id: instance.source_id, connector_spec: updated }], errors: [] });
+    await pending;
+    expect(discovery.targets()[0].connector_spec).toEqual(updated);
+  });
+
+  it("checks a second save during reconciliation and never restores a removed target", async () => {
+    const cached = { targets: [{ source_id: instance.source_id, connector_spec: instance }], errors: [] };
+    let finish!: (value: unknown) => void;
+    const deferred = () => new Promise(resolve => { finish = resolve; });
+    invokeMock.mockImplementationOnce(deferred);
+    const pending = discovery.refresh();
+    await discovery.saveAwsConnectionPreference(instance, ssh);
+    invokeMock.mockImplementationOnce(deferred);
+    finish(cached);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(invokeMock).toHaveBeenLastCalledWith("get_aws_connection_preferences", { targets: [instance] });
+    await discovery.saveAwsConnectionPreference({ ...instance, ssh }, null);
+    invokeMock.mockImplementationOnce(deferred);
+    finish([ssh]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "get_aws_connection_preferences")).toHaveLength(2);
+    discovery.invalidateSourceResults(new Set([instance.source_id]));
+    finish([null]);
+    await pending;
+    expect(discovery.targets()).toHaveLength(0);
   });
 
   it("notifies other windows to refresh only the changed AWS source without storing connection data", async () => {
@@ -685,5 +721,43 @@ describe("dynamic discovery refresh", () => {
     expect(discovery.targets()).toEqual([]);
     await vi.advanceTimersByTimeAsync(180_000);
     expect(discoverCalls()).toHaveLength(1);
+  });
+
+  it.each([
+    ["queued", false], ["queued", true], ["in-flight", false], ["in-flight", true],
+  ] as const)("scopes source edits during %s AWS preference reloads (same source=%s)", async (stage, sameSource) => {
+    const { otherWindow } = await connectOtherWindow();
+    const updated = { source_id: instance.source_id, connector_spec: { ...instance, ssh } };
+    invokeMock.mockResolvedValueOnce({ targets: [{ source_id: instance.source_id, connector_spec: instance }], errors: [] });
+    await discovery.refresh();
+    invokeMock.mockClear();
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command !== "discover_dynamic_targets") return;
+      await pending;
+      return args.sourceId === instance.source_id ? { targets: [updated], errors: [] } : snapshot;
+    });
+    if (stage === "queued") void discovery.refresh(source.id);
+    await otherWindow.saveAwsConnectionPreference(instance, ssh);
+    expect(discovery.targets()).toEqual([]);
+    const edited = sameSource ? { ...source, id: instance.source_id } : source;
+    otherWindow.sourcesChanged([edited], [{ ...edited, name: "Renamed" }]);
+    finish();
+    await vi.advanceTimersByTimeAsync(180_000);
+    const reloads = discoverCalls().filter(([, args]) => args.sourceId === instance.source_id);
+    expect(reloads).toHaveLength(stage === "queued" && sameSource ? 0 : 1);
+    expect(discovery.targets()).toEqual(sameSource ? [] : [updated]);
+  });
+
+  it.each([false, true])("retries a source sharing a full refresh only if an unrelated edit invalidates it (edit=%s)", async (edit) => {
+    const fresh = { targets: [{ id: "fresh", source_id: instance.source_id }], errors: [] };
+    invokeMock.mockResolvedValueOnce(fresh).mockResolvedValueOnce(fresh);
+    const full = discovery.refresh();
+    const single = discovery.refresh(instance.source_id);
+    if (edit) discovery.sourcesChanged([source], []);
+    await Promise.all([full, single]);
+    expect(discoverCalls()).toHaveLength(edit ? 2 : 1);
+    expect(discovery.targets()).toEqual(fresh.targets);
   });
 });

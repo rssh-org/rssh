@@ -582,6 +582,7 @@ const en = {
   "dynamic_discovery.shell": "Shell",
   "home.type.aws_native": "AWS SSM (Native)",
   "aws.connection_method": "Connection method",
+  "aws.connection_read_failed": "Could not read the saved AWS connection method.",
   "aws.connection_method_for": "Connection method for {name}",
   "aws.overwrite_others": "Overwrite connection settings for other instances discovered by this source ({count})",
   "aws.overwrite_targets_changed": "The instance list changed. Choose again whether to overwrite other instances.",

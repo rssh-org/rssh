@@ -240,7 +240,7 @@
     pinProfileId: string | null;
     details: () => [string, string][];
     awsTarget?: DynamicDiscoveredTarget;
-    open: () => void;
+    open: (ssh: app.AwsSsmSshOptions | null) => void;
   }
 
   function dynamicTargetPresentation(target: DynamicDiscoveredTarget): Pick<HomeItem, "icon" | "iconClass"> {
@@ -311,7 +311,7 @@
         pinProfileId: null,
         awsTarget: target.connector_spec.type === "aws_native" ? target : undefined,
         details: () => dynamicDetails(target, credentials),
-        open: () => app.connectDynamicTarget(target, paneId, undefined, tag),
+        open: ssh => app.connectDynamicTarget(target, paneId, ssh, tag),
       };
     }) : staticItems);
 
@@ -580,15 +580,26 @@
     viewPreferences = updateHomeViewPreferences(viewPreferences, { collapsed: [...next] }, sourceId);
   }
 
-  function activate(it: HomeItem, button: HTMLButtonElement | null = null) {
-    const spec = it.awsTarget?.connector_spec;
-    const ssh = spec?.type === "aws_native" && spec.ssh;
-    if (ssh && !credentials.some(c => c.id === ssh.credential_id)) {
+  async function activate(it: HomeItem, button: HTMLButtonElement | null = null, chooseMethod = false) {
+    const target = it.awsTarget;
+    const spec = target?.connector_spec;
+    if (!target || spec?.type !== "aws_native") return it.open(null);
+
+    // CLI changes do not send storage events. Check the saved method before
+    // testing for a missing credential or opening the editor.
+    try {
+      const current = await discovery.refreshAwsConnection(spec);
+      if (!current) return;
+      const ssh = current.ssh ?? null;
+      if (ssh && !credentials.some(c => c.id === ssh.credential_id)) await credentialRefresh.refresh();
+      if (app.activeTabId() !== paneId || app.settingsActive() || methodTarget || sourceId !== target.source_id
+        || !tagReady(target.name) || !dynamicTargets.includes(target) || target.connector_spec !== current) return;
+      if (!chooseMethod && (!ssh || credentials.some(c => c.id === ssh.credential_id))) return it.open(ssh);
       methodButton = button;
-      methodTarget = it.awsTarget ?? null;
-      return;
+      methodTarget = target;
+    } catch (error) {
+      toast.error(errMsg(error));
     }
-    it.open();
   }
 
   function closeMethodDialog() {
@@ -829,7 +840,7 @@
                     type="button" class="method-btn" aria-haspopup="dialog"
                     aria-label={t("aws.connection_method_for", { name: it.name })}
                     title={t("aws.connection_method")}
-                    onclick={e => { methodButton = e.currentTarget; methodTarget = it.awsTarget ?? null; }}
+                    onclick={e => activate(it, e.currentTarget, true)}
                   ><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
                 {:else if it.pinProfileId}
                   <button

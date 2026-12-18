@@ -585,6 +585,7 @@ const zh: Messages = {
   "dynamic_discovery.shell": "Shell",
   "home.type.aws_native": "AWS SSM（原生）",
   "aws.connection_method": "连接方式",
+  "aws.connection_read_failed": "无法读取已保存的 AWS 连接方式。",
   "aws.connection_method_for": "选择 {name} 的连接方式",
   "aws.overwrite_others": "覆盖此来源中其他已发现实例的连接信息（{count} 台）",
   "aws.overwrite_targets_changed": "实例列表已更新，请重新确认是否覆盖其他实例。",

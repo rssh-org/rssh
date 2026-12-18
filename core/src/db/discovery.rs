@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, Statement, TransactionBehavior};
 use serde_json::json;
 
 use super::Db;
@@ -37,6 +37,30 @@ pub(crate) fn aws_preferences(
     Ok(preferences)
 }
 
+const SELECT_AWS_PREFERENCE: &str = "SELECT connection_json FROM dynamic_connection_preferences
+    WHERE source_id = ?1 AND instance_key = ?2";
+
+fn read_aws_preference(
+    stmt: &mut Statement<'_>,
+    source_id: &str,
+    key: &str,
+) -> AppResult<Option<AwsSsmSshOptions>> {
+    let raw: Option<String> = stmt.query_row([source_id, key], |r| r.get(0)).optional()?;
+    raw.as_deref().map(parse_ssh).transpose()
+}
+
+pub(crate) fn aws_preferences_for_keys(
+    db: &Db,
+    keys: &[(String, String)],
+) -> AppResult<Vec<Option<AwsSsmSshOptions>>> {
+    db.with_transaction(|tx| {
+        let mut stmt = tx.prepare(SELECT_AWS_PREFERENCE)?;
+        keys.iter()
+            .map(|(source_id, key)| read_aws_preference(&mut stmt, source_id, key))
+            .collect()
+    })
+}
+
 pub(crate) fn save_aws_preferences(
     db: &Db,
     source_id: &str,
@@ -46,17 +70,11 @@ pub(crate) fn save_aws_preferences(
     let mut conn = db.lock()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     {
-        let mut current = tx.prepare(
-            "SELECT connection_json FROM dynamic_connection_preferences
-             WHERE source_id = ?1 AND instance_key = ?2",
-        )?;
+        let mut current = tx.prepare(SELECT_AWS_PREFERENCE)?;
         for (key, expected) in instances {
             // Only an editor has a prior value. Some(&None) means it opened on Shell.
             let Some(expected) = expected else { continue };
-            let raw: Option<String> = current
-                .query_row([source_id, key], |r| r.get(0))
-                .optional()?;
-            if raw.as_deref().map(parse_ssh).transpose()?.as_ref() != expected.as_ref() {
+            if read_aws_preference(&mut current, source_id, key)?.as_ref() != expected.as_ref() {
                 return Err(AppError::config(
                     "dynamic_discovery_sources_changed",
                     json!({}),
@@ -241,6 +259,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             aws_preferences(&db, "a").unwrap_err().code(),
+            "aws_ssh_options_invalid"
+        );
+        let keys = [("a".into(), "one".into())];
+        assert_eq!(
+            aws_preferences_for_keys(&db, &keys).unwrap_err().code(),
             "aws_ssh_options_invalid"
         );
     }

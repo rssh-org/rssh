@@ -516,6 +516,38 @@ pub fn set_aws_instance_connection(
     })
 }
 
+/// Read one local snapshot in request order, ignoring each card's cached SSH options.
+pub async fn get_aws_connection_preferences(
+    state: &AppState,
+    targets: Vec<ConnectorSpec>,
+) -> AppResult<Vec<Option<AwsSsmSshOptions>>> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut keys = Vec::with_capacity(targets.len());
+        for target in targets {
+            let ConnectorSpec::AwsNative {
+                source_id,
+                account_id,
+                region,
+                instance_id,
+                ..
+            } = target
+            else {
+                return Err(crate::aws::api::failure("aws_source_invalid"));
+            };
+            if uuid::Uuid::parse_str(&source_id).is_err() {
+                return Err(crate::aws::api::failure("aws_source_invalid"));
+            }
+            super::aws_ssm::validate_target(&region, &instance_id, &account_id)?;
+            let key = crate::aws::discovery::instance_key(&account_id, &region, &instance_id)?;
+            keys.push((source_id, key));
+        }
+        preferences::aws_preferences_for_keys(&db, &keys)
+    })
+    .await
+    .map_err(|e| AppError::other("task_join_failed", json!({ "err": e.to_string() })))?
+}
+
 /// The dialog can outlive the source, its login, or another window's edit.
 pub async fn save_aws_connection_preference(
     state: &AppState,

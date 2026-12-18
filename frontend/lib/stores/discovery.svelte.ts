@@ -23,13 +23,14 @@ let pending = $state.raw<{
   generation: number;
   sourceId?: string;
   promise: Promise<DynamicDiscoverySnapshot>;
-  awsChanges: Array<(snapshot: DynamicDiscoverySnapshot) => void>;
+  awsChanges: Set<string>;
   staleSources: Set<string>;
 } | null>(null);
 let timer: ReturnType<typeof setTimeout> | null = null;
 let running = false;
 let generation = 0;
 let runGeneration = 0;
+const sourceGenerations = new Map<string, number>();
 let preferencesRevision = 0;
 
 export function preferences(): Readonly<DiscoveryRefreshPreferences> { return _preferences; }
@@ -56,23 +57,52 @@ export function otherAwsInstances(target: AwsTarget): AwsTarget[] {
     sameAwsScope(spec, target) && spec.instance_id !== target.instance_id);
 }
 
+function awsKey(target: AwsTarget) {
+  return `${target.source_id}:${target.account_id}:${target.region}:${target.instance_id}`;
+}
+
+async function loadAwsConnectionPreferences(targets: AwsTarget[]) {
+  const saved = await invoke<(AwsSsmSshOptions | null)[]>("get_aws_connection_preferences", { targets });
+  if (!Array.isArray(saved) || saved.length !== targets.length
+    || saved.some(ssh => ssh !== null && (!ssh?.credential_id || !ssh.document_name))) {
+    throw new Error(t("aws.connection_read_failed"));
+  }
+  return saved;
+}
+
+function sameConnection(target: AwsTarget, ssh: AwsSsmSshOptions | null) {
+  return target.ssh?.credential_id === ssh?.credential_id && target.ssh?.document_name === ssh?.document_name
+    && target.ssh?.port_number === ssh?.port_number;
+}
+
+export async function refreshAwsConnection(target: AwsTarget) {
+  const [ssh] = await loadAwsConnectionPreferences([target]);
+  // A concurrent save or source change may have replaced this card.
+  const card = _snapshot.targets.find(item => item.connector_spec === target);
+  if (!card) return;
+  if (!sameConnection(target, ssh)) {
+    card.connector_spec = { ...target, ssh };
+    if (pending && refreshing(target.source_id)) pending.awsChanges.add(awsKey(target));
+  }
+  return card.connector_spec as AwsTarget;
+}
+
 export async function saveAwsConnectionPreference(
   target: AwsTarget, ssh: AwsSsmSshOptions | null, otherTargets: AwsTarget[] = [],
 ) {
   await invoke("save_aws_connection_preference", { target, ssh, ...(otherTargets.length ? { otherTargets } : {}) });
   const selected = [target, ...otherTargets];
-  if (selected.every(t => t.ssh?.credential_id === ssh?.credential_id && t.ssh?.document_name === ssh?.document_name
-    && t.ssh?.port_number === ssh?.port_number)) return;
-  const ids = new Set(selected.map(t => t.instance_id));
-  function apply(snapshot: DynamicDiscoverySnapshot) {
-    for (const item of snapshot.targets) {
-      const spec = item.connector_spec;
-      if (sameAwsScope(spec, target) && ids.has(spec.instance_id)) item.connector_spec = { ...spec, ssh };
-    }
+  if (selected.every(t => sameConnection(t, ssh))) return;
+  const keys = new Set(selected.map(awsKey));
+  for (const item of _snapshot.targets) {
+    const spec = item.connector_spec;
+    if (spec.type === "aws_native" && keys.has(awsKey(spec))) item.connector_spec = { ...spec, ssh };
   }
-  apply(_snapshot);
-  // An in-flight discovery may have read the old preference before this save.
-  if (pending && refreshing(target.source_id)) pending.awsChanges.push(apply);
+  // The CLI can commit another value before discovery returns. Only remember
+  // which instances need a fresh local read, never replay our own value.
+  if (pending && refreshing(target.source_id)) {
+    for (const key of keys) pending.awsChanges.add(key);
+  }
   try {
     localStorage.setItem(AWS_CONNECTION_CHANGED_KEY, JSON.stringify({ sourceId: target.source_id, nonce: crypto.randomUUID() }));
   } catch (error) {
@@ -225,28 +255,51 @@ export function refresh(sourceId?: string): Promise<DynamicDiscoverySnapshot> {
   return requestRefresh(sourceId);
 }
 
+// Every edit invalidates a full snapshot. A single source only depends on its
+// own last edit or, if unchanged, the current application lifecycle.
+function refreshGeneration(sourceId?: string): number {
+  return sourceId === undefined ? generation : sourceGenerations.get(sourceId) ?? runGeneration;
+}
+
 /** Share a pending request only when it covers the requested sources. */
 function requestRefresh(sourceId: string | undefined, autoRevision?: number): Promise<DynamicDiscoverySnapshot> {
+  const current = refreshGeneration(sourceId);
   if (pending) {
-    if (pending.generation === generation && (pending.sourceId === undefined || pending.sourceId === sourceId)
-      && (sourceId === undefined ? !pending.staleSources.size : !pending.staleSources.has(sourceId))) {
-      return pending.promise;
-    }
-    const requested = generation;
+    const { promise, sourceId: activeId, generation: started, staleSources } = pending;
+    const stale = sourceId === undefined ? staleSources.size > 0 : staleSources.has(sourceId);
+    if (!stale && activeId === sourceId && started === current) return promise;
     const retry = () => {
-      if (requested !== generation || (autoRevision !== undefined && autoRevision !== preferencesRevision)) return _snapshot;
+      if (current !== refreshGeneration(sourceId)) return _snapshot;
+      if (autoRevision !== undefined && autoRevision !== preferencesRevision) return _snapshot;
       return requestRefresh(sourceId, autoRevision);
     };
-    return pending.promise.then(retry, retry);
+    // A full refresh may be discarded for an edit unrelated to this source.
+    if (!stale && activeId === undefined && sourceId !== undefined) {
+      return promise.then(
+        result => started === generation ? result : retry(),
+        error => started === generation ? Promise.reject(error) : retry(),
+      );
+    }
+    return promise.then(retry, retry);
   }
   // Refreshing one source must not postpone the other sources' scheduled refresh.
   if (sourceId === undefined) clearTimer();
-  const current = generation;
   const args = sourceId === undefined ? undefined : { sourceId };
-  const promise = invoke<DynamicDiscoverySnapshot>("discover_dynamic_targets", args).then((snapshot) => {
-    if (current === generation) {
+  const awsChanges = new Set<string>();
+  const promise = invoke<DynamicDiscoverySnapshot>("discover_dynamic_targets", args).then(async snapshot => {
+    while (awsChanges.size && current === refreshGeneration(sourceId)) {
+      const changed = snapshot.targets.flatMap(item => {
+        const spec = item.connector_spec;
+        return spec.type === "aws_native" && awsChanges.has(awsKey(spec)) ? [{ item, spec }] : [];
+      });
+      // A second save during the read adds its key back for the next pass.
+      awsChanges.clear();
+      if (!changed.length) break;
+      const saved = await loadAwsConnectionPreferences(changed.map(({ spec }) => spec));
+      changed.forEach(({ item, spec }, i) => { item.connector_spec = { ...spec, ssh: saved[i] }; });
+    }
+    if (current === refreshGeneration(sourceId)) {
       if (pending?.staleSources.size) snapshot = withoutSources(snapshot, pending.staleSources);
-      for (const apply of pending?.awsChanges ?? []) apply(snapshot);
       _snapshot = sourceId === undefined ? snapshot : {
         targets: [..._snapshot.targets.filter(target => target.source_id !== sourceId), ...snapshot.targets],
         errors: [..._snapshot.errors.filter(error => error.source_id !== sourceId), ...snapshot.errors],
@@ -255,19 +308,20 @@ function requestRefresh(sourceId: string | undefined, autoRevision?: number): Pr
     }
     return snapshot;
   }).catch((error) => {
-    if (current === generation && sourceId === undefined) _failure = error;
+    if (sourceId === undefined && current === generation) _failure = error;
     throw error;
   }).finally(() => {
     pending = null;
     // A queued automatic refresh can be invalidated after its timer has fired.
     if (sourceId === undefined || timer === null) scheduleNext();
   });
-  pending = { generation: current, sourceId, promise, awsChanges: [], staleSources: new Set() };
+  pending = { generation: current, sourceId, promise, awsChanges, staleSources: new Set() };
   return promise;
 }
 
 function invalidateSources(changed: ReadonlySet<string>): void {
   generation += 1;
+  for (const id of changed) sourceGenerations.set(id, generation);
   _configurationRevision += 1;
   _snapshot = withoutSources(_snapshot, changed);
 }
@@ -338,7 +392,7 @@ export async function startBackgroundRefresh(): Promise<void> {
 export function stopBackgroundRefresh(): void {
   running = false;
   if (typeof window !== "undefined") window.removeEventListener("storage", onStorageChanged);
-  runGeneration += 1;
-  generation += 1;
+  runGeneration = ++generation;
+  sourceGenerations.clear();
   clearTimer();
 }

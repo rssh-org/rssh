@@ -290,6 +290,7 @@ pub fn run_with(
             commands::discovery::match_discovery_tags,
             commands::discovery::list_dynamic_discovery_sources,
             commands::discovery::save_dynamic_discovery_sources,
+            commands::discovery::get_aws_connection_preferences,
             commands::discovery::save_aws_connection_preference,
             commands::discovery::dynamic_discovery_tool_status,
             commands::discovery::list_dynamic_discovery_contexts,

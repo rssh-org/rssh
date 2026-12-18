@@ -1006,14 +1006,12 @@ export function connectTelnetProfile(tp: TelnetProfile, targetPaneId?: string) {
 
 export function connectDynamicTarget(
   target: DynamicDiscoveredTarget,
-  targetPaneId?: string,
-  sshOverride?: AwsSsmSshOptions | null,
+  targetPaneId: string | undefined,
+  ssh: AwsSsmSshOptions | null,
   tag?: Pick<DiscoveryTag, "color" | "terminal_waves_enabled">,
 ) {
-  const spec = target.connector_spec.type === "aws_native" && sshOverride !== undefined
-    ? { ...target.connector_spec, ssh: sshOverride } : target.connector_spec;
-  const ssh = spec.type === "aws_native" ? spec.ssh : null;
-  const tabType = ssh ? "ssh" : connectorTabType(spec);
+  const spec = target.connector_spec;
+  const tabType = spec.type === "aws_native" && ssh ? "ssh" : connectorTabType(spec);
   const meta: Record<string, string> = {
     dynamicTargetId: target.id, sourceId: target.source_id, sourceName: target.source_name,
   };
@@ -1028,7 +1026,7 @@ export function connectDynamicTarget(
     });
     meta.host = spec.instance_id;
   } else {
-    meta.connectorSpec = JSON.stringify(spec);
+    meta.connectorSpec = JSON.stringify(spec.type === "aws_native" ? { ...spec, ssh: null } : spec);
   }
   openTab({
     id: `${tabType}:${crypto.randomUUID()}`,
