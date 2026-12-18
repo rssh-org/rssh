@@ -17,6 +17,7 @@ node_modules/
 # IDE
 .vscode/
 .idea/
+.openidea/
 *.iml
 *.ipr
 *.iws
@@ -29,3 +30,4 @@ idea-plugin/build/
 idea-plugin/.gradle/
 idea-plugin/.intellijPlatform
 idea-plugin/.kotlin
+

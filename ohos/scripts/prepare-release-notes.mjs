@@ -50,7 +50,6 @@ export async function githubReleaseNotes({ version, repository, token }, { fetch
     if (matches.length > 1) throw new ReleaseNotesError(`Multiple GitHub Releases match ${tag}; resolve the duplicate releases before retrying.`);
     if (matches.length === 1) {
       const release = matches[0];
-      if (release.prerelease !== false) throw new ReleaseNotesError(`GitHub Release ${tag} must be a stable release.`);
       if (typeof release.body !== 'string' || !release.body.trim()) {
         throw new ReleaseNotesError(`GitHub Release ${tag} has no release notes. ${guidance}`);
       }
