@@ -1500,7 +1500,6 @@ async fn assert_source_change_keeps_connected_shell(change: SourceChange) {
         name: "SSM fixture".into(),
         enabled: true,
         config: DynamicDiscoveryConfig::AwsNative {
-            ssh: None,
             region: "us-east-1".into(),
             only_ssm_available: false,
         },
@@ -1557,7 +1556,9 @@ async fn assert_source_change_keeps_connected_shell(change: SourceChange) {
             discovery::save_dynamic_discovery_sources_async(state.clone(), vec![config])
                 .await
                 .unwrap();
-            let snapshot = discovery::discover_dynamic_targets(&state).await.unwrap();
+            let snapshot = discovery::discover_dynamic_targets(&state, None)
+                .await
+                .unwrap();
             assert!(snapshot.targets.is_empty() && snapshot.errors.is_empty());
             assert_eq!(
                 state.secret_store.get(&credential_key).unwrap().as_deref(),

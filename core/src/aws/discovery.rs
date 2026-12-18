@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use super::api::{self, failure};
 use super::auth::AwsAuth;
+use crate::db::Db;
 use crate::error::AppResult;
 use crate::models::{
     ConnectorSpec, DynamicDiscoveredTarget, DynamicDiscoveryConfig, DynamicDiscoveryPlatform,
@@ -142,6 +143,7 @@ where
 }
 
 pub async fn discover(
+    db: &Db,
     auth: &AwsAuth,
     source: &DynamicDiscoverySource,
 ) -> AppResult<Vec<DynamicDiscoveredTarget>> {
@@ -180,18 +182,30 @@ pub async fn discover(
     } else {
         None
     };
-    targets(source, &credentials.account_id, rows, online.as_ref())
+    targets(db, source, &credentials.account_id, rows, online.as_ref())
+}
+
+pub(crate) fn instance_key(account_id: &str, region: &str, instance_id: &str) -> AppResult<String> {
+    if !instance_id
+        .strip_prefix("i-")
+        .is_some_and(|s| matches!(s.len(), 8 | 17) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(failure("aws_instance_id_invalid"));
+    }
+    Ok(format!("{account_id}:{region}:{instance_id}"))
 }
 
 fn targets(
+    db: &Db,
     source: &DynamicDiscoverySource,
     account_id: &str,
     rows: Vec<Reservation>,
     online: Option<&HashSet<String>>,
 ) -> AppResult<Vec<DynamicDiscoveredTarget>> {
-    let DynamicDiscoveryConfig::AwsNative { region, ssh, .. } = &source.config else {
+    let DynamicDiscoveryConfig::AwsNative { region, .. } = &source.config else {
         return Err(failure("aws_source_invalid"));
     };
+    let mut preferences = crate::db::discovery::aws_preferences(db, &source.id)?;
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
     for reservation in rows {
@@ -206,11 +220,7 @@ fn targets(
             {
                 continue;
             }
-            if !instance.instance_id.strip_prefix("i-").is_some_and(|s| {
-                matches!(s.len(), 8 | 17) && s.bytes().all(|b| b.is_ascii_hexdigit())
-            }) {
-                return Err(failure("aws_auth_invalid_response"));
-            }
+            let key = instance_key(account_id, region, &instance.instance_id)?;
             if !seen.insert(instance.instance_id.clone()) {
                 continue;
             }
@@ -226,10 +236,7 @@ fn targets(
             details.extend(instance.private_ip_address.as_deref());
             details.extend(instance.ip_address.as_deref());
             targets.push(DynamicDiscoveredTarget {
-                id: format!(
-                    "aws_native:{}:{account_id}:{region}:{}",
-                    source.id, instance.instance_id
-                ),
+                id: format!("aws_native:{}:{key}", source.id),
                 source_id: source.id.clone(),
                 source_name: source.name.clone(),
                 platform: DynamicDiscoveryPlatform::AwsNative,
@@ -244,7 +251,7 @@ fn targets(
                     region: region.clone(),
                     instance_id: instance.instance_id,
                     account_id: account_id.into(),
-                    ssh: ssh.clone(),
+                    ssh: preferences.remove(&key),
                 },
             });
         }
@@ -266,7 +273,6 @@ mod tests {
             config: DynamicDiscoveryConfig::AwsNative {
                 region: "us-east-1".into(),
                 only_ssm_available: false,
-                ssh: None,
             },
         }
     }
@@ -290,7 +296,8 @@ mod tests {
         .await
         .unwrap();
         assert!(calls.lock().unwrap()[1].contains(&("NextToken".into(), "second&page".into())));
-        let targets = targets(&source(), "123456789012", rows, None).unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let targets = targets(&db, &source(), "123456789012", rows, None).unwrap();
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[0].name, "dev & staging");
         let row = serde_json::to_value(&targets[0]).unwrap();
@@ -308,7 +315,15 @@ mod tests {
             "<ipAddress>203.0.113.1</ipAddress>",
         );
         let page: Ec2Page = quick_xml::de::from_str(&xml).unwrap();
-        let rows = targets(&source(), "123456789012", page.reservation_set.items, None).unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let rows = targets(
+            &db,
+            &source(),
+            "123456789012",
+            page.reservation_set.items,
+            None,
+        )
+        .unwrap();
         let row = serde_json::to_value(&rows[0]).unwrap();
         assert_eq!(row["public_ip"], "203.0.113.1");
         assert!(row.get("private_ip").is_none());
@@ -325,30 +340,71 @@ mod tests {
     }
 
     #[test]
-    fn aws_targets_inherit_only_explicit_ssh_defaults() {
-        let legacy = serde_json::to_value(source()).unwrap();
-        let mut configured = legacy.clone();
-        configured["ssh"] = json!({"credential_id":"cred1", "document_name":"ssh-session-mgmt"});
-        for value in [legacy, configured] {
-            let source: DynamicDiscoverySource = serde_json::from_value(value.clone()).unwrap();
-            let db = crate::db::Db::open_in_memory().unwrap();
-            crate::commands::discovery::save_dynamic_discovery_sources_to_db(&db, vec![source])
-                .unwrap();
-            let sources =
-                crate::commands::discovery::read_dynamic_discovery_sources_from_db(&db).unwrap();
-            let page: Ec2Page = quick_xml::de::from_str(PAGE).unwrap();
-            let rows = targets(
-                &sources[0],
-                "123456789012",
-                page.reservation_set.items,
-                None,
-            )
-            .unwrap();
-            for row in rows {
-                let connector = serde_json::to_value(row.connector_spec).unwrap();
-                assert_eq!(connector.get("ssh"), value.get("ssh"));
-            }
+    fn aws_targets_ignore_legacy_source_ssh_defaults() {
+        let mut legacy = serde_json::to_value(source()).unwrap();
+        legacy["ssh"] = json!({"credential_id":"cred1", "document_name":"ssh-session-mgmt"});
+        let source: DynamicDiscoverySource = serde_json::from_value(legacy).unwrap();
+        let page: Ec2Page = quick_xml::de::from_str(PAGE).unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let rows = targets(
+            &db,
+            &source,
+            "123456789012",
+            page.reservation_set.items,
+            None,
+        )
+        .unwrap();
+        assert!(rows.iter().all(|row| matches!(
+            row.connector_spec,
+            ConnectorSpec::AwsNative { ssh: None, .. }
+        )));
+        assert!(serde_json::to_value(source).unwrap().get("ssh").is_none());
+    }
+
+    #[test]
+    fn ssh_preferences_match_source_account_region_and_instance() {
+        let db = Db::open_in_memory().unwrap();
+        let mut configured = source();
+        crate::db::credential::insert(
+            &db,
+            &serde_json::from_value(json!({
+                "id":"ops", "name":"Ops", "username":"ec2-user", "type":"agent"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let options = crate::models::AwsSsmSshOptions {
+            credential_id: "ops".into(),
+            document_name: "ssh-session-mgmt".into(),
+            port_number: None,
+        };
+        crate::db::discovery::save_aws_preferences(
+            &db,
+            &configured.id,
+            &[("123456789012:us-east-1:i-1234567890abcdef0".into(), None)],
+            Some(&options),
+        )
+        .unwrap();
+        let discover = |source: &DynamicDiscoverySource, account: &str| {
+            let xml = PAGE.replace("123456789012</ownerId>", &format!("{account}</ownerId>"));
+            let page: Ec2Page = quick_xml::de::from_str(&xml).unwrap();
+            targets(&db, source, account, page.reservation_set.items, None)
+                .unwrap()
+                .into_iter()
+                .map(|row| match row.connector_spec {
+                    ConnectorSpec::AwsNative { ssh, .. } => ssh,
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        configured.name = "Renamed".into();
+        assert_eq!(discover(&configured, "123456789012"), [Some(options), None]);
+        assert_eq!(discover(&source(), "123456789012"), [None, None]);
+        assert_eq!(discover(&configured, "999999999999"), [None, None]);
+        if let DynamicDiscoveryConfig::AwsNative { region, .. } = &mut configured.config {
+            *region = "eu-west-1".into();
         }
+        assert_eq!(discover(&configured, "123456789012"), [None, None]);
     }
 
     #[tokio::test]
@@ -392,6 +448,7 @@ mod tests {
         let page: Ec2Page = quick_xml::de::from_str(PAGE).unwrap();
         let source = source();
         let rows = targets(
+            &Db::open_in_memory().unwrap(),
             &source,
             "123456789012",
             page.reservation_set.items,
@@ -409,9 +466,15 @@ mod tests {
     fn account_mismatch_never_creates_a_connector() {
         let page: Ec2Page = quick_xml::de::from_str(PAGE).unwrap();
         assert_eq!(
-            targets(&source(), "999999999999", page.reservation_set.items, None)
-                .unwrap_err()
-                .code(),
+            targets(
+                &Db::open_in_memory().unwrap(),
+                &source(),
+                "999999999999",
+                page.reservation_set.items,
+                None
+            )
+            .unwrap_err()
+            .code(),
             "aws_identity_mismatch"
         );
     }

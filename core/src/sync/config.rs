@@ -1290,6 +1290,7 @@ mod tests {
                     shell: "sh".into(),
                 },
             }],
+            &[],
         )
         .unwrap();
 

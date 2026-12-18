@@ -92,7 +92,7 @@ describe("sidebar layout preferences", () => {
 });
 
 describe("recent Home connections", () => {
-  it("uses the native source's SSH default and allows a one-time shell override", async () => {
+  it("uses the instance's SSH preference and drops SSH options when switching back to shell", async () => {
     const app = await loadAppModule();
     const instance = { source_id: "source", region: "us-east-1", instance_id: "i-0123", account_id: "123456789012" };
     const ssh = { credential_id: "cred", document_name: "ssh-session-mgmt" };
@@ -104,6 +104,7 @@ describe("recent Home connections", () => {
     expect(app.recentHomeItemIds()).toEqual(["dynamic:source:ec2"]);
     app.connectDynamicTarget(target, undefined, null);
     expect(app.activeTab()?.type).toBe("aws_native");
+    expect(JSON.parse(app.activeTab()!.meta!.connectorSpec).ssh).toBeNull();
     expect(app.recentHomeItemIds()).toEqual(["dynamic:source:ec2"]);
   });
 

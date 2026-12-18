@@ -452,8 +452,6 @@ pub enum DynamicDiscoveryConfig {
         region: String,
         #[serde(default)]
         only_ssm_available: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ssh: Option<AwsSsmSshOptions>,
     },
 }
 

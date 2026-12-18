@@ -426,6 +426,61 @@ describe("dynamic discovery refresh", () => {
     expect(discovery.errors()).toEqual(partial.errors);
   });
 
+  it("replaces only the requested source's targets and errors, including empty results", async () => {
+    const other = { id: "other", source_id: "other" };
+    const error = { source_id: "other", message: "denied" };
+    invokeMock.mockResolvedValueOnce({
+      targets: [other, { id: "old", source_id: "aws" }],
+      errors: [error, { source_id: "aws", message: "old failure" }],
+    });
+    await discovery.refresh();
+    const fresh = { id: "fresh", source_id: "aws" };
+    invokeMock.mockResolvedValueOnce({ targets: [fresh], errors: [] });
+    await discovery.refresh("aws");
+    expect(discovery.targets()).toEqual([other, fresh]);
+    expect(discovery.errors()).toEqual([error]);
+    await discovery.refresh("aws");
+    expect(discovery.targets()).toEqual([other]);
+    expect(discovery.errors()).toEqual([error]);
+    invokeMock.mockRejectedValueOnce(new Error("offline"));
+    await expect(discovery.refresh("other")).rejects.toThrow("offline");
+    expect(discovery.targets()).toEqual([other]);
+    expect(discovery.failure()).toBeNull();
+  });
+
+  it("shares requests for one source without skipping or postponing scheduled discovery for all sources", async () => {
+    await discovery.startBackgroundRefresh();
+    await vi.advanceTimersByTimeAsync(59_000);
+    let finish!: (value: typeof snapshot) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const first = discovery.refresh("aws");
+    expect(discovery.refresh("aws")).toBe(first);
+    expect(discovery.refreshing("aws")).toBe(true);
+    expect(discovery.refreshing("docker")).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(discoverCalls()).toHaveLength(2);
+    finish(snapshot);
+    await first;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(discoverCalls().map(([, args]) => args)).toEqual([undefined, { sourceId: "aws" }, undefined]);
+  });
+
+  it.each([false, true])("respects configuration changes while a scheduled refresh waits for one source (disabled=%s)", async (disabled) => {
+    await discovery.startBackgroundRefresh();
+    let finish!: (value: unknown) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const manual = discovery.refresh("aws");
+    await vi.advanceTimersByTimeAsync(60_000);
+    if (disabled) await discovery.savePreferences({ ...preferences, auto_refresh: false });
+    else discovery.sourcesChanged([source], []);
+    finish({ targets: [{ id: "stale", source_id: "aws" }], errors: [] });
+    await manual;
+    expect(discovery.targets()).toHaveLength(disabled ? 1 : 0);
+    expect(discoverCalls()).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(discoverCalls()).toHaveLength(disabled ? 2 : 3);
+  });
+
   it("removes cached targets and errors only for deleted, disabled or edited sources without discovering", async () => {
     const previous = ["keep", "deleted", "disabled", "renamed"].map((id) => ({ ...source, id }));
     const cached = {
@@ -489,17 +544,110 @@ describe("dynamic discovery refresh", () => {
     expect(discovery.targets()).toEqual([{ id: "kept" }]);
   });
 
-  it("keeps instance cards with equivalent SSH defaults and invalidates a changed credential", async () => {
-    const native: DynamicDiscoverySource = { id: "native", name: "AWS", enabled: true,
-      platform: "aws_native", region: "us-east-1", only_ssm_available: false,
-      ssh: { credential_id: "key1", document_name: "ssh-session-mgmt" } };
-    invokeMock.mockResolvedValueOnce({ targets: [{ id: "cached", source_id: native.id }], errors: [] });
+  const instance = { type: "aws_native" as const, source_id: "native", region: "us-east-1",
+    account_id: "123456789012", instance_id: "i-12345678" };
+  const ssh = { credential_id: "key1", document_name: "ssh-session-mgmt" };
+
+  it.each([false, true])("keeps the saved method scoped when a pending refresh finishes (overwrite=%s)", async (overwrite) => {
+    const targets = [instance, { ...instance, source_id: "other" }, { ...instance, region: "us-west-2" },
+      { ...instance, account_id: "987654321012" }, { ...instance, instance_id: "i-87654321" }]
+      .map(spec => ({ source_id: spec.source_id, connector_spec: spec }));
+    invokeMock.mockResolvedValueOnce({ targets, errors: [] });
     await discovery.refresh();
-    const saved = { ...native, ssh: { document_name: "ssh-session-mgmt", credential_id: "key1" } };
-    discovery.sourcesChanged([native], [saved]);
-    expect(discovery.targets()).toHaveLength(1);
-    discovery.sourcesChanged([saved], [{ ...saved, ssh: { ...saved.ssh, credential_id: "key2" } }]);
-    expect(discovery.targets()).toHaveLength(0);
+    let finish!: (value: unknown) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const pending = discovery.refresh();
+    const peers = overwrite ? discovery.otherAwsInstances(instance) : [];
+    expect(peers).toEqual(overwrite ? [targets[4].connector_spec] : []);
+    await discovery.saveAwsConnectionPreference(instance, ssh, peers);
+    const saved = { ...instance, ssh };
+    expect(discovery.targets()[0].connector_spec).toEqual(saved);
+    const added = { ...instance, instance_id: "i-99999999" };
+    finish({ targets: [...targets.map(item => ({ ...item, status: "fresh" })),
+      { source_id: added.source_id, connector_spec: added }], errors: [] });
+    await pending;
+    const peer = targets[4].connector_spec;
+    expect(discovery.targets().map(t => t.connector_spec)).toEqual([
+      saved, ...targets.slice(1, 4).map(t => t.connector_spec), overwrite ? { ...peer, ssh } : peer, added,
+    ]);
+    expect(discovery.targets()[0].status).toBe("fresh");
+    expect(discoverCalls()).toHaveLength(2);
+  });
+
+  it("notifies other windows to refresh only the changed AWS source without storing connection data", async () => {
+    const { otherWindow } = await connectOtherWindow();
+    const target = { source_id: instance.source_id, connector_spec: instance };
+    invokeMock.mockResolvedValueOnce({ targets: [target], errors: [] });
+    await discovery.refresh();
+    invokeMock.mockClear();
+    const updated = { ...target, connector_spec: { ...instance, ssh } };
+    invokeMock.mockResolvedValueOnce(null).mockResolvedValueOnce({ targets: [updated], errors: [] });
+    await otherWindow.saveAwsConnectionPreference(instance, ssh);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(discoverCalls()).toEqual([["discover_dynamic_targets", { sourceId: instance.source_id }]]);
+    expect(discovery.targets()).toEqual([updated]);
+    const notifications = vi.mocked(localStorage.setItem).mock.calls;
+    expect(notifications).toHaveLength(1);
+    expect(JSON.parse(notifications[0][1])).toEqual({ sourceId: instance.source_id, nonce: expect.any(String) });
+  });
+
+  it("blocks the previous window's SSH card while it reloads changed preferences", async () => {
+    const { otherWindow } = await connectOtherWindow();
+    const configured = { ...instance, ssh };
+    const cached = { targets: [{ source_id: instance.source_id, connector_spec: configured }], errors: [] };
+    invokeMock.mockResolvedValueOnce(cached);
+    await discovery.refresh();
+    invokeMock.mockClear();
+    invokeMock.mockResolvedValueOnce(null);
+    await otherWindow.saveAwsConnectionPreference(configured, ssh);
+    expect(discoverCalls()).toHaveLength(0);
+    let finish!: (value: unknown) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const pending = discovery.refresh();
+    invokeMock.mockResolvedValueOnce(null);
+    await otherWindow.saveAwsConnectionPreference(configured, null);
+    expect(discovery.targets()).toEqual([]);
+    finish(cached);
+    await pending;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(discovery.targets()).toEqual([]);
+    expect(discoverCalls().map(([, args]) => args)).toEqual([undefined, { sourceId: instance.source_id }]);
+  });
+
+  it.each(["single", "full", "teardown"])("keeps AWS source reloads independent with auto refresh off (%s)", async (scenario) => {
+    const { otherWindow } = await connectOtherWindow();
+    const a = { ...instance, source_id: "a" };
+    const b = { ...instance, source_id: "b" };
+    const keep = { ...instance, source_id: "keep" };
+    const cached = [a, b, keep].map(connector_spec => ({ source_id: connector_spec.source_id, connector_spec }));
+    invokeMock.mockResolvedValueOnce({ targets: cached, errors: [] });
+    await discovery.refresh();
+    invokeMock.mockClear();
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command !== "discover_dynamic_targets") return;
+      await pending;
+      if (!args) return { targets: cached, errors: [] };
+      const spec = args.sourceId === "a" ? a : b;
+      return { targets: [{ source_id: spec.source_id, connector_spec: { ...spec, ssh } }], errors: [] };
+    });
+    if (scenario === "full") void discovery.refresh();
+    await otherWindow.saveAwsConnectionPreference(a, ssh);
+    await otherWindow.saveAwsConnectionPreference(b, ssh);
+    expect(discovery.targets()).toEqual([cached[2]]);
+    if (scenario === "teardown") discovery.stopBackgroundRefresh();
+    finish();
+    await vi.advanceTimersByTimeAsync(180_000);
+    if (scenario === "teardown") {
+      expect(discoverCalls()).toHaveLength(1);
+      expect(discovery.targets()).toEqual([cached[2]]);
+      return;
+    }
+    expect(discoverCalls().map(([, args]) => args)).toEqual([
+      ...(scenario === "full" ? [undefined] : []), { sourceId: "a" }, { sourceId: "b" },
+    ]);
+    expect(discovery.targets().map(t => t.connector_spec)).toEqual([keep, { ...a, ssh }, { ...b, ssh }]);
   });
 
   it("does not start a queued manual refresh after application teardown", async () => {

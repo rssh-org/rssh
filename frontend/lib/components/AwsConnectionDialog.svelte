@@ -3,7 +3,6 @@
   import { errMsg, t } from "../i18n/index.svelte.ts";
   import * as app from "../stores/app.svelte.ts";
   import * as discovery from "../stores/discovery.svelte.ts";
-  import { toast } from "../stores/toast.svelte.ts";
   import Modal from "./Modal.svelte";
   import Select from "./Select.svelte";
 
@@ -17,12 +16,14 @@
   } = $props();
   const id = $props.id();
   const standardDocument = "AWS-StartSSHSession";
-  const initial = untrack(() => spec.ssh);
+  const target = untrack(() => spec);
+  const initial = target.ssh;
   let mode = $state<"shell" | "ssh">(initial ? "ssh" : "shell");
   let credentialId = $state(initial?.credential_id ?? "");
+  let advancedOpen = $state(!!initial && initial.document_name !== standardDocument);
   let documentName = $state(initial?.document_name ?? standardDocument);
   let port = $state<number | undefined>(initial ? initial.port_number ?? undefined : 22);
-  let remember = $state(false);
+  let overwriteTargets = $state.raw<(typeof target)[]>([]);
   let saving = $state(false);
   let message = $state("");
   let firstChoice: HTMLInputElement;
@@ -32,8 +33,8 @@
   onDestroy(() => { alive = false; });
 
   let targetAvailable = $derived(discovery.targets().some(({ name: currentName, connector_spec: current }) =>
-    currentName === name && current.type === "aws_native" && current.source_id === spec.source_id && current.region === spec.region
-    && current.account_id === spec.account_id && current.instance_id === spec.instance_id));
+    currentName === name && discovery.sameAwsInstance(current, target)));
+  let otherTargets = $derived(discovery.otherAwsInstances(target));
   let options = $derived(credentials.map(c => ({ value: c.id, label: `${c.name} (${c.username})` })));
   let hasCredential = $derived(options.some(c => c.value === credentialId));
   let validSsh = $derived(hasCredential && !!documentName.trim()
@@ -49,39 +50,31 @@
 
   async function connect() {
     if (!valid || saving) return;
+    // A refresh can replace peers without changing their count. Keep the
+    // confirmed credential values for the database's concurrent edit check.
+    if (overwriteTargets.length && overwriteTargets !== otherTargets) {
+      const ids = new Set(otherTargets.map(t => t.instance_id));
+      if (ids.size !== overwriteTargets.length || overwriteTargets.some(t => !ids.has(t.instance_id))) {
+        overwriteTargets = [];
+        message = t("aws.overwrite_targets_changed");
+        return;
+      }
+    }
     const ssh = mode === "shell" ? null : {
       credential_id: credentialId, document_name: documentName.trim(),
       ...(port === undefined ? {} : { port_number: port }),
     };
-    if (remember) {
-      saving = true;
-      message = "";
-      try {
-        const previous = await app.loadDynamicDiscoverySources();
-        if (!alive || !valid) return;
-        const source = previous.find(s => s.id === spec.source_id);
-        if (source?.platform !== "aws_native" || !source.enabled || source.region !== spec.region
-          || source.ssh?.credential_id !== initial?.credential_id
-          || source.ssh?.document_name !== initial?.document_name
-          || (source.ssh?.port_number ?? null) !== (initial?.port_number ?? null)) {
-          message = t("error.dynamic_discovery_sources_changed");
-          return;
-        }
-        const next = previous.map(s => s.id === source.id ? { ...source, ssh } : s);
-        await app.saveDynamicDiscoverySources(next, undefined, previous);
-        // Saving our own default invalidates this source's discovery results.
-        const stillAvailable = valid;
-        discovery.sourcesChanged(previous, next);
-        void discovery.refresh().catch(e => toast.error(errMsg(e)));
-        if (!stillAvailable) return;
-      } catch (e) {
-        message = errMsg(e);
-        return;
-      } finally {
-        saving = false;
-      }
+    saving = true;
+    message = "";
+    try {
+      await discovery.saveAwsConnectionPreference(target, ssh, overwriteTargets);
+    } catch (e) {
+      message = errMsg(e);
+      return;
+    } finally {
+      saving = false;
     }
-    if (alive) onConnect(ssh);
+    if (alive && valid) onConnect(ssh);
   }
 </script>
 
@@ -99,7 +92,7 @@
     {#if !options.length}
       <button type="button" class="btn btn-sm" onclick={() => { onClose(); app.navigate("credentials"); }}>{t("settings.section.credentials")}</button>
     {/if}
-    <details open={!!initial && initial.document_name !== standardDocument}>
+    <details bind:open={advancedOpen}>
       <summary>{t("settings.group.advanced")}</summary>
       <label for={id + "-doc"}>{t("aws.session_document")}</label>
       <input id={id + "-doc"} name="document" type="text" disabled={saving} value={documentName}
@@ -109,7 +102,11 @@
         placeholder={t("aws.document_default_port")} />
     </details>
   {/if}
-  <label class="remember"><input type="checkbox" bind:checked={remember} disabled={saving} />{t("aws.remember_method")}</label>
+  <label class="overwrite">
+    <input type="checkbox" checked={overwriteTargets.length > 0} disabled={saving || !otherTargets.length}
+      onchange={e => { overwriteTargets = e.currentTarget.checked ? otherTargets : []; message = ""; }} />
+    {t("aws.overwrite_others", { count: otherTargets.length })}
+  </label>
   {#if !targetAvailable}
     <p class="form-error" role="alert">{t("error.dynamic_discovery_sources_changed")}</p>
   {:else if mode === "ssh" && credentialId && !hasCredential}
@@ -127,7 +124,7 @@
   h3, p { margin: 0; overflow-wrap: anywhere; }
   p { color: var(--text-sub); }
   .methods { display: flex; flex-wrap: wrap; gap: 12px; margin: 0; padding: 0; border: 0; }
-  .methods label, .remember { display: flex; align-items: center; gap: 6px; min-height: 36px; }
+  .methods label, .overwrite { display: flex; align-items: center; gap: 6px; min-height: 36px; }
   details > label { display: block; margin: 10px 0 4px; }
   details > input { width: 100%; }
   summary { cursor: pointer; }

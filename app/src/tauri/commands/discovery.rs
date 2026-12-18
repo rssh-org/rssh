@@ -1,7 +1,8 @@
 use rssh_core::error::AppResult;
 use rssh_core::models::{
-    DiscoveryTag, DynamicDiscoveryContext, DynamicDiscoveryPlatform, DynamicDiscoverySnapshot,
-    DynamicDiscoverySource, DynamicDiscoveryToolStatus,
+    AwsSsmSshOptions, ConnectorSpec, DiscoveryTag, DynamicDiscoveryContext,
+    DynamicDiscoveryPlatform, DynamicDiscoverySnapshot, DynamicDiscoverySource,
+    DynamicDiscoveryToolStatus,
 };
 use rssh_core::state::AppState;
 use std::sync::Arc;
@@ -42,6 +43,22 @@ pub fn list_dynamic_discovery_sources(
 }
 
 #[tauri::command]
+pub async fn save_aws_connection_preference(
+    state: State<'_, Arc<AppState>>,
+    target: ConnectorSpec,
+    ssh: Option<AwsSsmSshOptions>,
+    other_targets: Option<Vec<ConnectorSpec>>,
+) -> AppResult<()> {
+    rssh_core::commands::discovery::save_aws_connection_preference(
+        state.inner(),
+        target,
+        ssh,
+        other_targets,
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn save_dynamic_discovery_sources(
     window: tauri::Window,
     state: State<'_, Arc<AppState>>,
@@ -76,6 +93,8 @@ pub async fn list_dynamic_discovery_contexts(
 #[tauri::command]
 pub async fn discover_dynamic_targets(
     state: State<'_, Arc<AppState>>,
+    source_id: Option<String>,
 ) -> AppResult<DynamicDiscoverySnapshot> {
-    rssh_core::commands::discovery::discover_dynamic_targets(state.inner().as_ref()).await
+    rssh_core::commands::discovery::discover_dynamic_targets(state.inner().as_ref(), source_id)
+        .await
 }

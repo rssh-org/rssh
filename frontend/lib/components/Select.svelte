@@ -8,7 +8,7 @@
   options 用数组而不是 children，因为大多数使用点都是动态构造（profiles, credentials, locales）。
 -->
 <script lang="ts">
-    import { getContext, onMount } from "svelte";
+    import { getContext } from "svelte";
     import { createScopedBackHandler } from "../stores/back.svelte.ts";
     import { modalBackPriority } from "./Modal.svelte";
 
@@ -43,8 +43,9 @@
 
     let open = $state(false);
     let triggerEl: HTMLButtonElement | undefined = $state();
-    let listEl: HTMLUListElement | undefined = $state();
-    /** 下拉向上展开还是向下展开 —— 视 trigger 距视口底部的剩余空间决定。 */
+    let listEl: HTMLDivElement | undefined = $state();
+    const maxListHeight = 248; // 240px of options plus padding.
+    let listHeight = $state(maxListHeight);
     let dropUp = $state(false);
     /** trigger 实际高度，传给 list 作 padding-top —— list 是 absolute 浮层，要在
      *  自身内部留出跟 trigger 等高的空白区，让 trigger 的内容能"叠"在 list 顶部
@@ -56,27 +57,22 @@
         options.find((o) => o.value === value)?.label ?? placeholder,
     );
 
-    function measureTrigger() {
-        if (!triggerEl) return;
-        const h = triggerEl.offsetHeight;
-        if (h > 0) triggerH = h;
-    }
-
     function pickPlacement() {
         if (!triggerEl) return;
         const rect = triggerEl.getBoundingClientRect();
-        const spaceBelow = window.innerHeight - rect.bottom;
-        const spaceAbove = rect.top;
-        // 选项面板 max-height 240 + gap 4 ≈ 244。能放下就向下，否则向上。
-        dropUp = spaceBelow < 244 && spaceAbove > spaceBelow;
+        if (!rect.height) return; // A hidden pane can retain its open select.
+        triggerH = rect.height;
+        // A scrollable dialog clips the list even when the viewport has room.
+        const dialog = triggerEl.closest('[role="dialog"]')?.getBoundingClientRect();
+        const below = Math.min(window.innerHeight, dialog?.bottom ?? Infinity) - rect.bottom;
+        const above = rect.top - Math.max(0, dialog?.top ?? 0);
+        dropUp = below < maxListHeight && above > below;
+        listHeight = Math.max(0, Math.min(maxListHeight, (dropUp ? above : below) - 4));
     }
 
     function toggle() {
         if (disabled) return;
-        if (!open) {
-            measureTrigger();
-            pickPlacement();
-        }
+        if (!open) pickPlacement();
         open = !open;
     }
 
@@ -126,13 +122,12 @@
         close();
     }
 
-    onMount(() => {
-        measureTrigger();
-        const onResize = () => { measureTrigger(); pickPlacement(); };
-        window.addEventListener("resize", onResize);
+    $effect(() => {
+        if (!open) return;
+        window.addEventListener("resize", pickPlacement);
         window.addEventListener("scroll", pickPlacement, true);
         return () => {
-            window.removeEventListener("resize", onResize);
+            window.removeEventListener("resize", pickPlacement);
             window.removeEventListener("scroll", pickPlacement, true);
         };
     });
@@ -166,22 +161,24 @@
     </button>
 
     {#if open}
-        <ul class="rssh-select-list surface-raised" bind:this={listEl}>
-            {#each options as opt (opt.value)}
-                <li>
-                    <button
-                        type="button"
-                        class="rssh-select-option"
-                        class:active={opt.value === value}
-                        disabled={opt.disabled}
-                        aria-pressed={opt.value === value}
-                        onclick={() => select(opt)}
-                    >
-                        {opt.label}
-                    </button>
-                </li>
-            {/each}
-        </ul>
+        <div class="rssh-select-list surface-raised" bind:this={listEl} style:max-height="{triggerH + listHeight}px">
+            <ul>
+                {#each options as opt (opt.value)}
+                    <li>
+                        <button
+                            type="button"
+                            class="rssh-select-option"
+                            class:active={opt.value === value}
+                            disabled={opt.disabled}
+                            aria-pressed={opt.value === value}
+                            onclick={() => select(opt)}
+                        >
+                            {opt.label}
+                        </button>
+                    </li>
+                {/each}
+            </ul>
+        </div>
     {/if}
 </div>
 
@@ -283,12 +280,18 @@
         z-index: 1;
         margin: 0;
         padding: 4px;
-        list-style: none;
-        max-height: calc(var(--rssh-trigger-h, 38px) + 248px);
-        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
         background: var(--surface);
         border-radius: 6px;
         box-shadow: var(--raised-sm);
+    }
+    /* Only the options scroll. The trigger and divider stay in place. */
+    .rssh-select-list > ul {
+        min-height: 0;
+        list-style: none;
+        overflow-y: auto;
+        overscroll-behavior: contain;
     }
     :global(.rssh-select:not(.drop-up) .rssh-select-list) {
         top: 0;

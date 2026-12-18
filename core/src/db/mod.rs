@@ -5,6 +5,7 @@ pub mod ai_redact_rule;
 pub mod ai_skill;
 pub mod command_block_redact_rule;
 pub mod credential;
+pub(crate) mod discovery;
 pub mod forward;
 pub mod group;
 pub mod highlight;

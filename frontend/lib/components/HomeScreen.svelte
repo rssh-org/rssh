@@ -153,14 +153,12 @@
     loadStatic: async () => {
       const [
         loadedProfiles,
-        loadedCredentials,
         loadedForwards,
         loadedGroups,
         loadedSerial,
         loadedTelnet,
       ] = await Promise.all([
         app.loadProfiles(),
-        app.loadCredentials(),
         app.loadForwards(),
         app.loadGroups(),
         app.capabilities().serial ? app.loadSerialProfiles() : Promise.resolve([]),
@@ -168,7 +166,6 @@
       ]);
       return {
         loadedProfiles,
-        loadedCredentials,
         loadedForwards,
         loadedGroups,
         loadedSerial,
@@ -177,13 +174,18 @@
     },
     applyStatic: (loaded) => {
       profiles = loaded.loadedProfiles;
-      credentials = loaded.loadedCredentials;
       forwards = loaded.loadedForwards;
       groups = loaded.loadedGroups;
       serialProfiles = loaded.loadedSerial;
       telnetProfiles = loaded.loadedTelnet;
     },
     onError: (error) => toast.error(errMsg(error)),
+  });
+
+  const credentialRefresh = createHomeRefresh({
+    loadStatic: app.loadCredentials,
+    applyStatic: loaded => credentials = loaded,
+    onError: error => toast.error(errMsg(error)),
   });
 
   const discoveryRefresh = createHomeRefresh({
@@ -527,6 +529,15 @@
   });
 
   $effect(() => {
+    if (app.activeWorkspaceId() !== workspaceId || app.settingsActive()) return;
+    syncStatus.configurationRevision();
+    // Another window or the CLI can change an instance's credential between refreshes.
+    if (app.capabilities().cloudDiscovery) discovery.targets();
+    void credentialRefresh.refresh();
+    return () => credentialRefresh.cancel();
+  });
+
+  $effect(() => {
     if (!canDiscover || app.activeWorkspaceId() !== workspaceId || app.settingsActive()) return;
     syncStatus.configurationRevision();
     discovery.configurationRevision();
@@ -683,6 +694,14 @@
     </div>
     <div class="summary">
       <span>{summary}</span>
+      {#if sourceId}
+        {@const label = t("home.refresh_source", { source: sourceLabel })}
+        <button type="button" class="refresh-source" title={label} aria-label={label}
+          disabled={discovery.refreshing()} aria-busy={discovery.refreshing(sourceId)}
+          onclick={() => discovery.refresh(sourceId).catch(error => toast.error(errMsg(error)))}>
+          <AppIcon name="refresh" size={16} />
+        </button>
+      {/if}
       {#if allItems.length}
         <button class="fold-all" disabled={!!query} onclick={() => toggleFold()}>
           {t(visibleSections.length < sections.length ? "home.expand_all" : "home.collapse_all")}
@@ -833,7 +852,7 @@
     <p class="empty-state">{t("home.no_results")}</p>
   {:else if sourceId}
     {#if !sourceError}
-      <p class="empty-state">{t(discovery.refreshing() ? "dynamic_discovery.refreshing" : "home.empty_source")}</p>
+      <p class="empty-state">{t(discovery.refreshing(sourceId) ? "dynamic_discovery.refreshing" : "home.empty_source")}</p>
     {/if}
   {:else}
     <div class="empty-state">
@@ -870,7 +889,7 @@
   }
   .view-bar { column-gap: 15px; margin-bottom: 12px; }
   .source-picker { position: relative; min-width: 0; max-width: min(100%, 320px); margin-left: -6px; }
-  .source-picker button, .fold-all, .section-toggle {
+  .source-picker button, .summary button, .section-toggle {
     display: inline-flex; align-items: center; gap: 7px; max-width: 100%;
     background: transparent; border: none; cursor: pointer; font: inherit; color: var(--text-sub);
   }
@@ -899,8 +918,8 @@
   }
   .source-menu button:hover, .source-menu [aria-current="page"] { background: var(--accent-soft); color: var(--accent); }
   .source-menu [aria-current="page"] { font-weight: 600; }
-  .source-menu .add-source, .fold-all:hover, .section-toggle:hover:not(:disabled) { color: var(--accent); }
-  .source-picker button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .source-menu .add-source, .summary button:hover:enabled, .section-toggle:hover:not(:disabled) { color: var(--accent); }
+  .source-picker button:focus-visible, .summary button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .count {
     font-size: 12px; font-weight: 500; line-height: 1.5; padding: 0 6px; flex-shrink: 0;
     border-radius: 6px; background: var(--surface); color: var(--text-sub); font-variant-numeric: tabular-nums;
@@ -958,8 +977,13 @@
   }
   .summary { font-size: 12px; color: var(--text-sub); }
   .summary span { border-left: 1px solid var(--divider); padding-left: 15px; }
-  .fold-all { font-weight: 600; padding: 6px; }
+  .fold-all, .refresh-source { font-weight: 600; padding: 6px; }
   .fold-all:disabled { visibility: hidden; }
+  .refresh-source:disabled { cursor: default; opacity: 0.6; }
+  @media (prefers-reduced-motion: no-preference) {
+    .refresh-source[aria-busy="true"] :global(svg) { animation: refresh-spin 1s linear infinite; }
+  }
+  @keyframes refresh-spin { to { transform: rotate(-360deg); } }
   .source-error { color: var(--error); overflow-wrap: anywhere; }
   .segmented {
     display: inline-flex;
@@ -1077,6 +1101,7 @@
   @media (pointer: coarse) {
     /* Keep iOS from zooming the viewport when the search receives focus. */
     .home-search .search-input { font-size: 16px; }
-    .source-picker .source-trigger, .source-menu button, .section-toggle, .segmented button, .fold-all { min-height: 44px; }
+    .source-picker .source-trigger, .source-menu button, .section-toggle, .segmented button, .summary button { min-height: 44px; }
+    .refresh-source { min-width: 44px; justify-content: center; }
   }
 </style>

@@ -3,7 +3,8 @@
 use clap::Subcommand;
 use rssh_core::aws::auth::AwsAuth;
 use rssh_core::commands::discovery::{
-    read_dynamic_discovery_sources_from_db, update_dynamic_discovery_sources_secure,
+    read_dynamic_discovery_sources_from_db, set_aws_instance_connection,
+    update_dynamic_discovery_sources_secure,
 };
 use rssh_core::error::{AppError, AppResult};
 use rssh_core::models::{AwsSsmSshOptions, DynamicDiscoveryConfig, DynamicDiscoverySource};
@@ -14,8 +15,8 @@ use serde_json::json;
 use crate::ctx::CliCtx;
 
 #[derive(clap::Args)]
-pub struct SshDefaultArgs {
-    /// Connect instance cards using SSH over SSM with this saved credential ID
+pub struct SshArgs {
+    /// Connect using SSH over SSM with this saved credential ID
     #[arg(long)]
     ssh_credential: Option<String>,
     /// SSH tunnel document (defaults to AWS-StartSSHSession)
@@ -26,7 +27,7 @@ pub struct SshDefaultArgs {
     ssh_port: Option<u16>,
 }
 
-impl SshDefaultArgs {
+impl SshArgs {
     fn options(self) -> Option<AwsSsmSshOptions> {
         let credential_id = self.ssh_credential?;
         let document_name = self
@@ -54,8 +55,6 @@ pub enum AwsCmd {
         region: String,
         #[arg(long)]
         only_ssm_available: bool,
-        #[command(flatten)]
-        ssh: SshDefaultArgs,
     },
     /// Update a native AWS source by its ID
     Update {
@@ -68,11 +67,19 @@ pub enum AwsCmd {
         enabled: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
         only_ssm_available: Option<bool>,
-        /// Restore SSM Shell as the default for this source's instance cards
-        #[arg(long, conflicts_with = "ssh_credential")]
+    },
+    /// Set the connection method for one EC2 instance in this source
+    #[command(group(clap::ArgGroup::new("method")
+        .required(true)
+        .args(["ssm_shell", "ssh_credential"])))]
+    Connection {
+        source_id: String,
+        instance_id: String,
+        /// Connect using SSM Shell
+        #[arg(long, conflicts_with_all = ["ssh_document", "ssh_port"])]
         ssm_shell: bool,
         #[command(flatten)]
-        ssh: SshDefaultArgs,
+        ssh: SshArgs,
     },
     /// Remove a native AWS source and its encrypted login credentials
     Remove { id: String },
@@ -118,12 +125,7 @@ pub fn run(conn: &CliCtx, action: AwsCmd) -> AppResult<()> {
             name,
             region,
             only_ssm_available,
-            ssh,
         } => {
-            let ssh = ssh.options();
-            if let Some(options) = &ssh {
-                rssh_core::db::credential::get(&conn.db, &options.credential_id)?;
-            }
             let source = DynamicDiscoverySource {
                 id: uuid::Uuid::new_v4().to_string(),
                 name,
@@ -131,7 +133,6 @@ pub fn run(conn: &CliCtx, action: AwsCmd) -> AppResult<()> {
                 config: DynamicDiscoveryConfig::AwsNative {
                     region,
                     only_ssm_available,
-                    ssh,
                 },
             };
             update_dynamic_discovery_sources_secure(
@@ -151,8 +152,6 @@ pub fn run(conn: &CliCtx, action: AwsCmd) -> AppResult<()> {
             region,
             enabled,
             only_ssm_available,
-            ssm_shell,
-            ssh,
         } => {
             let output = update_dynamic_discovery_sources_secure(
                 &conn.db,
@@ -173,7 +172,6 @@ pub fn run(conn: &CliCtx, action: AwsCmd) -> AppResult<()> {
                     if let DynamicDiscoveryConfig::AwsNative {
                         region: current_region,
                         only_ssm_available: current_filter,
-                        ssh: current_ssh,
                     } = &mut source.config
                     {
                         if let Some(region) = region {
@@ -181,12 +179,6 @@ pub fn run(conn: &CliCtx, action: AwsCmd) -> AppResult<()> {
                         }
                         if let Some(filter) = only_ssm_available {
                             *current_filter = filter;
-                        }
-                        if let Some(options) = ssh.options() {
-                            rssh_core::db::credential::get(&conn.db, &options.credential_id)?;
-                            *current_ssh = Some(options);
-                        } else if ssm_shell {
-                            *current_ssh = None;
                         }
                     }
                     Ok(source.clone())
@@ -210,8 +202,25 @@ pub fn run(conn: &CliCtx, action: AwsCmd) -> AppResult<()> {
         _ => {}
     }
 
-    let sources = read_dynamic_discovery_sources_from_db(&conn.db)?;
     let auth = AwsAuth::new(conn.secret_store().clone(), conn.data_dir.clone())?;
+    if let AwsCmd::Connection {
+        source_id,
+        instance_id,
+        ssh,
+        ..
+    } = action
+    {
+        return set_aws_instance_connection(
+            &conn.db,
+            &auth,
+            &conn.data_dir,
+            &source_id,
+            &instance_id,
+            ssh.options(),
+        );
+    }
+
+    let sources = read_dynamic_discovery_sources_from_db(&conn.db)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -275,7 +284,7 @@ pub fn run(conn: &CliCtx, action: AwsCmd) -> AppResult<()> {
             }
             AwsCmd::Discover { id } => {
                 let source = find_source(&sources, &id)?;
-                print_json(&rssh_core::aws::discovery::discover(&auth, source).await?)
+                print_json(&rssh_core::aws::discovery::discover(&conn.db, &auth, source).await?)
             }
             _ => unreachable!("source operations handled before authentication"),
         }
@@ -288,22 +297,31 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn ssh_default_flags_follow_the_selected_document() {
+    fn connection_flags_apply_to_one_instance_and_follow_the_selected_document() {
         let parse = |args: &[&str]| {
             let cli = crate::Cli::try_parse_from(
-                ["rssh", "aws", "update", "source"]
+                ["rssh", "aws", "connection", "source", "i-0123456789abcdef0"]
                     .into_iter()
                     .chain(args.iter().copied()),
             )?;
             let Some(crate::Cmd::Aws {
-                action: AwsCmd::Update { ssh, ssm_shell, .. },
+                action:
+                    AwsCmd::Connection {
+                        source_id,
+                        instance_id,
+                        ssh,
+                        ..
+                    },
             }) = cli.command
             else {
                 unreachable!()
             };
-            Ok::<_, clap::Error>((ssh.options(), ssm_shell))
+            assert_eq!(source_id, "source");
+            assert_eq!(instance_id, "i-0123456789abcdef0");
+            Ok::<_, clap::Error>(ssh.options())
         };
-        let standard = parse(&["--ssh-credential", "key1"]).unwrap().0.unwrap();
+        let standard = parse(&["--ssh-credential", "key1"]).unwrap().unwrap();
+        assert_eq!(standard.credential_id, "key1");
         assert_eq!(standard.document_name, "AWS-StartSSHSession");
         assert_eq!(standard.port_number, Some(22));
         let custom = parse(&[
@@ -313,12 +331,37 @@ mod tests {
             "ssh-session-mgmt",
         ])
         .unwrap()
-        .0
         .unwrap();
         assert_eq!(custom.port_number, None);
-        assert_eq!(parse(&["--ssm-shell"]).unwrap(), (None, true));
+        let explicit = parse(&["--ssh-credential", "key1", "--ssh-port", "2222"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(explicit.port_number, Some(2222));
+        assert_eq!(parse(&["--ssm-shell"]).unwrap(), None);
+        assert!(parse(&[]).is_err());
         assert!(parse(&["--ssh-document", "ssh-session-mgmt"]).is_err());
+        assert!(parse(&["--ssm-shell", "--ssh-document", "ssh-session-mgmt"]).is_err());
+        assert!(parse(&["--ssm-shell", "--ssh-port", "22"]).is_err());
+        assert!(parse(&["--ssh-credential", "key1", "--ssh-port", "0"]).is_err());
         assert!(parse(&["--ssm-shell", "--ssh-credential", "key1"]).is_err());
+    }
+
+    #[test]
+    fn source_commands_reject_connection_flags() {
+        assert!(crate::Cli::try_parse_from([
+            "rssh",
+            "aws",
+            "add",
+            "source",
+            "--region",
+            "us-east-1",
+            "--ssh-credential",
+            "key1",
+        ])
+        .is_err());
+        assert!(
+            crate::Cli::try_parse_from(["rssh", "aws", "update", "source", "--ssm-shell"]).is_err()
+        );
     }
 
     #[test]
