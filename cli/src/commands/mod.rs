@@ -8,3 +8,4 @@ pub mod ls;
 pub mod mcp;
 pub mod open;
 pub mod rm;
+pub mod status;

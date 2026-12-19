@@ -980,6 +980,8 @@ pub struct VerifiedSshIdentity {
 pub struct SessionHandle {
     pub(crate) output: OutputTap,
     pub(crate) tunnel_cleanup: Option<crate::resource::CleanupHandle>,
+    /// A document-defined SSM port can be unknown even though known_hosts needs a port.
+    pub(crate) target_port: Option<u16>,
     tx: mpsc::UnboundedSender<SessionCmd>,
     ssh_handle: SshHandle,
     terminal_encoding: TerminalEncoding,
@@ -1139,7 +1141,11 @@ pub async fn connect(params: ConnectParams) -> AppResult<ConnectResult> {
 
 pub(crate) async fn connect_with_stream(
     params: ConnectParams,
-    tunnel: Option<(tokio::io::DuplexStream, crate::resource::CleanupHandle)>,
+    tunnel: Option<(
+        tokio::io::DuplexStream,
+        crate::resource::CleanupHandle,
+        Option<u16>,
+    )>,
 ) -> AppResult<ConnectResult> {
     // Both GUI and headless adapters send the init command after connect but
     // before lifecycle activation. Reject it here before opening any shell.
@@ -1184,8 +1190,8 @@ pub(crate) async fn connect_with_stream(
 
     let verified_key = Arc::new(StdMutex::new(None));
     let username = credential.username.clone();
-    let (mut handle, tunnel_cleanup) = match tunnel {
-        Some((stream, cleanup)) => {
+    let (mut handle, tunnel_cleanup, target_port) = match tunnel {
+        Some((stream, cleanup, port)) => {
             log(format!("SSH handshake over SSM with {} ...", profile.name));
             let mut dial = dial_ctx_for_profile(
                 &profile,
@@ -1197,7 +1203,7 @@ pub(crate) async fn connect_with_stream(
             dial.verified_key = Some(verified_key.clone());
             let (handle, _) =
                 ssh_connect_stream(dial, stream, profile.host.clone(), profile.port).await?;
-            (handle, Some(cleanup))
+            (handle, Some(cleanup), port)
         }
         None => {
             let (handle, _) = establish_via_chain(
@@ -1210,7 +1216,7 @@ pub(crate) async fn connect_with_stream(
                 Some(verified_key.clone()),
             )
             .await?;
-            (handle, None)
+            (handle, None, Some(profile.port))
         }
     };
 
@@ -1294,6 +1300,7 @@ pub(crate) async fn connect_with_stream(
         handle: SessionHandle {
             output,
             tunnel_cleanup,
+            target_port,
             tx,
             ssh_handle,
             terminal_encoding,

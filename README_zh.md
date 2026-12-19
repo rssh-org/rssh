@@ -142,6 +142,12 @@ macOS、Windows、Linux 和 Android 安装包从 [Releases](https://github.com/r
 安装：**Settings → Plugins → ⚙ → Install Plugin from Disk…**，选对应平台的 zip 后重启。
 打开底部 **RSSH** 工具窗口即可使用；标题栏的 ✕ 停止内置 server。
 
+### 查看运行中的会话
+
+运行 `rssh status` 只读查看一个桌面窗口或本地 headless／JetBrains 连接登记的会话。脚本和本地 Agent 可用 `rssh status --json`。无需开启 MCP。独立运行的系统 `ssh` 进程不在 RSSH 登记范围内。
+
+多个前端匹配时，从 `candidates` 取出对应 ID，执行 `rssh status --instance <instance_id> --owner <owner_id> --json`。查询失败时退出码非零。前端空闲时，`ssh`、`sftp`、`forwards` 均为空数组。每条转发规则都包含状态 `status`、请求端口 `requested_port` 和实际监听端口 `effective_port`，实际端口未知时为 `null`。
+
 ## 开发
 
 参见 [CONTRIBUTING.md](CONTRIBUTING.md)。

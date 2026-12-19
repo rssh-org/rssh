@@ -99,14 +99,27 @@ fn join_remote(dir: &str, name: &str) -> String {
 
 pub struct SftpHandle {
     sftp: russh_sftp::client::SftpSession,
-    /// 父 SSH 会话 id；None 表示这条 SFTP 走的是独立 TCP（`SftpHandle::connect`）。
-    /// SSH 关闭时会按这个字段反向找到所有 children 并清理。
-    parent_ssh_id: Option<String>,
+    source: SftpSource,
+}
+
+enum SftpSource {
+    SharedSsh(String),
+    Direct(String, u16),
 }
 
 impl SftpHandle {
     pub fn parent_ssh_id(&self) -> Option<&str> {
-        self.parent_ssh_id.as_deref()
+        match &self.source {
+            SftpSource::SharedSsh(id) => Some(id),
+            SftpSource::Direct(..) => None,
+        }
+    }
+
+    pub(crate) fn direct_target(&self) -> Option<(&str, u16)> {
+        match &self.source {
+            SftpSource::SharedSsh(_) => None,
+            SftpSource::Direct(host, port) => Some((host, *port)),
+        }
     }
 
     /// Open SFTP subsystem on an existing SSH connection.
@@ -137,7 +150,7 @@ impl SftpHandle {
 
         Ok(Self {
             sftp,
-            parent_ssh_id: Some(parent_ssh_id),
+            source: SftpSource::SharedSsh(parent_ssh_id),
         })
     }
 
@@ -156,7 +169,7 @@ impl SftpHandle {
             prompt_ctx: None,
             verified_key: None,
         };
-        let mut handle = client::ssh_connect(dial, host, port).await?;
+        let mut handle = client::ssh_connect(dial, host.clone(), port).await?;
 
         client::authenticate(&mut handle, credential, None).await?;
 
@@ -180,7 +193,7 @@ impl SftpHandle {
 
         Ok(Self {
             sftp,
-            parent_ssh_id: None,
+            source: SftpSource::Direct(host, port),
         })
     }
 
@@ -799,8 +812,31 @@ mod transfer_protocol_tests {
         russh_sftp::server::run(server, Denied(code)).await;
         SftpHandle {
             sftp: russh_sftp::client::SftpSession::new(client).await.unwrap(),
-            parent_ssh_id: None,
+            source: SftpSource::Direct("files.example".into(), 2222),
         }
+    }
+
+    #[tokio::test]
+    async fn session_status_identifies_a_standalone_sftp_connection_without_io() {
+        use crate::commands::lifecycle::{reserve_generated_resource, ReadySession};
+        use crate::state::{SessionKind, SessionOwner};
+        let (app, _) = crate::ssh::test_support::headless_host();
+        let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
+        let reservation =
+            reserve_generated_resource(app.state(), SessionKind::Sftp, owner.clone()).unwrap();
+        let id = reservation.id().to_owned();
+        let handle = denied(russh_sftp::protocol::StatusCode::PermissionDenied).await;
+        reservation
+            .activate(ReadySession::Sftp(Arc::new(handle)))
+            .unwrap();
+        let status = crate::commands::status::session_status(app.state(), &owner).unwrap();
+        assert_eq!(
+            json!(status.sftp),
+            json!([{
+                "sftp_id": id, "phase": "ready", "parent_ssh_id": null,
+                "host":"files.example", "port":2222
+            }])
+        );
     }
 
     #[tokio::test]

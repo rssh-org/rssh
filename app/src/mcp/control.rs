@@ -276,8 +276,9 @@ impl Control {
 }
 
 async fn serve_connection(control: Arc<Control>, mut stream: BoxStream) -> std::io::Result<()> {
-    let response = match mcp_control::read_json::<ControlRequest>(&mut stream, REQUEST_LIMIT).await
-    {
+    let request = mcp_control::read_json::<ControlRequest>(&mut stream, REQUEST_LIMIT).await;
+    let session_status = matches!(request, Ok(ControlRequest::SessionStatus { .. }));
+    let response = match request {
         Ok(request) => dispatch(&control, request)
             .await
             .unwrap_or_else(app_failure),
@@ -286,7 +287,18 @@ async fn serve_connection(control: Arc<Control>, mut stream: BoxStream) -> std::
             "Expected a bounded JSON MCP control request",
         ),
     };
-    mcp_control::write_json(&mut stream, &response, RESPONSE_LIMIT).await
+    match mcp_control::write_json(&mut stream, &response, RESPONSE_LIMIT).await {
+        // The frame limit is checked before any bytes are written. Never
+        // truncate a snapshot or make an oversized one look like a dead host.
+        Err(error) if session_status && error.kind() == std::io::ErrorKind::InvalidData => {
+            let error = failure(
+                "session_status_too_large",
+                "Session status exceeds the local IPC limit",
+            );
+            mcp_control::write_json(&mut stream, &error, RESPONSE_LIMIT).await
+        }
+        result => result,
+    }
 }
 
 async fn dispatch(control: &Control, request: ControlRequest) -> AppResult<Value> {
@@ -307,6 +319,18 @@ async fn dispatch(control: &Control, request: ControlRequest) -> AppResult<Value
             let target = control.target(&owner_id)?;
             let endpoint = control.start(target).await?;
             Ok(control.connection(&owner_id, endpoint))
+        }
+        ControlRequest::SessionStatus { owner_id } => {
+            let target = control.target(&owner_id)?;
+            let status =
+                rssh_core::commands::status::session_status(&control.state, &target.owner)?;
+            if !control.current(&target)? {
+                return Err(AppError::not_found("mcp_owner_unavailable", json!({})));
+            }
+            Ok(json!({
+                "instance_id":control.instance_id, "owner_id":owner_id,
+                "ssh":status.ssh, "sftp":status.sftp, "forwards":status.forwards,
+            }))
         }
         ControlRequest::Status { owner_id } => {
             let target = control.target(&owner_id)?;

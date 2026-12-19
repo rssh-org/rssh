@@ -40,6 +40,17 @@ struct Cli {
 enum Cmd {
     /// Print the CLI version
     Version,
+    /// Show SSH, SFTP and port forwards in one running RSSH frontend
+    #[command(
+        after_help = "Read-only. MCP can stay off. Separate system ssh processes are not registered with RSSH."
+    )]
+    Status {
+        #[command(flatten)]
+        selection: commands::mcp::Selection,
+        /// Print a single JSON object, including on failure
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage native AWS discovery sources and browser sign-in (no AWS CLI)
     Aws {
         #[command(subcommand)]
@@ -246,14 +257,36 @@ fn main() {
         .complete();
 
     let cli = Cli::try_parse().unwrap_or_else(|error| {
-        if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("mcp"))
-            && error.use_stderr()
-        {
-            println!("{}", serde_json::json!({"error": {"code": "invalid_arguments", "message": error.to_string()}}));
+        if !error.use_stderr() {
+            error.exit();
+        }
+        let mut args = std::env::args_os().skip(1);
+        let message = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+            Some("mcp") => error.to_string(),
+            Some("status") => {
+                // clap includes the rejected value, which may contain credentials.
+                let hint = "Invalid status arguments. See 'rssh status --help'.";
+                if !args.any(|arg| arg == "--json") {
+                    eprintln!("error: {hint}");
+                    std::process::exit(2);
+                }
+                hint.to_owned()
+            }
+            _ => error.exit(),
+        };
+        println!(
+            "{}",
+            serde_json::json!({"error": {"code": "invalid_arguments", "message": message}})
+        );
+        std::process::exit(1);
+    });
+
+    if let Some(Cmd::Status { selection, json }) = cli.command.as_ref() {
+        if !commands::status::run(selection, *json) {
             std::process::exit(1);
         }
-        error.exit();
-    });
+        return;
+    }
 
     if let Some(Cmd::Mcp { action }) = cli.command.as_ref() {
         let (output, success) = commands::mcp::run(action);
@@ -326,7 +359,9 @@ fn main() {
             GroupCmd::Rm { name } => commands::group::cmd_rm_group(&conn, &name),
         },
         Some(Cmd::Config { action }) => commands::config::cmd_config(&conn, action),
-        Some(Cmd::Mcp { .. }) => unreachable!("handled before database initialization"),
+        Some(Cmd::Mcp { .. } | Cmd::Status { .. }) => {
+            unreachable!("handled before database initialization")
+        }
         Some(Cmd::Completions { .. }) => unreachable!("handled before database initialization"),
     };
 
