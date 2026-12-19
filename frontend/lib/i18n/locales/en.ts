@@ -1187,7 +1187,7 @@ const en = {
   "error.group_color_invalid": "Group color must be a six-digit hex value such as #4A6CF7",
   "error.group_delete_sync_filter_conflict": "This group and Ungrouped have different sync selections. Match them in Sync settings or move the group's connections before deleting it.",
   "error.import_parse_failed": "Import parse failed at {field}[{index}]: {err}",
-  "error.ssh_interactive_requires_terminal": "The SSH server requires keyboard-interactive authentication, but this connection has no terminal.",
+  "error.ssh_interactive_requires_terminal": "Keyboard-interactive authentication requires a terminal. This connection has none.",
   "error.ssh_prompt_already_pending": "Another {channel} prompt is already pending on tab {tab_id}",
   "error.github_api_error": "GitHub API error: {msg}",
   "error.webdav_url_missing": "WebDAV URL not configured",

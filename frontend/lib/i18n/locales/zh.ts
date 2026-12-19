@@ -1190,7 +1190,7 @@ const zh: Messages = {
   "error.group_color_invalid": "分组颜色必须是 #4A6CF7 这样的六位十六进制值",
   "error.group_delete_sync_filter_conflict": "该分组与“未分组”的同步选择不同。请先在同步设置中对齐两者的选择，或先移动组内连接，再删除分组。",
   "error.import_parse_failed": "导入解析失败 {field}[{index}]：{err}",
-  "error.ssh_interactive_requires_terminal": "SSH 服务器要求键盘交互认证，但当前连接没有可用的终端。",
+  "error.ssh_interactive_requires_terminal": "键盘交互认证需要终端，当前连接无法接收输入。",
   "error.ssh_prompt_already_pending": "Tab {tab_id} 已有未完成的 {channel} 提示",
   "error.github_api_error": "GitHub API 错误：{msg}",
   "error.webdav_url_missing": "未配置 WebDAV URL",

@@ -282,13 +282,18 @@ async fn malformed_encrypted_block_is_not_mistaken_for_an_incorrect_passphrase()
 }
 
 struct MfaServer {
-    next: MethodKind,
+    next: MethodSet,
+    first_accepted: bool,
 }
 
 impl MfaServer {
-    fn first_factor(&self, accepted: bool) -> server::Auth {
+    fn factor(&mut self, accepted: bool) -> server::Auth {
+        if accepted && (self.next.is_empty() || self.first_accepted) {
+            return server::Auth::Accept;
+        }
+        self.first_accepted = accepted;
         server::Auth::Reject {
-            proceed_with_methods: Some(MethodSet::from(&[self.next][..])),
+            proceed_with_methods: Some(self.next.clone()),
             partial_success: accepted,
         }
     }
@@ -298,7 +303,7 @@ impl server::Handler for MfaServer {
     type Error = russh_server::Error;
 
     async fn auth_password(&mut self, user: &str, pw: &str) -> Result<server::Auth, Self::Error> {
-        Ok(self.first_factor(user == "alice" && pw == "test password"))
+        Ok(self.factor(user == "alice" && pw == "test password"))
     }
 
     async fn auth_publickey(
@@ -306,7 +311,9 @@ impl server::Handler for MfaServer {
         user: &str,
         key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
-        Ok(self.first_factor(user == "alice" && key.public_key == test_key().public_key()))
+        let valid = key.public_key == test_key().public_key()
+            || key.public_key == second_key().public_key();
+        Ok(self.factor(user == "alice" && valid))
     }
 
     async fn auth_keyboard_interactive(
@@ -315,7 +322,11 @@ impl server::Handler for MfaServer {
         _: &str,
         response: Option<server::Response<'_>>,
     ) -> Result<server::Auth, Self::Error> {
-        assert_eq!(user, "alice");
+        // An unexpected request must be distinguishable from an ordinary rejection.
+        let offered = self.first_accepted && self.next.contains(&MethodKind::KeyboardInteractive);
+        if user != "interactive" && !(user == "alice" && offered) {
+            return Err(russh_server::Error::Inconsistent);
+        }
         let Some(mut answers) = response else {
             return Ok(server::Auth::Partial {
                 name: "Login".into(),
@@ -338,7 +349,11 @@ impl server::Handler for MfaServer {
     }
 }
 
-pub(super) async fn mfa_client(next: MethodKind) -> russh::client::Handle<SshHandler> {
+pub(super) fn second_key() -> PrivateKey {
+    Ed25519Keypair::from_seed(&[8; 32]).into()
+}
+
+pub(super) async fn mfa_client(next: &[MethodKind]) -> russh::client::Handle<SshHandler> {
     let dir = tempfile::tempdir().unwrap();
     let known_hosts_path = dir.path().join("known_hosts");
     let key: PrivateKey = Ed25519Keypair::from_seed(&[22; 32]).into();
@@ -350,13 +365,17 @@ pub(super) async fn mfa_client(next: MethodKind) -> russh::client::Handle<SshHan
     )
     .unwrap();
     let (client, sshd) = tokio::io::duplex(65_536);
+    let handler = MfaServer {
+        next: MethodSet::from(next),
+        first_accepted: false,
+    };
     tokio::spawn(async move {
         let config = server::Config {
             keys: vec![key],
             auth_rejection_time: Duration::ZERO,
             ..Default::default()
         };
-        let running = server::run_stream(Arc::new(config), sshd, MfaServer { next })
+        let running = server::run_stream(Arc::new(config), sshd, handler)
             .await
             .unwrap();
         let _ = running.await;
@@ -402,7 +421,7 @@ enum OtpReply {
 
 async fn terminal_login(
     credential: Credential,
-    next: MethodKind,
+    next: &[MethodKind],
     reply: Option<OtpReply>,
 ) -> AppResult<()> {
     let mut client = mfa_client(next).await;
@@ -464,8 +483,16 @@ async fn terminal_login(
 }
 
 #[tokio::test]
+async fn single_factor_logins_succeed_without_a_prompt() {
+    for credential in [key_credential(), password_credential()] {
+        terminal_login(credential, &[], None).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn key_password_and_explicit_interactive_support_multiple_rounds() {
     let interactive = Credential {
+        username: "interactive".into(),
         credential_type: CredentialType::Interactive,
         secret: None,
         ..password_credential()
@@ -473,7 +500,7 @@ async fn key_password_and_explicit_interactive_support_multiple_rounds() {
     for credential in [key_credential(), password_credential(), interactive] {
         terminal_login(
             credential,
-            MethodKind::KeyboardInteractive,
+            &[MethodKind::KeyboardInteractive],
             Some(OtpReply::Code("123456")),
         )
         .await
@@ -492,14 +519,14 @@ async fn rejection_or_missing_keyboard_interactive_does_not_start_a_challenge() 
         (wrong_key, MethodKind::KeyboardInteractive),
         (key_credential(), MethodKind::Password),
     ] {
-        let err = terminal_login(credential, next, None).await.unwrap_err();
+        let err = terminal_login(credential, &[next], None).await.unwrap_err();
         assert_eq!(err.code(), "ssh_auth_rejected");
     }
 }
 
 #[tokio::test]
 async fn partial_success_without_a_terminal_fails_immediately() {
-    let mut client = mfa_client(MethodKind::KeyboardInteractive).await;
+    let mut client = mfa_client(&[MethodKind::KeyboardInteractive]).await;
     let err = tokio::time::timeout(TIMEOUT, authenticate(&mut client, key_credential(), None))
         .await
         .unwrap()
@@ -517,7 +544,7 @@ async fn otp_rejection_cancellation_and_timeout_end_the_attempt() {
         assert_eq!(
             terminal_login(
                 password_credential(),
-                MethodKind::KeyboardInteractive,
+                &[MethodKind::KeyboardInteractive],
                 Some(reply)
             )
             .await

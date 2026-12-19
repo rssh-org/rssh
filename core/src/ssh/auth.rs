@@ -38,18 +38,21 @@ fn require_terminal(ctx: Option<&AuthCtx>) -> AppResult<&AuthCtx> {
     ctx.ok_or_else(|| AppError::ssh("ssh_interactive_requires_terminal", json!({})))
 }
 
-// Keep trying identities for ordinary rejection and publickey,publickey.
-// A keyboard-interactive challenge must run outside both fallback loops.
-fn try_next_key(result: &AuthResult) -> bool {
+// A server may offer both a second public key and an interactive challenge.
+// Background connections can still use the key even without a terminal.
+fn try_next_key(result: &AuthResult, has_terminal: bool) -> bool {
     match result {
         AuthResult::Success => false,
         AuthResult::Failure {
-            partial_success,
-            remaining_methods,
+            partial_success: false,
+            ..
+        } => true,
+        AuthResult::Failure {
+            remaining_methods, ..
         } => {
-            !partial_success
-                || (remaining_methods.contains(&MethodKind::PublicKey)
-                    && !remaining_methods.contains(&MethodKind::KeyboardInteractive))
+            let can_prompt =
+                has_terminal && remaining_methods.contains(&MethodKind::KeyboardInteractive);
+            !can_prompt && remaining_methods.contains(&MethodKind::PublicKey)
         }
     }
 }
@@ -307,7 +310,7 @@ pub async fn authenticate_with_agent_or_default_keys(
     username: String,
     ctx: Option<&AuthCtx>,
 ) -> AppResult<()> {
-    let agent_err = match try_agent(handle, &username).await {
+    let agent_err = match try_agent(handle, &username, ctx.is_some()).await {
         Ok(result) => return finish_auth(handle, username, result, ctx).await,
         Err(e) => e,
     };
@@ -325,45 +328,48 @@ pub async fn authenticate_with_agent(
     handle: &mut client::Handle<SshHandler>,
     username: String,
 ) -> AppResult<()> {
-    let result = try_agent(handle, &username).await?;
+    let result = try_agent(handle, &username, false).await?;
     finish_auth(handle, username, result, None).await
 }
 
 async fn try_agent(
     handle: &mut client::Handle<SshHandler>,
     username: &str,
+    has_terminal: bool,
 ) -> AppResult<AuthResult> {
     use russh::keys::agent::client::AgentClient;
     #[cfg(unix)]
-    {
-        let agent = AgentClient::connect_env().await.map_err(|e| {
+    let agent = AgentClient::connect_env()
+        .await
+        .map_err(|e| {
             AppError::ssh(
                 "ssh_agent_unix_connect_failed",
                 json!({ "err": e.to_string() }),
             )
-        })?;
-        try_agent_identities(handle, username, agent.dynamic()).await
-    }
+        })?
+        .dynamic();
     #[cfg(windows)]
-    {
+    let agent = {
         // 优先 OpenSSH for Windows 命名管道；不通时再退到 Pageant。
-        // 两个 connect 都返回 Result —— 前面少了一次解包，导致 .dynamic() 在
-        // Result 上找不到，windows 这边编译就挂。
         let pipe = r"\\.\pipe\openssh-ssh-agent";
-        if let Ok(agent) = AgentClient::connect_named_pipe(pipe).await {
-            return try_agent_identities(handle, username, agent.dynamic()).await;
+        match AgentClient::connect_named_pipe(pipe).await {
+            Ok(agent) => agent.dynamic(),
+            Err(_) => AgentClient::connect_pageant()
+                .await
+                .map_err(|e| {
+                    AppError::ssh("ssh_agent_pageant_failed", json!({ "err": e.to_string() }))
+                })?
+                .dynamic(),
         }
-        let agent = AgentClient::connect_pageant().await.map_err(|e| {
-            AppError::ssh("ssh_agent_pageant_failed", json!({ "err": e.to_string() }))
-        })?;
-        try_agent_identities(handle, username, agent.dynamic()).await
-    }
+    };
+    try_agent_identities(handle, username, agent, has_terminal).await
 }
 
 async fn try_agent_identities<S>(
     handle: &mut client::Handle<SshHandler>,
     username: &str,
     mut agent: russh::keys::agent::client::AgentClient<S>,
+    has_terminal: bool,
 ) -> AppResult<AuthResult>
 where
     S: russh::keys::agent::client::AgentStream + Send + Unpin + 'static,
@@ -406,7 +412,7 @@ where
             }
         };
         match result {
-            Ok(r) if try_next_key(&r) => continue,
+            Ok(r) if try_next_key(&r, has_terminal) => continue,
             Ok(r) => return Ok(r),
             Err(e) => log::warn!("agent identity sign failed: {e}"),
         }
@@ -460,7 +466,6 @@ pub async fn authenticate_with_default_keys(
         let prompt_label = format!("Enter passphrase for {}: ", path.display());
         let key = match decode_key_with_prompt(&pem, Some(&cache_key), &prompt_label, ctx).await {
             Ok(k) => k,
-            Err(e) if e.code() == "ssh_user_cancelled_passphrase" => return Err(e),
             Err(e) => {
                 last_path = Some(path.display().to_string());
                 last_code = Some(e.code());
@@ -469,7 +474,7 @@ pub async fn authenticate_with_default_keys(
         };
 
         let code = match authenticate_private_key(handle, &username, key).await {
-            Ok(result) if try_next_key(&result) => "ssh_auth_rejected",
+            Ok(result) if try_next_key(&result, ctx.is_some()) => "ssh_auth_rejected",
             Ok(result) => return finish_auth(handle, username, result, ctx).await,
             Err(e) => e.code(),
         };
@@ -626,31 +631,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_stops_selecting_keys_for_a_keyboard_challenge() {
-        use crate::ssh::auth_tests::{mfa_client, test_key};
+    async fn agent_uses_a_second_key_unless_it_can_prompt_for_otp() {
+        use crate::ssh::auth_tests::{mfa_client, second_key, test_key};
         use russh::keys::agent::{client::AgentClient, server};
-        use russh_server::MethodKind;
+        use russh_server::MethodKind::{KeyboardInteractive, PublicKey};
 
-        for next in [MethodKind::PublicKey, MethodKind::KeyboardInteractive] {
+        let both = &[PublicKey, KeyboardInteractive][..];
+        for (next, has_terminal, expect_success) in [
+            (&[PublicKey][..], true, true),
+            (both, false, true),
+            (both, true, false),
+            (&[KeyboardInteractive], false, false),
+        ] {
             let (stream, socket) = tokio::io::duplex(65_536);
             server::serve(futures_util::stream::iter([Ok(socket)]), ())
                 .await
                 .unwrap();
             let mut agent = AgentClient::connect(stream);
             agent.add_identity(&test_key(), &[]).await.unwrap();
+            agent.add_identity(&second_key(), &[]).await.unwrap();
             let mut client = mfa_client(next).await;
-            let result = try_agent_identities(&mut client, "alice", agent).await;
-            if next == MethodKind::PublicKey {
-                assert_eq!(result.unwrap_err().code(), "ssh_agent_all_rejected");
-            } else {
-                assert!(matches!(
-                    result.unwrap(),
-                    AuthResult::Failure {
-                        partial_success: true,
-                        ..
-                    }
-                ));
-            }
+            let result = try_agent_identities(&mut client, "alice", agent, has_terminal)
+                .await
+                .unwrap();
+            assert_eq!(result.success(), expect_success, "{next:?}: {result:?}");
         }
     }
 
