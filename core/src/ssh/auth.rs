@@ -1,8 +1,7 @@
 //! 认证 — password / private-key / agent / kbd-interactive 各路径。
 //!
-//! 顶层 `authenticate` 按 `Credential.credential_type` 分发；遇加密私钥时
-//! 通过 `AuthCtx`（来自 `prompt.rs`）向终端 tab 索取 passphrase。无 ctx
-//! 的场景（SFTP / forward 后台连接）则对加密私钥直接报错。
+//! 顶层 `authenticate` 按 `Credential.credential_type` 分发。加密私钥的
+//! passphrase 和首因子通过后的键盘交互都走终端的 `AuthCtx`。
 //!
 //! 默认密钥 fallback 模仿 `ssh -G` 的优先级：id_rsa → id_ecdsa → ecdsa_sk
 //! → ed25519 → ed25519_sk。RSA 签名算法选择走 RFC 8308 server-sig-algs，
@@ -10,10 +9,12 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use russh::client;
+use russh::client::{self, AuthResult};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg};
+use russh::MethodKind;
 use serde_json::json;
 
 use crate::error::{locked, AppError, AppResult};
@@ -23,12 +24,58 @@ use super::client::SshHandler;
 use super::prompt::{prompt_passphrase, AuthCtx};
 
 const MAX_PASSPHRASE_RETRIES: usize = 3;
+const SECOND_FACTOR_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub(crate) fn check_auth_result(result: client::AuthResult) -> AppResult<()> {
+pub(crate) fn check_auth_result(result: AuthResult) -> AppResult<()> {
     if result.success() {
         Ok(())
     } else {
         Err(AppError::ssh("ssh_auth_rejected", json!({})))
+    }
+}
+
+fn require_terminal(ctx: Option<&AuthCtx>) -> AppResult<&AuthCtx> {
+    ctx.ok_or_else(|| AppError::ssh("ssh_interactive_requires_terminal", json!({})))
+}
+
+// Keep trying identities for ordinary rejection and publickey,publickey.
+// A keyboard-interactive challenge must run outside both fallback loops.
+fn try_next_key(result: &AuthResult) -> bool {
+    match result {
+        AuthResult::Success => false,
+        AuthResult::Failure {
+            partial_success,
+            remaining_methods,
+        } => {
+            !partial_success
+                || (remaining_methods.contains(&MethodKind::PublicKey)
+                    && !remaining_methods.contains(&MethodKind::KeyboardInteractive))
+        }
+    }
+}
+
+async fn finish_auth(
+    handle: &mut client::Handle<SshHandler>,
+    username: String,
+    result: AuthResult,
+    ctx: Option<&AuthCtx>,
+) -> AppResult<()> {
+    match result {
+        AuthResult::Failure {
+            partial_success: true,
+            remaining_methods,
+        } if remaining_methods.contains(&MethodKind::KeyboardInteractive) => {
+            let challenge = authenticate_interactive(handle, username, require_terminal(ctx)?);
+            tokio::time::timeout(SECOND_FACTOR_TIMEOUT, challenge)
+                .await
+                .map_err(|_| {
+                    AppError::ssh(
+                        "ssh_kbi_timeout",
+                        json!({ "secs": SECOND_FACTOR_TIMEOUT.as_secs() }),
+                    )
+                })?
+        }
+        other => check_auth_result(other),
     }
 }
 
@@ -144,8 +191,7 @@ pub(crate) async fn decode_key_with_prompt(
 /// hash, falling back to the base `ssh-rsa` type only when the extension is
 /// absent.
 ///
-/// `ctx` 提供终端反馈通道：加密私钥会在终端内提示输入 passphrase；
-/// 为 `None` 时（forward / SFTP 等子模块）加密私钥直接报错。
+/// 独立 SFTP / forward 没有终端，遇到交互认证时立即报错。
 pub async fn authenticate(
     handle: &mut client::Handle<SshHandler>,
     credential: Credential,
@@ -155,12 +201,12 @@ pub async fn authenticate(
         CredentialType::Password => {
             let pw = credential.secret.unwrap_or_default();
             let result = handle
-                .authenticate_password(credential.username, pw)
+                .authenticate_password(credential.username.as_str(), pw)
                 .await
                 .map_err(|e| {
                     AppError::ssh("ssh_password_auth_failed", json!({ "err": e.to_string() }))
                 })?;
-            check_auth_result(result)
+            finish_auth(handle, credential.username, result, ctx).await
         }
         CredentialType::Key => {
             let pem = credential
@@ -179,7 +225,8 @@ pub async fn authenticate(
                 }
             );
             let key = decode_key_with_prompt(pem, Some(&cache_key), &prompt_label, ctx).await?;
-            authenticate_private_key(handle, credential.username, key).await
+            let result = authenticate_private_key(handle, &credential.username, key).await?;
+            finish_auth(handle, credential.username, result, ctx).await
         }
         CredentialType::Agent => {
             authenticate_with_agent_or_default_keys(handle, credential.username, ctx).await
@@ -192,11 +239,7 @@ pub async fn authenticate(
             check_auth_result(result)
         }
         CredentialType::Interactive => {
-            // Background paths (forward / standalone SFTP) have no terminal
-            // context and must fail instead of parking on an unreachable prompt.
-            let ctx =
-                ctx.ok_or_else(|| AppError::ssh("ssh_interactive_requires_terminal", json!({})))?;
-            authenticate_interactive(handle, credential.username, ctx).await
+            authenticate_interactive(handle, credential.username, require_terminal(ctx)?).await
         }
     }
 }
@@ -233,13 +276,13 @@ fn publickey_signature_label(key: &PrivateKey, rsa_hash: Option<HashAlg>) -> Str
 
 async fn authenticate_private_key(
     handle: &mut client::Handle<SshHandler>,
-    username: String,
+    username: &str,
     key: PrivateKey,
-) -> AppResult<()> {
+) -> AppResult<AuthResult> {
     let alg = pick_rsa_hash(handle, &key).await?;
     let label = publickey_signature_label(&key, alg);
     let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), alg);
-    let result = handle
+    handle
         .authenticate_publickey(username, key_with_alg)
         .await
         .map_err(|e| {
@@ -247,8 +290,7 @@ async fn authenticate_private_key(
                 "ssh_pubkey_auth_failed",
                 json!({ "label": &label, "err": e.to_string() }),
             )
-        })?;
-    check_auth_result(result)
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -265,8 +307,8 @@ pub async fn authenticate_with_agent_or_default_keys(
     username: String,
     ctx: Option<&AuthCtx>,
 ) -> AppResult<()> {
-    let agent_err = match authenticate_with_agent(handle, username.clone()).await {
-        Ok(()) => return Ok(()),
+    let agent_err = match try_agent(handle, &username).await {
+        Ok(result) => return finish_auth(handle, username, result, ctx).await,
         Err(e) => e,
     };
     match authenticate_with_default_keys(handle, username, ctx).await {
@@ -283,6 +325,14 @@ pub async fn authenticate_with_agent(
     handle: &mut client::Handle<SshHandler>,
     username: String,
 ) -> AppResult<()> {
+    let result = try_agent(handle, &username).await?;
+    finish_auth(handle, username, result, None).await
+}
+
+async fn try_agent(
+    handle: &mut client::Handle<SshHandler>,
+    username: &str,
+) -> AppResult<AuthResult> {
     use russh::keys::agent::client::AgentClient;
     #[cfg(unix)]
     {
@@ -312,9 +362,9 @@ pub async fn authenticate_with_agent(
 
 async fn try_agent_identities<S>(
     handle: &mut client::Handle<SshHandler>,
-    username: String,
+    username: &str,
     mut agent: russh::keys::agent::client::AgentClient<S>,
-) -> AppResult<()>
+) -> AppResult<AuthResult>
 where
     S: russh::keys::agent::client::AgentStream + Send + Unpin + 'static,
 {
@@ -346,23 +396,18 @@ where
         let result = match identity {
             AgentIdentity::PublicKey { key, .. } => {
                 handle
-                    .authenticate_publickey_with(username.clone(), key, hash_alg, &mut agent)
+                    .authenticate_publickey_with(username, key, hash_alg, &mut agent)
                     .await
             }
             AgentIdentity::Certificate { certificate, .. } => {
                 handle
-                    .authenticate_certificate_with(
-                        username.clone(),
-                        certificate,
-                        hash_alg,
-                        &mut agent,
-                    )
+                    .authenticate_certificate_with(username, certificate, hash_alg, &mut agent)
                     .await
             }
         };
         match result {
-            Ok(r) if r.success() => return Ok(()),
-            Ok(_) => continue,
+            Ok(r) if try_next_key(&r) => continue,
+            Ok(r) => return Ok(r),
             Err(e) => log::warn!("agent identity sign failed: {e}"),
         }
     }
@@ -415,6 +460,7 @@ pub async fn authenticate_with_default_keys(
         let prompt_label = format!("Enter passphrase for {}: ", path.display());
         let key = match decode_key_with_prompt(&pem, Some(&cache_key), &prompt_label, ctx).await {
             Ok(k) => k,
+            Err(e) if e.code() == "ssh_user_cancelled_passphrase" => return Err(e),
             Err(e) => {
                 last_path = Some(path.display().to_string());
                 last_code = Some(e.code());
@@ -422,13 +468,13 @@ pub async fn authenticate_with_default_keys(
             }
         };
 
-        match authenticate_private_key(handle, username.clone(), key).await {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_path = Some(path.display().to_string());
-                last_code = Some(e.code());
-            }
-        }
+        let code = match authenticate_private_key(handle, &username, key).await {
+            Ok(result) if try_next_key(&result) => "ssh_auth_rejected",
+            Ok(result) => return finish_auth(handle, username, result, ctx).await,
+            Err(e) => e.code(),
+        };
+        last_code = Some(code);
+        last_path = Some(cache_key);
     }
 
     if found == 0 {
@@ -577,6 +623,35 @@ mod tests {
         };
         let err = check_auth_result(result).unwrap_err();
         assert_eq!(err.code(), "ssh_auth_rejected");
+    }
+
+    #[tokio::test]
+    async fn agent_stops_selecting_keys_for_a_keyboard_challenge() {
+        use crate::ssh::auth_tests::{mfa_client, test_key};
+        use russh::keys::agent::{client::AgentClient, server};
+        use russh_server::MethodKind;
+
+        for next in [MethodKind::PublicKey, MethodKind::KeyboardInteractive] {
+            let (stream, socket) = tokio::io::duplex(65_536);
+            server::serve(futures_util::stream::iter([Ok(socket)]), ())
+                .await
+                .unwrap();
+            let mut agent = AgentClient::connect(stream);
+            agent.add_identity(&test_key(), &[]).await.unwrap();
+            let mut client = mfa_client(next).await;
+            let result = try_agent_identities(&mut client, "alice", agent).await;
+            if next == MethodKind::PublicKey {
+                assert_eq!(result.unwrap_err().code(), "ssh_agent_all_rejected");
+            } else {
+                assert!(matches!(
+                    result.unwrap(),
+                    AuthResult::Failure {
+                        partial_success: true,
+                        ..
+                    }
+                ));
+            }
+        }
     }
 
     // ── default_identity_paths ─────────────────────────────────────
