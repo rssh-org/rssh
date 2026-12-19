@@ -511,6 +511,18 @@ async fn ssh_port_authenticates_with_key_and_exchanges_shell_data() {
         })
         .await
         .unwrap();
+        let status = crate::commands::status::session_status(state, &owner).unwrap();
+        assert_eq!(
+            json!(status.ssh),
+            json!([{
+                "session_id": id, "phase": "ready", "host": host, "port": port,
+                "connected": true, "profile_id": target,
+            }])
+        );
+        let (child, _) = lifecycle::reserve_sftp_child(state, &id, &owner).unwrap();
+        let status = crate::commands::status::session_status(state, &owner).unwrap();
+        assert_eq!(status.sftp[0].parent_ssh_id.as_ref(), Some(&id));
+        drop(child);
         session::ssh_write(&owner, state, id.clone(), b"exit\n".to_vec())
             .await
             .unwrap();

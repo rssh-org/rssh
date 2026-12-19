@@ -1,4 +1,4 @@
-//! Machine-readable bootstrap for the MCP service owned by a running frontend.
+//! Local control of a running frontend and its optional MCP service.
 
 use clap::{Args, Subcommand};
 use rssh_core::error::AppError;
@@ -295,6 +295,76 @@ async fn execute(action: &McpCmd, instances: &[Instance]) -> Result<Value, Failu
 }
 
 pub fn run(action: &McpCmd) -> (Value, bool) {
+    let (mut output, success, warnings) =
+        run_control(async |instances| execute(action, instances).await);
+    if !warnings.is_empty() {
+        output["warnings"] = json!(warnings);
+    }
+    (output, success)
+}
+
+async fn session_status(selection: &Selection, instances: &[Instance]) -> Result<Value, Failure> {
+    use rssh_core::commands::status::SessionStatus;
+    let (instance, target) = select(instances, selection).map_err(|mut error| {
+        if error.code == "mcp_target_not_found" {
+            error.message = "No matching RSSH frontend. Open a desktop window or connect a local headless/JetBrains frontend.".into();
+        }
+        // Window titles can contain terminal text. Only show selection IDs.
+        for candidate in &mut error.candidates {
+            if let Some(fields) = candidate.as_object_mut() {
+                fields.remove("label");
+            }
+        }
+        error
+    })?;
+    let command = ControlRequest::SessionStatus {
+        owner_id: target.owner_id.clone(),
+    };
+    let value = request(&instance.descriptor, &command)
+        .await
+        .map_err(|mut error| {
+            error.message = match error.code.as_str() {
+                "invalid_request" => "Update the selected RSSH host to support session status.",
+                "mcp_owner_unavailable" => "The selected RSSH frontend closed.",
+                "session_status_too_large" => "Session status exceeds the local IPC limit.",
+                _ => "Failed to read RSSH session status.",
+            }
+            .into();
+            error
+        })?;
+    let invalid = || {
+        Failure::new(
+            "mcp_control_response",
+            "Invalid RSSH session status response",
+        )
+    };
+    if value["instance_id"] != instance.descriptor.instance_id
+        || value["owner_id"] != target.owner_id
+    {
+        return Err(invalid());
+    }
+    // Never echo a raw IPC response: other control methods may carry credentials.
+    let status: SessionStatus = serde_json::from_value(value).map_err(|_| invalid())?;
+    let mut result = json!(status);
+    result["instance_id"] = json!(instance.descriptor.instance_id);
+    result["owner_id"] = json!(target.owner_id);
+    result["host"] = json!(instance.descriptor.host);
+    Ok(result)
+}
+
+pub fn run_status(selection: &Selection) -> (Value, bool) {
+    let (mut output, success, warnings) =
+        run_control(async |instances| session_status(selection, instances).await);
+    // Discovery warnings may contain stale filenames or raw peer diagnostics.
+    if !warnings.is_empty() {
+        output["ignored_instances"] = json!(warnings.len());
+    }
+    (output, success)
+}
+
+fn run_control(
+    action: impl AsyncFnOnce(&[Instance]) -> Result<Value, Failure>,
+) -> (Value, bool, Vec<Value>) {
     let mut warnings = Vec::new();
     let result = (|| -> Result<Value, Failure> {
         let data_dir = rssh_core::db::data_dir()?;
@@ -307,17 +377,13 @@ pub fn run(action: &McpCmd) -> (Value, bool) {
         runtime.block_on(async {
             let (instances, ignored) = discover(scan.descriptors).await?;
             warnings.extend(ignored);
-            execute(action, &instances).await
+            action(&instances).await
         })
     })();
-    let (mut output, success) = match result {
-        Ok(output) => (output, true),
-        Err(error) => (error.json(), false),
-    };
-    if !warnings.is_empty() {
-        output["warnings"] = json!(warnings);
+    match result {
+        Ok(output) => (output, true, warnings),
+        Err(error) => (error.json(), false, warnings),
     }
-    (output, success)
 }
 
 #[cfg(test)]
@@ -452,6 +518,98 @@ mod tests {
         assert_eq!(stopped["running"], false);
         assert_eq!(stopped["connection"], Value::Null);
         assert!(!directory.path().join("rssh.db").exists());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_status_selects_one_window_without_exposing_window_titles() {
+        let mut instance = instance();
+        let owner_id = "window-other".to_owned();
+        instance.targets.push(Target {
+            owner_id: owner_id.clone(),
+            label: "private window title".into(),
+        });
+        let instances = std::slice::from_ref(&instance);
+        let error = session_status(&Selection::default(), instances)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "mcp_target_ambiguous");
+        assert_eq!(error.candidates.len(), 2);
+        assert!(!error.json().to_string().contains("private"));
+        let text = crate::commands::status::render(&error.json());
+        assert!(text.contains("--owner window-other"));
+        let empty = json!({"instance_id":instance.descriptor.instance_id, "owner_id":owner_id, "ssh":[], "sftp":[], "forwards":[]});
+        let selection = Selection {
+            instance: Some(instance.descriptor.instance_id.parse().unwrap()),
+            owner: Some(owner_id.clone()),
+        };
+        let server = serve(
+            &instance,
+            vec![(ControlRequest::SessionStatus { owner_id }, empty)],
+        )
+        .await;
+        let status = session_status(&selection, instances).await.unwrap();
+        let text = crate::commands::status::render(&status);
+        assert!(text.contains("SSH (0)\nSFTP (0)\nForwards (0)"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_status_checks_identity_and_prints_only_session_fields() {
+        let instance = instance();
+        let owner_id = instance.targets[0].owner_id.clone();
+        let selected = Selection {
+            instance: None,
+            owner: Some(owner_id.clone()),
+        };
+        let response = json!({
+            "instance_id":instance.descriptor.instance_id, "owner_id":owner_id,
+            "connection":connection(&instance),
+            "ssh":[{"session_id":"a", "phase":"ready", "host":"example", "port":22,
+                    "profile_id":"p", "connected":true, "host_key":"private", "output":"private"}],
+            "sftp":[{"sftp_id":"b","phase":"ready","parent_ssh_id":"a","password":"private"}],
+            "forwards":[{"active_id":"f", "phase":"ready","forward_id":"test","connected":true,
+                "rules":[{"index":0,"type":"remote","target_port":8080,"target_host":"localhost",
+                          "requested_port":0,"status":"active","effective_port":41234,"error":"private"}]}]
+        });
+        let query = ControlRequest::SessionStatus { owner_id };
+        let mut exchanges = vec![(query.clone(), response.clone())];
+        for key in ["owner_id", "instance_id", "forwards"] {
+            let mut wrong = response.clone();
+            wrong[key] = json!("invalid");
+            exchanges.push((query.clone(), wrong));
+        }
+        exchanges.push((
+            query,
+            json!({"error":{"code":"invalid_request","message":"private"}}),
+        ));
+        let server = serve(&instance, exchanges).await;
+        let instances = &[instance];
+        let result = session_status(&selected, instances).await.unwrap();
+        assert_eq!(result["host"], "desktop");
+        assert_eq!(result["forwards"][0]["rules"][0]["effective_port"], 41234);
+        assert!(!result.to_string().contains("private"));
+        assert!(!result.to_string().contains("Bearer"));
+        let text = crate::commands::status::render(&result);
+        for part in [
+            "example:22",
+            "parent=a",
+            "remote",
+            "active",
+            "41234",
+            "localhost:8080",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                session_status(&selected, instances).await.unwrap_err().code,
+                "mcp_control_response"
+            );
+        }
+        let error = session_status(&selected, instances).await.unwrap_err();
+        assert_eq!(error.code, "invalid_request");
+        assert!(!error.message.contains("private"));
         server.await.unwrap();
     }
 
