@@ -14,7 +14,9 @@ use serde_json::json;
 
 use crate::db::{self, Db};
 use crate::error::{AppError, AppResult};
-use crate::models::Profile;
+use crate::models::{Credential, Profile};
+use crate::secret::cred_secret_key;
+use crate::state::AppState;
 
 /// 堡垒机链最大跳数。OpenSSH 默认 `ProxyJump` 没硬限制，
 /// 8 跳已远超任何合理生产场景；超过这个值大概率是数据异常。
@@ -23,6 +25,7 @@ pub const MAX_HOPS: usize = 8;
 /// 解析 `target` 的堡垒机链。返回顺序：入口 → 倒数第二跳。
 /// 无堡垒机返回空 `Vec`。
 pub fn resolve_chain(db: &Db, target: &Profile) -> AppResult<Vec<Profile>> {
+    super::proxy::validate(target)?;
     let mut chain: Vec<Profile> = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(target.id.clone());
@@ -54,12 +57,47 @@ pub fn resolve_chain(db: &Db, target: &Profile) -> AppResult<Vec<Profile>> {
             }
             other => other,
         })?;
+        super::proxy::validate(&bp)?;
         visited.insert(bid);
         next_id = bp.bastion_profile_id.clone();
         chain.push(bp);
     }
     chain.reverse();
     Ok(chain)
+}
+
+/// Only the first hop opens a local socket. All later hops use direct-tcpip.
+#[derive(Default)]
+pub struct Route {
+    pub(super) hops: Vec<(Profile, Credential)>,
+    pub(super) proxy_credential: Option<Credential>,
+}
+
+/// Resolve the route and read secrets before dispatch to the SSH worker.
+pub fn load_route(state: &AppState, target: &Profile) -> AppResult<Route> {
+    let chain = resolve_chain(&state.db, target)?;
+    let entry = chain.first().unwrap_or(target);
+    let proxy_credential = match &entry.proxy {
+        Some(proxy) => {
+            super::proxy::load_credential(&state.db, state.secret_store.as_ref(), proxy)?
+        }
+        None => None,
+    };
+    let mut hops = Vec::with_capacity(chain.len());
+    for hop in chain {
+        let mut cred = db::credential::get(&state.db, &hop.credential_id).map_err(|e| match e {
+            AppError::NotFound(_) => {
+                AppError::not_found("bastion_cred_not_found", json!({ "name": hop.name }))
+            }
+            other => other,
+        })?;
+        cred.secret = state.secret_store.get(&cred_secret_key(&cred.id))?;
+        hops.push((hop, cred));
+    }
+    Ok(Route {
+        hops,
+        proxy_credential,
+    })
 }
 
 #[cfg(test)]
@@ -84,6 +122,7 @@ mod tests {
             // 测试只关心 chain 解析，cred 是否真存在不重要，给个 placeholder。
             credential_id: "test-cred".into(),
             bastion_profile_id: bastion_id.map(|s| s.to_string()),
+            proxy: None,
             init_command: None,
             group_id: None,
             terminal_encoding: Default::default(),

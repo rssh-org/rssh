@@ -199,6 +199,7 @@ mod tests {
             // group 级联清理测试只关心 group_id 字段，cred 给个 placeholder 即可。
             credential_id: "test-cred".into(),
             bastion_profile_id: None,
+            proxy: None,
             init_command: None,
             group_id: group_id.map(String::from),
             terminal_encoding: Default::default(),

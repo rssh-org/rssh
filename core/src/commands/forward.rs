@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use crate::error::{locked, AppError, AppResult};
-use crate::models::{Credential, Forward, Profile};
+use crate::models::Forward;
 use crate::ssh::forward as fwd;
 use crate::state::{AppState, SessionKind, SessionOwner, SessionPhase};
 
@@ -63,28 +63,12 @@ pub async fn forward_start_impl(
         .and_then(|v| v.parse().ok())
         .unwrap_or(crate::ssh::client::DEFAULT_CONNECT_TIMEOUT);
 
-    // 解析 forward target profile 的堡垒机链，每一跳加载 secret
-    let chain_profiles = crate::ssh::bastion::resolve_chain(&state.db, &p)?;
-    let mut chain: Vec<(Profile, Credential)> = Vec::with_capacity(chain_profiles.len());
-    for hop in chain_profiles {
-        let mut bc =
-            crate::db::credential::get(&state.db, &hop.credential_id).map_err(|e| match e {
-                AppError::NotFound(_) => AppError::not_found(
-                    "bastion_cred_not_found",
-                    json!({ "name": hop.name.clone() }),
-                ),
-                other => other,
-            })?;
-        bc.secret = state
-            .secret_store
-            .get(&crate::secret::cred_secret_key(&bc.id))?;
-        chain.push((hop, bc));
-    }
+    let route = crate::ssh::bastion::load_route(state, &p)?;
     let known_hosts_path = crate::ssh::known_hosts::path_for(&state.data_dir);
     let target = fwd::ConnTarget {
         profile: p,
         credential: c,
-        bastion_chain: chain,
+        route,
         known_hosts_path,
         timeout_secs,
     };

@@ -14,5 +14,5 @@ serde_json = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 url = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt", "net", "time"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "io-std", "io-util", "macros"] }
 uuid = { workspace = true, features = ["v4"] }

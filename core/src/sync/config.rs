@@ -38,7 +38,7 @@ use crate::db::{
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    Credential, Forward, ForwardRule, Group, HighlightRule, Profile, SerialProfile, Snippet,
+    Credential, Forward, ForwardRule, Group, HighlightRule, ProfileInput, SerialProfile, Snippet,
     TelnetProfile,
 };
 use crate::secret::{cred_secret_key, telnet_login_script_key, SecretStore};
@@ -166,12 +166,12 @@ pub fn merge_import(db: &Db, ss: &dyn SecretStore, data_dir: &Path, data: &Value
     }
     if let Some(arr) = data["profiles"].as_array() {
         for item in arr {
-            match serde_json::from_value::<Profile>(item.clone()) {
-                Ok(p) => {
-                    if let Err(e) = profile::insert(db, &p) {
+            match ProfileInput::try_from(item.clone()) {
+                Ok(mut input) => {
+                    if let Err(e) = profile::write_input(db, &mut input, false) {
                         errors.push(ImportError {
                             kind: "profile",
-                            name: Some(p.name),
+                            name: Some(input.profile.name),
                             code: e.code().to_string(),
                         });
                     }
@@ -783,7 +783,7 @@ fn build_payload_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::CredentialType;
+    use crate::models::{CredentialType, Profile};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -837,6 +837,7 @@ mod tests {
             port: 22,
             credential_id: cred_id.into(),
             bastion_profile_id: None,
+            proxy: None,
             init_command: None,
             group_id: None,
             terminal_encoding: Default::default(),
@@ -990,6 +991,65 @@ mod tests {
                 exported["profiles"]
             );
         }
+    }
+
+    #[test]
+    fn legacy_import_preserves_an_existing_proxy_until_explicitly_cleared() {
+        let (db, ss, dir) = fixture();
+        let mut p = json!({ "id": "p", "name": "P", "host": "h.example", "port": 22, "credential_id": "c" });
+        let import = |p: &Value| merge_import(&db, &ss, dir.path(), &json!({ "profiles": [p] }));
+        import(&p).unwrap();
+        assert!(profile::get(&db, "p").unwrap().proxy.is_none());
+
+        p["proxy"] = json!({"kind":"http", "host":"proxy", "port":8080});
+        import(&p).unwrap();
+        p.as_object_mut().unwrap().remove("proxy");
+        p["name"] = json!("renamed");
+        import(&p).unwrap();
+        let got = profile::get(&db, "p").unwrap();
+        assert_eq!(got.name, "renamed");
+        assert_eq!(got.proxy.unwrap().port, 8080);
+
+        p["proxy"] = json!({"kind":"http", "host":"proxy", "port":8080, "password":"forbidden"});
+        assert!(import(&p).is_err());
+        assert!(profile::get(&db, "p").unwrap().proxy.is_some());
+        p["proxy"] = Value::Null;
+        import(&p).unwrap();
+        assert!(profile::get(&db, "p").unwrap().proxy.is_none());
+    }
+
+    #[test]
+    fn proxy_sync_keeps_the_reference_and_respects_credential_opt_in() {
+        let (db, ss, dir) = fixture();
+        let mut c = cred("pc", "Proxy", Some("proxy-password"));
+        c.save_to_remote = false;
+        let proxy = json!({"kind":"socks5", "host":"proxy", "port":10808, "credential_id":"pc"});
+        let mut p = json!(prof("p", "P", "ssh"));
+        p["group_id"] = json!("selected");
+        p["proxy"] = proxy.clone();
+        let data = json!({ "profiles": [p, prof("other", "Other", "ssh")], "credentials": [c] });
+        merge_import(&db, &ss, dir.path(), &data).unwrap();
+        let local = build_payload(&db, &ss, dir.path(), &ExportMode::LocalBackup).unwrap();
+        assert_eq!(local["credentials"][0]["secret"], "proxy-password");
+        assert!(!local["profiles"].to_string().contains("proxy-password"));
+
+        let mut prefs = read_sync_prefs(&db).unwrap();
+        prefs.profile_group_ids = Some(vec!["selected".into()]);
+        let mode = ExportMode::RemotePush(prefs);
+        let remote = build_payload(&db, &ss, dir.path(), &mode).unwrap();
+        assert_eq!(remote["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(remote["profiles"][0]["proxy"], proxy);
+        assert!(!remote.to_string().contains("proxy-password"));
+        let (restored, store, path) = fixture();
+        merge_import(&restored, &store, path.path(), &remote).unwrap();
+        let saved = profile::get(&restored, "p").unwrap();
+        assert_eq!(saved.proxy.unwrap().credential_id.as_deref(), Some("pc"));
+        assert!(store.get(&cred_secret_key("pc")).unwrap().is_none());
+
+        c.save_to_remote = true;
+        credential::update(&db, &c).unwrap();
+        let remote = build_payload(&db, &ss, dir.path(), &mode).unwrap();
+        assert_eq!(remote["credentials"][0]["secret"], "proxy-password");
     }
 
     #[test]

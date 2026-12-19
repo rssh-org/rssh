@@ -3,7 +3,7 @@
 use rssh_core::error::{AppError, AppResult};
 use rssh_core::models::CredentialType;
 
-use crate::commands::add::{prompt_forward_rule, prompt_terminal_encoding};
+use crate::commands::add::{prompt_forward_rule, prompt_proxy, prompt_terminal_encoding};
 use crate::ctx::CliCtx;
 use crate::helpers::{
     confirm, die, load_cred_secrets, prompt_default, read_multiline, read_password,
@@ -96,6 +96,12 @@ pub fn cmd_edit_profile(conn: &CliCtx, name: &str) -> AppResult<()> {
             .map(|g| g.id.clone());
     }
 
+    if p.bastion_profile_id.is_none()
+        || confirm("Remove bastion and configure outbound proxy?", false)
+    {
+        updated.bastion_profile_id = None;
+        updated.proxy = prompt_proxy(p.proxy.as_ref(), &creds)?;
+    }
     rssh_core::db::profile::update(conn, &updated)?;
     println!("Profile '{}' updated.", updated.name);
     Ok(())

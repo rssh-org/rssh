@@ -38,6 +38,11 @@ export function sshDetails(profile: Profile, credentials: Credential[], profiles
     const bastion = profiles.find(p => p.id === profile.bastion_profile_id);
     rows.push([t("profile.bastion"), bastion?.name ?? "—"]);
   }
+  if (profile.proxy) {
+    const { kind, host, port } = profile.proxy;
+    const address = host.includes(":") ? `[${host}]` : host;
+    rows.push([t("profile.proxy"), `${kind === "http" ? "HTTP CONNECT" : "SOCKS5"} ${address}:${port}`]);
+  }
   return rows;
 }
 

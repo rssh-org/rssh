@@ -59,16 +59,13 @@ fn open_ssh(conn: &CliCtx, name: &str) -> AppResult<()> {
     cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
 
     // init_command: run it then hand off to shell
-    if let Some(ref init) = profile.init_command {
-        if !init.is_empty() {
-            cmd.arg("-t")
-                .arg(&profile.host)
-                .arg(format!("{}; exec $SHELL -l", init));
-        } else {
-            cmd.arg(&profile.host);
-        }
+    if let Some(init) = profile.init_command.as_ref().filter(|s| !s.is_empty()) {
+        cmd.arg("-t")
+            .arg("--")
+            .arg(&profile.host)
+            .arg(format!("{}; exec $SHELL -l", init));
     } else {
-        cmd.arg(&profile.host);
+        cmd.arg("--").arg(&profile.host);
     }
 
     let status = cmd
@@ -122,7 +119,7 @@ fn open_forward(conn: &CliCtx, name: &str) -> AppResult<()> {
 
     let key_files = build_ssh_command(&mut cmd, conn, &profile, &cred)?;
 
-    cmd.arg(&profile.host);
+    cmd.arg("--").arg(&profile.host);
 
     println!("Forwarding {} ...", descriptions.join(", "));
     let status = cmd

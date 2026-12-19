@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use crate::error::{AppError, AppResult};
-use crate::models::{Credential, Profile, SshAlgorithmCatalog};
+use crate::models::{Credential, Profile, ProfileInput, SshAlgorithmCatalog};
 use crate::secret::cred_secret_key;
 use crate::state::AppState;
 
@@ -13,12 +13,12 @@ pub fn get_profile(state: &AppState, id: String) -> Result<Profile, AppError> {
     crate::db::profile::get(&state.db, &id)
 }
 
-pub fn create_profile(state: &AppState, profile: Profile) -> Result<(), AppError> {
-    crate::db::profile::insert(&state.db, &profile)
+pub fn create_profile(state: &AppState, mut profile: ProfileInput) -> Result<(), AppError> {
+    crate::db::profile::write_input(&state.db, &mut profile, false)
 }
 
-pub fn update_profile(state: &AppState, profile: Profile) -> Result<(), AppError> {
-    crate::db::profile::update(&state.db, &profile)
+pub fn update_profile(state: &AppState, mut profile: ProfileInput) -> Result<(), AppError> {
+    crate::db::profile::write_input(&state.db, &mut profile, true)
 }
 
 pub fn delete_profile(state: &AppState, id: String) -> Result<(), AppError> {
@@ -123,6 +123,23 @@ mod tests {
     //! Key-file reads for the default-key quick fill: capped at 1 MiB,
     //! NotFound maps to the friendly key_file_not_found code.
     use super::*;
+
+    #[test]
+    fn legacy_profile_writes_do_not_remove_a_proxy() {
+        let (app, _) = crate::ssh::test_support::headless_host();
+        let state = app.state();
+        let mut raw = json!({"id":"p", "name":"Server", "host":"ssh.example", "port":22,
+            "credential_id":"ssh", "proxy":{"kind":"http","host":"proxy","port":8080}});
+        create_profile(state, serde_json::from_value(raw.clone()).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().remove("proxy");
+        for write in [update_profile, create_profile] {
+            write(state, serde_json::from_value(raw.clone()).unwrap()).unwrap();
+            assert!(get_profile(state, "p".into()).unwrap().proxy.is_some());
+        }
+        raw["proxy"] = serde_json::Value::Null;
+        update_profile(state, serde_json::from_value(raw).unwrap()).unwrap();
+        assert!(get_profile(state, "p".into()).unwrap().proxy.is_none());
+    }
 
     #[test]
     fn read_key_file_capped_reads_a_normal_key() {

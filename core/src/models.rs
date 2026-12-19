@@ -39,6 +39,8 @@ pub struct Profile {
     ///   不再 `is_empty()` 降级到"无凭证"。
     pub credential_id: String,
     pub bastion_profile_id: Option<String>,
+    #[serde(default)]
+    pub proxy: Option<SshProxy>,
     pub init_command: Option<String>,
     #[serde(default)]
     pub terminal_encoding: TerminalEncoding,
@@ -46,6 +48,52 @@ pub struct Profile {
     pub group_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_ssh_algorithms")]
     pub algorithms: SshAlgorithms,
+}
+
+/// Older IPC and sync payloads omit the field entirely. Only an explicit
+/// `proxy: null` requests removal of a previously configured route.
+#[derive(Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub struct ProfileInput {
+    pub(crate) profile: Profile,
+    pub(crate) keep_proxy: bool,
+}
+
+impl TryFrom<serde_json::Value> for ProfileInput {
+    type Error = serde_json::Error;
+
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        Ok(Self {
+            keep_proxy: value.get("proxy").is_none(),
+            profile: serde_json::from_value(value)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshProxy {
+    pub kind: SshProxyKind,
+    pub host: String,
+    pub port: u16,
+    /// References a password credential. Only SecretStore owns the password.
+    pub credential_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SshProxyKind {
+    Socks5,
+    Http,
+}
+
+impl SshProxyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Socks5 => "socks5",
+            Self::Http => "http",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -685,6 +733,13 @@ pub struct CastHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_protocol_names_match_the_wire_format() {
+        for kind in [SshProxyKind::Socks5, SshProxyKind::Http] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        }
+    }
 
     #[test]
     fn profile_terminal_encoding_defaults_and_validates_json() {
