@@ -27,7 +27,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::commands::{incident_report, run_data_dir_task};
 use crate::error::{locked, AppError, AppResult};
 use crate::models::{
-    Credential, Forward, Group, HighlightRule, Profile, SerialProfile, TelnetProfile,
+    Credential, Forward, Group, HighlightRule, ProfileInput, SerialProfile, TelnetProfile,
 };
 use crate::state::{AppState, SessionKind, SessionOwner};
 use crate::terminal::pty::{self, PtyOut, PtySink};
@@ -274,13 +274,13 @@ fn dispatch(
             &state.db,
             &arg::<String>(&args, "id")?,
         )),
-        "create_profile" => ok(crate::db::profile::insert(
-            &state.db,
-            &arg::<Profile>(&args, "profile")?,
+        "create_profile" => ok(crate::commands::profile::create_profile(
+            state,
+            arg::<ProfileInput>(&args, "profile")?,
         )),
-        "update_profile" => ok(crate::db::profile::update(
-            &state.db,
-            &arg::<Profile>(&args, "profile")?,
+        "update_profile" => ok(crate::commands::profile::update_profile(
+            state,
+            arg::<ProfileInput>(&args, "profile")?,
         )),
         "delete_profile" => ok(crate::db::profile::delete(
             &state.db,
@@ -1768,18 +1768,7 @@ async fn ssh_connect(
         .get(&crate::secret::cred_secret_key(&credential.id))
         .map_err(err_value)?;
 
-    let chain_profiles =
-        crate::ssh::bastion::resolve_chain(&state.db, &profile).map_err(err_value)?;
-    let mut chain = Vec::with_capacity(chain_profiles.len());
-    for hop in chain_profiles {
-        let mut bc =
-            crate::db::credential::get(&state.db, &hop.credential_id).map_err(err_value)?;
-        bc.secret = state
-            .secret_store
-            .get(&crate::secret::cred_secret_key(&bc.id))
-            .map_err(err_value)?;
-        chain.push((hop, bc));
-    }
+    let route = crate::ssh::bastion::load_route(state, &profile).map_err(err_value)?;
 
     let verbose_log = crate::db::settings::get(&state.db, "verbose_log")
         .map_err(err_value)?
@@ -1809,7 +1798,7 @@ async fn ssh_connect(
             session_id,
             profile,
             credential,
-            bastion_chain: chain,
+            route,
             cols,
             rows,
             app: emitter,

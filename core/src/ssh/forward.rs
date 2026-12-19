@@ -23,7 +23,7 @@ use std::sync::Arc as StdArc;
 pub struct ConnTarget {
     pub profile: Profile,
     pub credential: Credential,
-    pub bastion_chain: Vec<(Profile, Credential)>,
+    pub route: super::bastion::Route,
     pub known_hosts_path: PathBuf,
     pub timeout_secs: u64,
 }
@@ -295,13 +295,13 @@ async fn connect_authed(
     let ConnTarget {
         profile,
         credential,
-        bastion_chain,
+        route,
         known_hosts_path,
         timeout_secs,
     } = target;
     let log: LogFn = StdArc::new(|_: String| ());
     let (mut handle, fwd_sender) = client::establish_via_chain(
-        bastion_chain,
+        route,
         profile,
         known_hosts_path,
         timeout_secs,

@@ -2,7 +2,8 @@
 
 use rssh_core::error::{AppError, AppResult};
 use rssh_core::models::{
-    Credential, CredentialType, Forward, ForwardRule, ForwardType, Profile, TerminalEncoding,
+    Credential, CredentialType, Forward, ForwardRule, ForwardType, Profile, SshProxy, SshProxyKind,
+    TerminalEncoding,
 };
 
 use crate::ctx::CliCtx;
@@ -56,6 +57,11 @@ pub fn cmd_add_profile(conn: &CliCtx) -> AppResult<()> {
         name,
         host,
         port,
+        proxy: if bastion_profile_id.is_none() {
+            prompt_proxy(None, &creds, &credential_id)?
+        } else {
+            None
+        },
         credential_id,
         bastion_profile_id,
         init_command,
@@ -66,6 +72,62 @@ pub fn cmd_add_profile(conn: &CliCtx) -> AppResult<()> {
     rssh_core::db::profile::insert(conn, &p)?;
     println!("Profile '{}' created.", p.name);
     Ok(())
+}
+
+pub(crate) fn prompt_proxy(
+    current: Option<&SshProxy>,
+    creds: &[Credential],
+    login_id: &str,
+) -> AppResult<Option<SshProxy>> {
+    let default = current.map_or("none", |p| p.kind.as_str());
+    let invalid = || AppError::config("ssh_proxy_invalid", serde_json::json!({}));
+    let kind = match prompt_default("Outbound proxy (none/socks5/http)", default).as_str() {
+        "none" => return Ok(None),
+        "socks5" => SshProxyKind::Socks5,
+        "http" => SshProxyKind::Http,
+        _ => return Err(invalid()),
+    };
+    let host = prompt_default("Proxy host", current.map_or("127.0.0.1", |p| &p.host));
+    let default_port = current.map(|p| p.port).unwrap_or(match kind {
+        SshProxyKind::Socks5 => 1080,
+        SshProxyKind::Http => 8080,
+    });
+    let port = prompt_default("Proxy port", &default_port.to_string())
+        .parse()
+        .map_err(|_| invalid())?;
+
+    let passwords: Vec<_> = creds
+        .iter()
+        .filter(|c| c.credential_type == CredentialType::Password && c.id != login_id)
+        .collect();
+    let selected = match current.and_then(|p| p.credential_id.as_ref()) {
+        None => "0".to_owned(),
+        Some(id) => passwords
+            .iter()
+            .position(|c| &c.id == id)
+            .map(|i| (i + 1).to_string())
+            .unwrap_or_default(),
+    };
+    println!("Proxy credentials (sent to the proxy without encryption):\n  0 - none");
+    for (i, c) in passwords.iter().enumerate() {
+        println!("  {} - {} ({})", i + 1, c.name, c.username);
+    }
+    let credential_id = match prompt_default("Proxy credential #", &selected).parse::<usize>() {
+        Ok(0) => None,
+        Ok(n) if n <= passwords.len() => Some(passwords[n - 1].id.clone()),
+        _ => {
+            return Err(AppError::config(
+                "ssh_proxy_credential_invalid",
+                serde_json::json!({}),
+            ))
+        }
+    };
+    Ok(Some(SshProxy {
+        kind,
+        host,
+        port,
+        credential_id,
+    }))
 }
 
 pub(crate) fn prompt_terminal_encoding(current: TerminalEncoding) -> AppResult<TerminalEncoding> {

@@ -59,22 +59,16 @@ fn open_ssh(conn: &CliCtx, name: &str) -> AppResult<()> {
     cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
 
     // init_command: run it then hand off to shell
-    if let Some(ref init) = profile.init_command {
-        if !init.is_empty() {
-            cmd.arg("-t")
-                .arg(&profile.host)
-                .arg(format!("{}; exec $SHELL -l", init));
-        } else {
-            cmd.arg(&profile.host);
-        }
+    if let Some(init) = profile.init_command.as_ref().filter(|s| !s.is_empty()) {
+        cmd.arg("-t")
+            .arg("--")
+            .arg(&profile.host)
+            .arg(format!("{}; exec $SHELL -l", init));
     } else {
-        cmd.arg(&profile.host);
+        cmd.arg("--").arg(&profile.host);
     }
 
-    let status = cmd
-        .status()
-        .unwrap_or_else(|e| die(format!("Failed to run ssh: {e}")));
-    let code = status.code().unwrap_or(1);
+    let code = cmd.status()?.code().unwrap_or(1);
     // 必须显式 drop —— `process::exit` 跳过 stack unwind，NamedTempFile 的
     // Drop 不会跑，私钥临时文件留在磁盘。
     drop(key_files);
@@ -122,13 +116,10 @@ fn open_forward(conn: &CliCtx, name: &str) -> AppResult<()> {
 
     let key_files = build_ssh_command(&mut cmd, conn, &profile, &cred)?;
 
-    cmd.arg(&profile.host);
+    cmd.arg("--").arg(&profile.host);
 
     println!("Forwarding {} ...", descriptions.join(", "));
-    let status = cmd
-        .status()
-        .unwrap_or_else(|e| die(format!("Failed to run ssh: {e}")));
-    let code = status.code().unwrap_or(1);
+    let code = cmd.status()?.code().unwrap_or(1);
     // 同 cmd_open_ssh：process::exit 跳过 NamedTempFile 的 Drop，必须先显式 drop。
     drop(key_files);
     std::process::exit(code);

@@ -31,7 +31,15 @@ pub fn cmd_list_profiles(conn: &CliCtx, query: Option<&str>) -> AppResult<()> {
             .find(|c| c.id == p.credential_id)
             .map(|c| c.username.as_str())
             .unwrap_or("?");
-        let label = format!("{} ({}@{}:{})", p.name, user, p.host, p.port);
+        let mut label = format!("{} ({}@{}:{})", p.name, user, p.host, p.port);
+        if let Some(proxy) = &p.proxy {
+            label.push_str(&format!(
+                " via {} {}:{}",
+                proxy.kind.as_str(),
+                proxy.host,
+                proxy.port
+            ));
+        }
         if let Some(g) = p
             .group_id
             .as_deref()

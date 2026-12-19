@@ -49,6 +49,7 @@ impl AwsSshTarget {
             port,
             credential_id: self.options.credential_id.clone(),
             bastion_profile_id: None,
+            proxy: None,
             init_command: None,
             group_id: None,
             terminal_encoding: Default::default(),
@@ -139,21 +140,7 @@ pub async fn ssh_connect(
         })?;
     load_secrets(&state, &mut credential)?;
 
-    // 解析整条堡垒机链 + 给每一跳加载凭证（含 secret）
-    let chain_profiles = crate::ssh::bastion::resolve_chain(&state.db, &profile)?;
-    let mut chain: Vec<(Profile, Credential)> = Vec::with_capacity(chain_profiles.len());
-    for hop in chain_profiles {
-        let mut bc =
-            crate::db::credential::get(&state.db, &hop.credential_id).map_err(|e| match e {
-                AppError::NotFound(_) => AppError::not_found(
-                    "bastion_cred_not_found",
-                    json!({ "name": hop.name.clone() }),
-                ),
-                other => other,
-            })?;
-        load_secrets(&state, &mut bc)?;
-        chain.push((hop, bc));
-    }
+    let route = crate::ssh::bastion::load_route(state, &profile)?;
 
     // 检查 verbose log + 录制设置 + 连接超时
     let verbose_log = crate::db::settings::get(&state.db, "verbose_log")?
@@ -180,7 +167,7 @@ pub async fn ssh_connect(
         session_id,
         profile,
         credential,
-        bastion_chain: chain,
+        route,
         cols,
         rows,
         app,

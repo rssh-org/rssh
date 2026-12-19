@@ -601,7 +601,28 @@ where
     Ok((handle, fwd))
 }
 
-/// 通过堡垒机链建立到 target 的 SSH 连接。链空则直连 target。
+/// Use the real SSH endpoint for known_hosts and algorithm policy, including
+/// when the socket itself connects to a proxy.
+async fn connect_entry(
+    ctx: DialCtx,
+    entry: &Profile,
+    credential: Option<&Credential>,
+) -> AppResult<(client::Handle<SshHandler>, ForwardedChannelRouter)> {
+    let Some(proxy) = &entry.proxy else {
+        return ssh_connect_with_forward(ctx, entry.host.clone(), entry.port).await;
+    };
+    (ctx.log)(format!(
+        "Using {} proxy {}:{} ...",
+        proxy.kind.as_str(),
+        proxy.host,
+        proxy.port
+    ));
+    let stream =
+        super::proxy::connect(proxy, credential, &entry.host, entry.port, ctx.timeout_secs).await?;
+    ssh_connect_stream(ctx, stream, entry.host.clone(), entry.port).await
+}
+
+/// 通过堡垒机链建立到 target 的 SSH 连接。只有入口可以配置出站代理。
 /// 链中每一跳直接 authenticate；target 的 authenticate 由调用方负责。
 /// 返回 `(target_handle, target_fwd_sender)` —— remote 转发用 fwd_sender，其余可丢弃。
 ///
@@ -611,7 +632,7 @@ where
 /// holding references. Borrowed parameters in async fns hand-cuff us with
 /// HRTB-Send headaches when awaited under #[tauri::command].
 pub async fn establish_via_chain(
-    bastion_chain: Vec<(Profile, Credential)>,
+    route: super::bastion::Route,
     target_profile: Profile,
     known_hosts_path: PathBuf,
     timeout_secs: u64,
@@ -619,39 +640,35 @@ pub async fn establish_via_chain(
     ctx: Option<&AuthCtx>,
     verified_key: Option<Arc<StdMutex<Option<String>>>>,
 ) -> AppResult<(client::Handle<SshHandler>, ForwardedChannelRouter)> {
-    if bastion_chain.is_empty() {
-        let target_host = target_profile.host.clone();
-        let target_port = target_profile.port;
+    if route.hops.is_empty() {
         log(format!(
             "TCP connecting to {}:{} ...",
-            target_host, target_port
+            target_profile.host, target_profile.port
         ));
-        let (h, fwd) = ssh_connect_with_forward(
+        let (h, fwd) = connect_entry(
             DialCtx {
                 verified_key: verified_key.clone(),
                 ..dial_ctx_for_profile(&target_profile, &known_hosts_path, timeout_secs, &log, ctx)
             },
-            target_host,
-            target_port,
+            &target_profile,
+            route.proxy_credential.as_ref(),
         )
         .await?;
         log("TCP connected. SSH handshake OK.".to_owned());
         return Ok((h, fwd));
     }
 
-    let mut hops = bastion_chain.into_iter();
+    let mut hops = route.hops.into_iter();
     let (first_p, first_c) = hops.next().unwrap();
     let first_name = first_p.name.clone();
-    let first_host = first_p.host.clone();
-    let first_port = first_p.port;
     log(format!(
         "Connecting to bastion {} ({}:{}) ...",
-        first_name, first_host, first_port
+        first_name, first_p.host, first_p.port
     ));
-    let mut hop = ssh_connect(
+    let (mut hop, _) = connect_entry(
         dial_ctx_for_profile(&first_p, &known_hosts_path, timeout_secs, &log, ctx),
-        first_host,
-        first_port,
+        &first_p,
+        route.proxy_credential.as_ref(),
     )
     .await?;
     log(format!(
@@ -810,6 +827,7 @@ mod tests {
                 port,
                 credential_id: "credential".into(),
                 bastion_profile_id: None,
+                proxy: None,
                 init_command: None,
                 terminal_encoding: crate::models::TerminalEncoding::Gbk,
                 group_id: None,
@@ -823,7 +841,7 @@ mod tests {
                 secret: None,
                 save_to_remote: false,
             },
-            bastion_chain: Vec::new(),
+            route: Default::default(),
             cols: 80,
             rows: 24,
             app: app.clone(),
@@ -909,6 +927,7 @@ mod tests {
                 port: 0,
                 credential_id: "credential".into(),
                 bastion_profile_id: None,
+                proxy: None,
                 init_command: Some("echo 😀".into()),
                 terminal_encoding: TerminalEncoding::Gbk,
                 group_id: None,
@@ -922,7 +941,7 @@ mod tests {
                 secret: None,
                 save_to_remote: false,
             },
-            bastion_chain: Vec::new(),
+            route: Default::default(),
             cols: 80,
             rows: 24,
             app,
@@ -1119,7 +1138,7 @@ pub struct ConnectParams {
     pub session_id: String,
     pub profile: Profile,
     pub credential: Credential,
-    pub bastion_chain: Vec<(Profile, Credential)>,
+    pub route: super::bastion::Route,
     pub cols: u32,
     pub rows: u32,
     pub app: crate::emitter::Host,
@@ -1150,7 +1169,7 @@ pub(crate) async fn connect_with_stream(
         session_id,
         profile,
         credential,
-        bastion_chain,
+        route,
         cols,
         rows,
         app,
@@ -1201,7 +1220,7 @@ pub(crate) async fn connect_with_stream(
         }
         None => {
             let (handle, _) = establish_via_chain(
-                bastion_chain,
+                route,
                 profile.clone(),
                 known_hosts_path,
                 timeout_secs,

@@ -40,6 +40,9 @@ struct Cli {
 enum Cmd {
     /// Print the CLI version
     Version,
+    /// OpenSSH ProxyCommand. Stdout is the raw SSH transport.
+    #[command(hide = true)]
+    SshProxy { hops: usize },
     /// Manage native AWS discovery sources and browser sign-in (no AWS CLI)
     Aws {
         #[command(subcommand)]
@@ -223,6 +226,10 @@ fn format_lib_error(e: &rssh_core::error::AppError) -> String {
         .and_then(|c| c.as_str())
         .unwrap_or("error");
     let params = payload.get("params").and_then(|p| p.as_object());
+    if code == "ssh_proxy_review_required" {
+        let name = payload["params"]["name"].as_str().unwrap_or("profile");
+        return format!("Review the proxy address and credential for '{name}' and save it locally with 'rssh profile edit' before reconnecting.");
+    }
     match params {
         Some(o) if !o.is_empty() => {
             let parts: Vec<String> = o
@@ -298,6 +305,7 @@ fn main() {
     let result = match cli.command {
         None => commands::ls::cmd_list_profiles(&conn, None),
         Some(Cmd::Version) => unreachable!("handled before database initialization"),
+        Some(Cmd::SshProxy { hops }) => helpers::ssh_builder::run_proxy(&conn, hops),
         Some(Cmd::Aws { action }) => commands::aws::run(&conn, action),
         Some(Cmd::Profile { action }) => match action {
             ProfileCmd::List { query } => commands::ls::cmd_list_profiles(&conn, query.as_deref()),

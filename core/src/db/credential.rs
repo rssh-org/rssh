@@ -42,13 +42,25 @@ pub fn get(db: &Db, id: &str) -> AppResult<Credential> {
 }
 
 pub fn insert_tx(conn: &rusqlite::Connection, cred: &Credential) -> AppResult<()> {
+    upsert_tx(conn, cred, true)
+}
+
+/// Importing metadata can leave the old local secret in place. Only a
+/// local edit can opt an existing, local-only credential into upload.
+pub(crate) fn import(db: &Db, cred: &Credential) -> AppResult<()> {
+    let conn = db.lock()?;
+    upsert_tx(&conn, cred, false)
+}
+
+fn upsert_tx(conn: &rusqlite::Connection, cred: &Credential, local: bool) -> AppResult<()> {
     validate_name(&cred.name)?;
     conn.execute(
         "INSERT INTO credentials (id, name, username, type, save_to_remote) VALUES (?1, ?2, ?3, ?4, ?5) \
-         ON CONFLICT(id) DO UPDATE SET name=excluded.name, username=excluded.username, type=excluded.type, save_to_remote=excluded.save_to_remote",
+         ON CONFLICT(id) DO UPDATE SET name=excluded.name, username=excluded.username, type=excluded.type, \
+         save_to_remote=excluded.save_to_remote AND (?6 OR credentials.save_to_remote)",
         params![
             cred.id, cred.name, cred.username, cred.credential_type.as_str(),
-            cred.save_to_remote as i32,
+            cred.save_to_remote as i32, local,
         ],
     )?;
     Ok(())
