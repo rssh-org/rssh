@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import ProfileEditor from "./ProfileEditor.svelte";
+import ForwardEditor from "./ForwardEditor.svelte";
+import SerialProfileEditor from "./SerialProfileEditor.svelte";
+import TelnetProfileEditor from "./TelnetProfileEditor.svelte";
 import { setLocale } from "../i18n/index.svelte.ts";
 import type { Profile } from "../stores/app.svelte.ts";
 
@@ -9,7 +12,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
 vi.mock("../stores/app.svelte.ts", () => ({
   loadCredentials: async () => [{ id: "credential", name: "Login", username: "root" }],
   loadProfiles: async () => [{ id: "jump", name: "Jump", host: "jump.example", port: 22 }],
-  loadGroups: async () => [],
+  loadGroups: async () => [{ id: "work", name: "Work" }],
   navigate: vi.fn(),
 }));
 
@@ -34,8 +37,8 @@ async function settle() {
   flushSync();
 }
 
-async function render(props: { id?: string; copyFromId?: string } = {}) {
-  component = mount(ProfileEditor, { target: document.body, props });
+async function render(props: { id?: string; copyFromId?: string } = {}, Editor = ProfileEditor) {
+  component = mount(Editor, { target: document.body, props });
   await settle();
   await vi.waitFor(() => expect(document.querySelector(".form")?.getAttribute("aria-busy")).toBe("false"));
 }
@@ -69,6 +72,9 @@ beforeEach(() => {
   invokeMock.mockReset().mockImplementation(async (command: string) => {
     if (command === "ssh_algorithm_catalog") return { defaults: algorithms, supported: algorithms };
     if (command === "get_profile") return profile;
+    if (command === "serial_list_ports") return [];
+    if (command === "serial_get_capabilities") return { baudRates: [], flowControl: true, xany: true };
+    if (["create_forward", "create_serial_profile", "create_telnet_profile"].includes(command)) return null;
     if (command === "create_profile" || command === "update_profile") return null;
     throw new Error(`Unexpected command: ${command}`);
   });
@@ -81,9 +87,69 @@ afterEach(async () => {
   document.body.innerHTML = "";
 });
 
+function formSections() {
+  return [...document.querySelectorAll(".form > fieldset")];
+}
+
+it("keeps forwarding details together and numbers each new rule separately", async () => {
+  await render({}, ForwardEditor);
+  const [general, rule] = formSections();
+  expect(general.querySelectorAll("#forward-name, #forward-group, #forward-profile")).toHaveLength(3);
+  expect(rule.querySelector("#forward-local-port-0")).not.toBeNull();
+  input("forward-name", "Tunnel");
+  await select("forward-group", "Work");
+  await select("forward-profile", "Jump");
+  document.querySelector<HTMLButtonElement>(".rules-header button")!.click();
+  await settle();
+  expect(formSections().map(section => section.querySelector("legend")?.textContent))
+    .toEqual(["General", "Rule 1", "Rule 2"]);
+  await save();
+  expect(invokeMock).toHaveBeenCalledWith("create_forward", {
+    forward: expect.objectContaining({
+      name: "Tunnel", group_id: "work", profile_id: "jump",
+      rules: [expect.objectContaining({ local_port: 8080 }), expect.objectContaining({ local_port: 8081 })],
+    }),
+  });
+});
+
+it("groups serial line and terminal controls without changing the saved settings", async () => {
+  await render({}, SerialProfileEditor);
+  const [general, line, terminal, script] = formSections();
+  expect(general.querySelectorAll("#serial-name, #serial-group")).toHaveLength(2);
+  expect(line.querySelectorAll("#serial-port, #serial-baud, #serial-flow")).toHaveLength(3);
+  expect(terminal.querySelectorAll("#serial-input-mode, #serial-output-mode")).toHaveLength(2);
+  expect(script.querySelector("#serial-login-script")).not.toBeNull();
+  input("serial-name", "Console");
+  await select("serial-group", "Work");
+  input("serial-port", "/dev/tty.test");
+  input("serial-baud", "9600");
+  await save();
+  expect(invokeMock).toHaveBeenCalledWith("create_serial_profile", {
+    profile: expect.objectContaining({ name: "Console", group_id: "work", port: "/dev/tty.test", baud_rate: 9600 }),
+  });
+});
+
+it("pairs the Telnet host and port and keeps script sync opt-in next to the script", async () => {
+  await render({}, TelnetProfileEditor);
+  const [general, endpoint, terminal, script] = formSections();
+  expect(general.querySelectorAll("#telnet-name, #telnet-group")).toHaveLength(2);
+  expect(endpoint.querySelectorAll(".address-row input")).toHaveLength(2);
+  expect(terminal.querySelectorAll("#telnet-backspace, #telnet-echo-mode")).toHaveLength(2);
+  expect(script.querySelector("#telnet-login-script")).not.toBeNull();
+  expect(script.querySelector<HTMLInputElement>('input[type="checkbox"]')!.checked).toBe(false);
+  input("telnet-name", "Router");
+  await select("telnet-group", "Work");
+  input("telnet-host", "router.example");
+  input("telnet-port", "2323");
+  await save();
+  expect(invokeMock).toHaveBeenCalledWith("create_telnet_profile", {
+    profile: expect.objectContaining({ name: "Router", group_id: "work", port: 2323, save_script_to_remote: false }),
+  });
+});
+
 it("groups SSH fields and keeps each host next to its own port", async () => {
   await render();
-  const sections = [...document.querySelectorAll(".form > fieldset")];
+  const sections = formSections();
   expect(sections.map(section => section.querySelector("legend")?.textContent))
     .toEqual(["General", "SSH connection", "Terminal"]);
   expect(sections[0].querySelectorAll("#profile-name, #profile-group")).toHaveLength(2);

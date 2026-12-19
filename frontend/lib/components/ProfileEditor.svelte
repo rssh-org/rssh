@@ -6,6 +6,7 @@
   import { toast } from "../stores/toast.svelte.ts";
   import { t, errMsg } from "../i18n/index.svelte.ts";
   import type { MessageKey } from "../i18n/locales/en.ts";
+  import ConnectionBasics from "./ConnectionBasics.svelte";
   import Select from "./Select.svelte";
   import { connectionCopyName } from "./connection-editor.ts";
 
@@ -67,10 +68,6 @@
   let bastionOptions = $derived(profiles
     .filter(p => p.id !== id)
     .map(p => ({ value: p.id, label: `${p.name} (${p.host}:${p.port})` })));
-  let groupOptions = $derived([
-    { value: null, label: t("profile.none") },
-    ...groups.map((g) => ({ value: g.id, label: g.name })),
-  ]);
   let algorithmSelectionComplete = $derived(
     algorithmCategories.every((category) => {
       const supported = algorithmCatalog?.supported[category.id] ?? [];
@@ -166,19 +163,7 @@
     {#if loadError}
       <div class="form-error load-error" role="alert">{loadError}</div>
     {/if}
-    <fieldset class="connection-section">
-      <legend>{t("profile.section.general")}</legend>
-      <div class="row">
-        <div class="field">
-          <label for="profile-name">{t("profile.name")}</label>
-          <input id="profile-name" type="text" bind:value={name} placeholder={t("profile.placeholder.name")} />
-        </div>
-        <div class="field">
-          <label for="profile-group">{t("profile.group")} {t("common.optional")}</label>
-          <Select id="profile-group" bind:value={groupId} options={groupOptions} />
-        </div>
-      </div>
-    </fieldset>
+    <ConnectionBasics prefix="profile" placeholder={t("profile.placeholder.name")} bind:name bind:groupId {groups} />
     <fieldset class="connection-section">
       <legend>{t("profile.section.connection")}</legend>
       <div class="address-row">
@@ -285,14 +270,6 @@
 
 <style>
   .form { display: flex; flex-direction: column; gap: 10px; }
-  .row, .address-row {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
-    gap: 8px;
-  }
-  .address-row { grid-template-columns: minmax(0, 1fr) clamp(96px, 20%, 132px); }
-  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-  .field input { width: 100%; min-width: 0; }
   .form-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 8px; }
   .algorithm-panel {
     border: 1px solid var(--divider);

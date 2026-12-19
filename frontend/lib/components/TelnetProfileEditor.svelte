@@ -5,6 +5,7 @@
   import type { Group, TelnetProfile } from "../stores/app.svelte.ts";
   import { toast } from "../stores/toast.svelte.ts";
   import { t, errMsg } from "../i18n/index.svelte.ts";
+  import ConnectionBasics from "./ConnectionBasics.svelte";
   import Select from "./Select.svelte";
   import { connectionCopyName } from "./connection-editor.ts";
 
@@ -28,10 +29,6 @@
   let saving = $state(false);
   let groups = $state<Group[]>([]);
   let groupId = $state<string | null>(null);
-  let groupOptions = $derived([
-    { value: null, label: t("profile.none") },
-    ...groups.map((g) => ({ value: g.id, label: g.name })),
-  ]);
 
   const newlineInOptions = [
     { value: "crlf", label: "CRLF (\\r\\n)" },
@@ -122,31 +119,36 @@
     {#if loadError}
       <div class="form-error" role="alert">{loadError}</div>
     {/if}
-    <label for="telnet-name">{t("common.name")}</label>
-    <input id="telnet-name" type="text" bind:value={name} placeholder={t("telnet.name_placeholder")} />
-    <label for="telnet-group">{t("profile.group")} {t("common.optional")}</label>
-    <Select id="telnet-group" bind:value={groupId} options={groupOptions} />
-
-    <div class="section-label">{t("telnet.sec.endpoint")}</div>
-    <div class="row-hostport">
-      <div class="field"><label for="telnet-host">{t("telnet.host")}</label><input id="telnet-host" type="text" bind:value={host} placeholder="192.168.1.1" /></div>
-      <div class="field"><label for="telnet-port">{t("telnet.port")}</label><input id="telnet-port" type="number" bind:value={port} min="1" max="65535" /></div>
-    </div>
-
-    <div class="section-label">{t("serial.sec.term")}</div>
-    <div class="row2">
-      <div class="field"><label for="telnet-newline-in">{t("serial.nl.in")}</label><Select id="telnet-newline-in" bind:value={inputNewline} options={newlineInOptions} /></div>
-      <div class="field"><label for="telnet-newline-out">{t("serial.nl.out")}</label><Select id="telnet-newline-out" bind:value={outputNewline} options={newlineOutOptions} /></div>
-    </div>
-    <label for="telnet-backspace">{t("serial.backspace")}</label>
-    <Select id="telnet-backspace" bind:value={backspace} options={backspaceOptions} />
-    <label for="telnet-echo-mode">{t("telnet.echo_mode")}</label>
-    <Select id="telnet-echo-mode" bind:value={echoMode} options={echoModeOptions} />
-
-    <div class="section-label">{t("serial.sec.script")}</div>
-    <label for="telnet-login-script">{t("serial.login_script")}</label>
-    <textarea id="telnet-login-script" bind:value={loginScript} rows="4" placeholder={t("serial.login_script.ph")}></textarea>
-    <label class="check"><input type="checkbox" bind:checked={saveScriptToRemote} /> {t("telnet.save_script_to_remote")}</label>
+    <ConnectionBasics prefix="telnet" placeholder={t("telnet.name_placeholder")} bind:name bind:groupId {groups} />
+    <fieldset class="connection-section">
+      <legend>{t("telnet.sec.endpoint")}</legend>
+      <div class="address-row">
+        <div class="field"><label for="telnet-host">{t("telnet.host")}</label><input id="telnet-host" type="text" bind:value={host} placeholder="192.168.1.1" /></div>
+        <div class="field"><label for="telnet-port">{t("telnet.port")}</label><input id="telnet-port" type="number" bind:value={port} min="1" max="65535" /></div>
+      </div>
+    </fieldset>
+    <fieldset class="connection-section">
+      <legend>{t("serial.sec.term")}</legend>
+      <div class="row">
+        <div class="field"><label for="telnet-newline-in">{t("serial.nl.in")}</label><Select id="telnet-newline-in" bind:value={inputNewline} options={newlineInOptions} /></div>
+        <div class="field"><label for="telnet-newline-out">{t("serial.nl.out")}</label><Select id="telnet-newline-out" bind:value={outputNewline} options={newlineOutOptions} /></div>
+      </div>
+      <div class="row">
+        <div class="field">
+          <label for="telnet-backspace">{t("serial.backspace")}</label>
+          <Select id="telnet-backspace" bind:value={backspace} options={backspaceOptions} />
+        </div>
+        <div class="field">
+          <label for="telnet-echo-mode">{t("telnet.echo_mode")}</label>
+          <Select id="telnet-echo-mode" bind:value={echoMode} options={echoModeOptions} />
+        </div>
+      </div>
+    </fieldset>
+    <fieldset class="connection-section">
+      <legend>{t("serial.sec.script")}</legend>
+      <textarea id="telnet-login-script" bind:value={loginScript} aria-label={t("serial.login_script")} rows="4" placeholder={t("serial.login_script.ph")}></textarea>
+      <label class="check"><input type="checkbox" bind:checked={saveScriptToRemote} /> {t("telnet.save_script_to_remote")}</label>
+    </fieldset>
 
     <div class="form-actions">
       <button type="button" class="btn btn-accent btn-sm" onclick={save} disabled={loading || !!loadError || saving || !name || !host}>
@@ -158,15 +160,6 @@
 
 <style>
   .form { display: flex; flex-direction: column; gap: 10px; }
-  .row-hostport { display: grid; grid-template-columns: 2fr 1fr; gap: 8px; }
-  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .field { display: flex; flex-direction: column; gap: 4px; }
-  textarea { font-family: var(--term-font); resize: vertical; }
-  .check { display: flex; align-items: center; gap: 8px; }
   .form-error { color: var(--error); font-size: 12px; }
-  .form :global(.section-label) { margin-top: 10px; }
   .form-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 8px; }
-  @media (max-width: 640px) {
-    .row-hostport, .row2 { grid-template-columns: 1fr; }
-  }
 </style>

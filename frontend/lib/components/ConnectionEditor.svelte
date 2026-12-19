@@ -108,6 +108,23 @@
     color: var(--text-sub);
     font-size: 12px;
   }
+  .editor-card :global(.connection-section .row) { display: flex; flex-wrap: wrap; gap: 8px; }
+  .editor-card :global(.connection-section .row > .field) { flex: 1 1 200px; }
+  .editor-card :global(.connection-section .address-row) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(96px, 20%, 132px);
+    align-items: end;
+    gap: 8px;
+  }
+  .editor-card :global(.connection-section .field) {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  .editor-card :global(.connection-section .field > input) { width: 100%; min-width: 0; }
+  .editor-card :global(.connection-section .check) { display: flex; align-items: center; gap: 8px; }
+  .editor-card :global(.connection-section textarea) { font-family: var(--term-font); resize: vertical; }
   .type-picker { min-width: 0; margin: 0; padding: 0; border: 0; }
   .type-legend {
     margin-bottom: 8px;

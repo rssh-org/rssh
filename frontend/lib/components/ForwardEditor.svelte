@@ -5,6 +5,7 @@
   import type { Profile, Group, ForwardRule } from "../stores/app.svelte.ts";
   import { toast } from "../stores/toast.svelte.ts";
   import { t, errMsg } from "../i18n/index.svelte.ts";
+  import ConnectionBasics from "./ConnectionBasics.svelte";
   import Select from "./Select.svelte";
   import { connectionCopyName } from "./connection-editor.ts";
 
@@ -24,10 +25,6 @@
     { value: "local",   label: t("forward.type.local") },
     { value: "remote",  label: t("forward.type.remote") },
     { value: "dynamic", label: t("forward.type.dynamic") },
-  ]);
-  let groupOptions = $derived([
-    { value: null, label: t("profile.none") },
-    ...groups.map((g) => ({ value: g.id, label: g.name })),
   ]);
   let rulesValid = $derived(validateRules(rules));
 
@@ -101,10 +98,12 @@
     {#if loadError}
       <div class="form-error" role="alert">{loadError}</div>
     {/if}
-    <label for="forward-name">{t("common.name")}</label>
-    <input id="forward-name" type="text" bind:value={name} placeholder={t("forward.name_placeholder")} />
-    <label for="forward-profile">{t("forward.profile")}</label>
-    <Select id="forward-profile" bind:value={profileId} options={profileOptions} placeholder={t("forward.select")} />
+    <ConnectionBasics prefix="forward" placeholder={t("forward.name_placeholder")} bind:name bind:groupId {groups}>
+      <div class="field">
+        <label for="forward-profile">{t("profile.section.connection")}</label>
+        <Select id="forward-profile" bind:value={profileId} options={profileOptions} placeholder={t("forward.select")} />
+      </div>
+    </ConnectionBasics>
     <div class="rules-header">
       <span class="rules-label">{t("forward.rules")}</span>
       <button type="button" class="btn btn-sm" onclick={() => rules.push(newRule(rules))}>{t("forward.rule_add")}</button>
@@ -119,16 +118,16 @@
         {#if rule.type === "dynamic"}
           <div class="field"><label for={`forward-local-port-${index}`}>{t("forward.local_port_socks5")}</label><input id={`forward-local-port-${index}`} type="number" min="0" max="65535" bind:value={rule.local_port} /></div>
         {:else}
-          <div class="row3">
+          <div class="rule-fields">
             <div class="field"><label for={`forward-local-port-${index}`}>{t("forward.local_port")}</label><input id={`forward-local-port-${index}`} type="number" min={rule.type === "remote" ? 1 : 0} max="65535" bind:value={rule.local_port} /></div>
-            <div class="field"><label for={`forward-remote-host-${index}`}>{t("forward.remote_host")}</label><input id={`forward-remote-host-${index}`} type="text" bind:value={rule.remote_host} /></div>
-            <div class="field"><label for={`forward-remote-port-${index}`}>{t("forward.remote_port")}</label><input id={`forward-remote-port-${index}`} type="number" min={rule.type === "remote" ? 0 : 1} max="65535" bind:value={rule.remote_port} /></div>
+            <div class="address-row">
+              <div class="field"><label for={`forward-remote-host-${index}`}>{t("forward.remote_host")}</label><input id={`forward-remote-host-${index}`} type="text" bind:value={rule.remote_host} /></div>
+              <div class="field"><label for={`forward-remote-port-${index}`}>{t("forward.remote_port")}</label><input id={`forward-remote-port-${index}`} type="number" min={rule.type === "remote" ? 0 : 1} max="65535" bind:value={rule.remote_port} /></div>
+            </div>
           </div>
         {/if}
       </fieldset>
     {/each}
-    <label for="forward-group">{t("profile.group")} {t("common.optional")}</label>
-    <Select id="forward-group" bind:value={groupId} options={groupOptions} />
     <div class="form-actions">
       <button type="button" class="btn btn-accent btn-sm" onclick={save} disabled={loading || !!loadError || saving || !name || !profileId || !rulesValid}>
         {loading ? t("common.loading") : saving ? t("common.saving") : t("common.save")}
@@ -139,9 +138,11 @@
 
 <style>
   .form { display: flex; flex-direction: column; gap: 10px; }
-  .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
-  .field { display: flex; flex-direction: column; gap: 4px; }
-  .rules-header, .rule-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .rule-fields { display: flex; flex-wrap: wrap; gap: 8px; }
+  .rule-fields > .field { flex: 1 1 116px; }
+  .rule-fields > .address-row { flex: 8 1 270px; min-width: 0; }
+  .rules-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .rule-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
   .rules-label { font-size: 12px; font-weight: 600; color: var(--text-sub); }
   .form-error {
     padding: 6px 10px;
@@ -151,5 +152,4 @@
     font-size: 12px;
   }
   .form-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 8px; }
-  @media (max-width: 640px) { .row3 { grid-template-columns: 1fr; } }
 </style>
