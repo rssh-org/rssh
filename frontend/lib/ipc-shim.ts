@@ -97,7 +97,7 @@ export function installTauriShim(): void {
     let nextEventId = 1;
     const pending = new Map<number, Pending>();
     const callbacks = new Map<number, CallbackEntry>();
-    const listeners = new Map<string, Set<number>>();                    // event name → callback ids
+    const listeners = new Map<string, Set<number>>();                    // event name → listener ids
     const eventReg = new Map<number, { event: string; cbId: number }>(); // eventId → registration
 
     let socket: WebSocket | null = null;
@@ -109,15 +109,27 @@ export function installTauriShim(): void {
         else outbox.push(s);
     };
 
+    function unregisterListener(eventId: number) {
+        // Tauri unlistens locally and via invoke. Only the first call owns cleanup.
+        const reg = eventReg.get(eventId);
+        if (!reg) return;
+        eventReg.delete(eventId);
+        callbacks.delete(reg.cbId);
+        const ids = listeners.get(reg.event);
+        ids?.delete(eventId);
+        if (!ids?.size) listeners.delete(reg.event);
+    }
+
     function dispatchEvent(event: string, payload: unknown) {
         const ids = listeners.get(event);
         if (!ids) return;
-        // Tauri delivers { event, id, payload } to each registered callback.
-        for (const cbId of [...ids]) {
-            const entry = callbacks.get(cbId);
-            if (!entry) { ids.delete(cbId); continue; }
-            entry.cb({ event, id: cbId, payload });
-            if (entry.once) { callbacks.delete(cbId); ids.delete(cbId); }
+        // Tauri's once() uses the delivered id to unregister this listener.
+        for (const id of [...ids]) {
+            const reg = eventReg.get(id);
+            if (!reg) continue;
+            const entry = callbacks.get(reg.cbId);
+            if (!entry || entry.once) unregisterListener(id);
+            entry?.cb({ event, id, payload });
         }
     }
 
@@ -264,15 +276,14 @@ export function installTauriShim(): void {
             const { event, handler } = (args ?? {}) as { event: string; handler: number };
             let set = listeners.get(event);
             if (!set) { set = new Set(); listeners.set(event, set); }
-            set.add(handler);
             const eventId = nextEventId++;
+            set.add(eventId);
             eventReg.set(eventId, { event, cbId: handler });
             return Promise.resolve(eventId);
         }
         if (cmd === "plugin:event|unlisten") {
             const { eventId } = (args ?? {}) as { eventId: number };
-            const reg = eventReg.get(eventId);
-            if (reg) { listeners.get(reg.event)?.delete(reg.cbId); eventReg.delete(eventId); }
+            unregisterListener(eventId);
             return Promise.resolve();
         }
         if (cmd === "plugin:event|emit" || cmd === "plugin:event|emit_to") {
@@ -310,13 +321,7 @@ export function installTauriShim(): void {
         },
     };
     (window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
-        unregisterListener: (_event: string, eventId: number) => {
-            const reg = eventReg.get(eventId);
-            // Delete by the registration's authoritative event name, not the
-            // caller's arg — a mismatched/empty `event` would otherwise fail to
-            // remove the entry and leak the callback (matches the path above).
-            if (reg) { listeners.get(reg.event)?.delete(reg.cbId); eventReg.delete(eventId); }
-        },
+        unregisterListener: (_event: string, eventId: number) => unregisterListener(eventId),
     };
 
     connect();

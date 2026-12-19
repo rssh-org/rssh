@@ -1,7 +1,9 @@
 //! Session 生命周期管理：前端 reconcile + 窗口销毁清理。
 
 mod command_target;
+mod registry;
 pub(crate) use command_target::{owned_command_target, CommandTarget};
+pub use registry::SessionRegistry;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -66,15 +68,11 @@ pub fn session_cleanup_status(
     let registry = locked(&state.lifecycle_sessions)?;
     let mut completed = Vec::new();
     for id in ids {
-        match registry.get(&id) {
-            Some(record) if record.owner != owner => {
-                return Err(AppError::config(
-                    "session_owner_mismatch",
-                    serde_json::json!({"id": id}),
-                ));
-            }
-            Some(record) if record.phase() != SessionPhase::Closed => {}
-            _ => completed.push(id),
+        if registry
+            .owned(&id, &owner)?
+            .is_none_or(|record| record.phase() == SessionPhase::Closed)
+        {
+            completed.push(id);
         }
     }
     Ok(completed)
@@ -842,7 +840,8 @@ pub fn reserve_resource<'a>(
 ) -> AppResult<ResourceReservation<'a>> {
     let nonce = uuid::Uuid::new_v4();
     let mut registry = locked(&state.lifecycle_sessions)?;
-    if registry.contains_key(session_id) {
+    registry.before_reserve();
+    if registry.has_id(session_id)? {
         return Err(AppError::config(
             "session_id_conflict",
             serde_json::json!({ "id": session_id }),
@@ -889,6 +888,7 @@ pub fn reserve_sftp_child<'a>(
     requester: &SessionOwner,
 ) -> AppResult<(ResourceReservation<'a>, crate::ssh::client::SshHandle)> {
     let mut registry = locked(&state.lifecycle_sessions)?;
+    registry.before_reserve();
     let parent = registry
         .get(parent_id)
         .ok_or_else(|| AppError::not_found("ssh_session_not_found_msg", serde_json::json!({})))?;
@@ -917,7 +917,7 @@ pub fn reserve_sftp_child<'a>(
         .clone();
     let session_id = loop {
         let candidate = uuid::Uuid::new_v4().to_string();
-        if !registry.contains_key(&candidate) {
+        if !registry.has_id(&candidate)? {
             break candidate;
         }
     };
@@ -968,14 +968,8 @@ pub fn owned_ready_ai_target(
 ) -> AppResult<OwnedAiTarget> {
     let registry = locked(&state.lifecycle_sessions)?;
     let record = registry
-        .get(id)
+        .owned(id, expected_owner)?
         .ok_or_else(|| AppError::not_found("session_not_found", serde_json::json!({ "id": id })))?;
-    if &record.owner != expected_owner {
-        return Err(AppError::config(
-            "session_owner_mismatch",
-            serde_json::json!({ "id": id }),
-        ));
-    }
     if record.kind != kind || record.phase() != SessionPhase::Ready {
         return Err(AppError::not_found(
             "session_not_found",
@@ -1145,6 +1139,7 @@ fn take_closed_resource(
 ) -> AppResult<(Option<ReadySession>, Option<Arc<ResourceCleanup>>)> {
     let mut registry = locked(&state.lifecycle_sessions)?;
     let Some(record) = registry.get_mut(session_id) else {
+        registry.check_retired(session_id, expected_owner, Some(expected_kind))?;
         // A frontend may cancel before its opening command was dispatched.
         return Ok((None, None));
     };
@@ -1213,6 +1208,7 @@ fn start_closing_ssh_tree(
 ) -> AppResult<Vec<Arc<ResourceCleanup>>> {
     let mut registry = locked(&state.lifecycle_sessions)?;
     let Some(parent) = registry.get(session_id) else {
+        registry.check_retired(session_id, expected_owner, Some(SessionKind::Ssh))?;
         return Ok(Vec::new());
     };
     if parent.kind != SessionKind::Ssh {
@@ -1495,7 +1491,7 @@ mod tests {
             ),
             db,
             secret_store,
-            lifecycle_sessions: Mutex::new(HashMap::new()),
+            lifecycle_sessions: Default::default(),
             sessions: Mutex::new(HashMap::new()),
             ssm_sessions: Mutex::new(HashMap::new()),
             #[cfg(any(windows, macos, linux, ohos))]
@@ -1815,6 +1811,106 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.code(), "session_id_conflict");
+    }
+
+    #[tokio::test]
+    async fn retired_sessions_release_full_records_without_allowing_reuse_or_cross_owner_close() {
+        let state = empty_state();
+        let owner = SessionOwner::Window("main".into());
+        let other = SessionOwner::Headless(uuid::Uuid::new_v4());
+        let active = reserve_generated_resource(&state, SessionKind::Ssh, owner.clone()).unwrap();
+        let mut ids = Vec::new();
+        for (kind, who) in [(SessionKind::Ssh, &owner), (SessionKind::Telnet, &other)] {
+            let reservation = reserve_generated_resource(&state, kind, who.clone()).unwrap();
+            ids.push((reservation.id().to_owned(), kind, who));
+        }
+        // A closed parent still needs to join an unfinished child's cleanup.
+        let parent = reserve_generated_resource(&state, SessionKind::Ssh, owner.clone()).unwrap();
+        let parent_id = parent.id().to_owned();
+        let pending = reserve_generated_resource(&state, SessionKind::Sftp, owner.clone()).unwrap();
+        let closing_id = pending.id().to_owned();
+        state
+            .lifecycle_sessions
+            .lock()
+            .unwrap()
+            .get_mut(&closing_id)
+            .unwrap()
+            .parent = Some(parent_id.clone());
+        drop(parent);
+        let op = pending.pending_operation().unwrap();
+        drop(pending);
+
+        for _ in 0..1024 {
+            drop(reserve_generated_resource(&state, SessionKind::Sftp, owner.clone()).unwrap());
+        }
+        active.ensure_pending().unwrap();
+        {
+            let registry = state.lifecycle_sessions.lock().unwrap();
+            assert!(registry.len() < 512, "retained {} records", registry.len());
+            assert_eq!(registry[&closing_id].phase(), SessionPhase::Closing);
+            assert_eq!(registry[&parent_id].phase(), SessionPhase::Closed);
+            assert!(ids.iter().all(|(id, _, _)| !registry.contains_key(id)));
+        }
+
+        for (id, kind, who) in ids {
+            let foreign = if who == &owner { &other } else { &owner };
+            assert_eq!(
+                reserve_resource(&state, &id, kind, foreign.clone())
+                    .err()
+                    .unwrap()
+                    .code(),
+                "session_id_conflict"
+            );
+            close_resource_and_wait(&state, &id, kind, who)
+                .await
+                .unwrap();
+            assert_eq!(
+                close_resource(&state, &id, kind, foreign)
+                    .unwrap_err()
+                    .code(),
+                "session_owner_mismatch"
+            );
+            assert_eq!(
+                close_resource(&state, &id, SessionKind::Sftp, who)
+                    .unwrap_err()
+                    .code(),
+                "session_kind_mismatch"
+            );
+            assert_eq!(
+                owned_ready_ai_target(&state, &id, kind, foreign)
+                    .err()
+                    .unwrap()
+                    .code(),
+                "session_owner_mismatch"
+            );
+            assert_eq!(
+                crate::commands::sftp_transfer::session_identity(&state, who, &id)
+                    .err()
+                    .unwrap()
+                    .code(),
+                "transfer_identity_changed"
+            );
+            assert_eq!(
+                session_cleanup_status(foreign.clone(), &state, vec![id.clone()])
+                    .unwrap_err()
+                    .code(),
+                "session_owner_mismatch"
+            );
+            assert_eq!(
+                session_cleanup_status(who.clone(), &state, vec![id.clone()]).unwrap(),
+                vec![id]
+            );
+        }
+        op.complete(Ok(()));
+        close_resource_and_wait(&state, &parent_id, SessionKind::Ssh, &owner)
+            .await
+            .unwrap();
+        for _ in 0..512 {
+            drop(reserve_generated_resource(&state, SessionKind::Forward, owner.clone()).unwrap());
+        }
+        let registry = state.lifecycle_sessions.lock().unwrap();
+        assert!(!registry.contains_key(&closing_id));
+        assert!(!registry.contains_key(&parent_id));
     }
 
     #[test]

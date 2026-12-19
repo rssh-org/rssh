@@ -2106,7 +2106,7 @@ mod tests {
             ),
             db,
             secret_store,
-            lifecycle_sessions: Mutex::new(HashMap::new()),
+            lifecycle_sessions: Default::default(),
             sessions: Mutex::new(HashMap::new()),
             pty_sessions: Mutex::new(HashMap::new()),
             serial_sessions: Mutex::new(HashMap::new()),

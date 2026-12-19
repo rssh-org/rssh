@@ -12,6 +12,7 @@
   let containerEl: HTMLDivElement;
   let terminal: Terminal;
   let fitAddon: FitAddon;
+  let destroyed = false;
 
   let events = $state<[number, string, string][]>([]);
   let playing = $state(false);
@@ -27,7 +28,7 @@
   const fileName = $derived(app.editingId() ?? "");
   let progress = $derived(totalDuration > 0 ? (elapsed / totalDuration) * 100 : 0);
 
-  onMount(async () => {
+  onMount(() => {
     terminal = new Terminal({
       cursorBlink: false,
       fontSize: theme.termFontSize(),
@@ -55,13 +56,14 @@
     // Handle actual touch input on every host; mouse/wheel remain owned by xterm.
     touchScrollCleanup = setupTouchScroll(containerEl, terminal);
 
-    if (fileName) await loadCast(fileName);
     window.addEventListener("resize", handleResize);
+    if (fileName) void loadCast(fileName);
   });
 
   function handleResize() { fitAddon?.fit(); }
 
   onDestroy(() => {
+    destroyed = true;
     stop();
     unsubscribeTheme?.();
     unsubscribeFont?.();
@@ -73,6 +75,7 @@
   async function loadCast(name: string) {
     try {
       const content = await invoke<string>("read_recording", { name });
+      if (destroyed) return;
       const lines = content.trim().split("\n");
       if (lines.length < 2) return;
 
@@ -94,6 +97,7 @@
       }
       totalDuration = events.length > 0 ? events[events.length - 1][0] : 0;
     } catch (e: any) {
+      if (destroyed) return;
       terminal.write(`\x1b[31m${t("playback.load_failed", { error: errMsg(e) })}\x1b[0m\r\n`);
     }
   }

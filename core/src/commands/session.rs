@@ -394,15 +394,9 @@ fn owned_session(
     session_id: &str,
 ) -> AppResult<client::SessionHandle> {
     let registry = locked(&state.lifecycle_sessions)?;
-    let record = registry
-        .get(session_id)
+    registry
+        .owned(session_id, owner)?
         .ok_or_else(|| AppError::not_found("session_not_found", json!({})))?;
-    if &record.owner != owner {
-        return Err(AppError::config(
-            "session_owner_mismatch",
-            json!({"id":session_id}),
-        ));
-    }
     locked(&state.sessions)?
         .get(session_id)
         .cloned()
