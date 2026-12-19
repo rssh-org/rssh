@@ -40,6 +40,9 @@ struct Cli {
 enum Cmd {
     /// Print the CLI version
     Version,
+    /// OpenSSH bridge. Stdout is the raw SSH transport.
+    #[command(hide = true)]
+    SshProxy,
     /// Show SSH, SFTP and port forwards in one running RSSH frontend
     #[command(
         after_help = "Read-only. MCP can stay off. Separate system ssh processes are not registered with RSSH."
@@ -313,6 +316,10 @@ fn main() {
         println!("{}", rssh_core::CLI_VERSION);
         return;
     }
+    if matches!(cli.command, Some(Cmd::SshProxy)) {
+        helpers::ssh_builder::run_proxy().unwrap_or_else(|e| helpers::die(format_lib_error(&e)));
+        return;
+    }
 
     let data_dir = rssh_core::db::data_dir().unwrap_or_else(|e| {
         eprintln!("error: {}", format_lib_error(&e));
@@ -330,7 +337,9 @@ fn main() {
 
     let result = match cli.command {
         None => commands::ls::cmd_list_profiles(&conn, None),
-        Some(Cmd::Version) => unreachable!("handled before database initialization"),
+        Some(Cmd::Version | Cmd::SshProxy) => {
+            unreachable!("handled before database initialization")
+        }
         Some(Cmd::Aws { action }) => commands::aws::run(&conn, action),
         Some(Cmd::Profile { action }) => match action {
             ProfileCmd::List { query } => commands::ls::cmd_list_profiles(&conn, query.as_deref()),

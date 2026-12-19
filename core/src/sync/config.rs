@@ -38,7 +38,7 @@ use crate::db::{
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    Credential, Forward, ForwardRule, Group, HighlightRule, Profile, SerialProfile, Snippet,
+    Credential, Forward, ForwardRule, Group, HighlightRule, ProfileInput, SerialProfile, Snippet,
     TelnetProfile,
 };
 use crate::secret::{cred_secret_key, telnet_login_script_key, SecretStore};
@@ -166,12 +166,12 @@ pub fn merge_import(db: &Db, ss: &dyn SecretStore, data_dir: &Path, data: &Value
     }
     if let Some(arr) = data["profiles"].as_array() {
         for item in arr {
-            match serde_json::from_value::<Profile>(item.clone()) {
-                Ok(p) => {
-                    if let Err(e) = profile::insert(db, &p) {
+            match serde_json::from_value::<ProfileInput>(item.clone()) {
+                Ok(mut input) => {
+                    if let Err(e) = profile::write_input(db, &mut input, profile::Write::Upsert) {
                         errors.push(ImportError {
                             kind: "profile",
-                            name: Some(p.name),
+                            name: Some(input.profile.name),
                             code: e.code().to_string(),
                         });
                     }
@@ -783,7 +783,7 @@ fn build_payload_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::CredentialType;
+    use crate::models::{CredentialType, Profile};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -837,6 +837,7 @@ mod tests {
             port: 22,
             credential_id: cred_id.into(),
             bastion_profile_id: None,
+            proxy: None,
             init_command: None,
             group_id: None,
             terminal_encoding: Default::default(),
@@ -990,6 +991,54 @@ mod tests {
                 exported["profiles"]
             );
         }
+    }
+
+    #[test]
+    fn proxy_sync_preserves_legacy_writes_and_requires_explicit_clear() {
+        let (db, ss, dir) = fixture();
+        let import = |p: &Value| merge_import(&db, &ss, dir.path(), &json!({ "profiles": [p] }));
+        let mut p =
+            json!({"id":"p", "name":"P", "host":"h.example", "port":22, "credential_id":"c"});
+        import(&p).unwrap();
+        let local = build_payload(&db, &ss, dir.path(), &ExportMode::LocalBackup).unwrap();
+        assert_eq!(local["profiles"][0].get("proxy"), Some(&Value::Null));
+
+        let proxy = json!({"kind":"socks5", "host":"proxy", "port":10808});
+        p["proxy"] = proxy.clone();
+        import(&p).unwrap();
+        p.as_object_mut().unwrap().remove("proxy");
+        p["name"] = json!("renamed");
+        import(&p).unwrap();
+        for mode in [
+            ExportMode::LocalBackup,
+            ExportMode::RemotePush(read_sync_prefs(&db).unwrap()),
+        ] {
+            let output = build_payload(&db, &ss, dir.path(), &mode).unwrap();
+            assert_eq!(output["profiles"][0]["name"], "renamed");
+            assert_eq!(output["profiles"][0]["proxy"], proxy);
+        }
+
+        p["proxy"] = json!({"kind":"http", "host":"proxy", "port":8080, "unknown":true});
+        assert!(import(&p).is_err());
+        // A positional row has no named fields and must not count as a legacy profile.
+        let positional = json!([
+            "p",
+            "P",
+            "h.example",
+            22,
+            "c",
+            null,
+            proxy,
+            null,
+            "utf-8",
+            null,
+            {}
+        ]);
+        assert!(import(&positional).is_err());
+        assert_eq!(json!(profile::get(&db, "p").unwrap())["proxy"], proxy);
+        p["proxy"] = Value::Null;
+        import(&p).unwrap();
+        assert_eq!(json!(profile::get(&db, "p").unwrap())["proxy"], Value::Null);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use rssh_core::error::{AppError, AppResult};
-use rssh_core::models::{Credential, Profile, SshAlgorithmCatalog};
+use rssh_core::models::{Credential, Profile, ProfileInput, SshAlgorithmCatalog};
 use rssh_core::state::AppState;
 use std::sync::Arc;
 use tauri::State;
@@ -19,14 +19,20 @@ pub fn get_profile(state: State<'_, Arc<AppState>>, id: String) -> Result<Profil
 }
 
 #[tauri::command]
-pub fn create_profile(state: State<'_, Arc<AppState>>, profile: Profile) -> Result<(), AppError> {
+pub fn create_profile(
+    state: State<'_, Arc<AppState>>,
+    profile: ProfileInput,
+) -> Result<(), AppError> {
     let runtime = tauri::async_runtime::handle();
     let _guard = runtime.inner().enter();
     rssh_core::commands::profile::create_profile(state.inner().as_ref(), profile)
 }
 
 #[tauri::command]
-pub fn update_profile(state: State<'_, Arc<AppState>>, profile: Profile) -> Result<(), AppError> {
+pub fn update_profile(
+    state: State<'_, Arc<AppState>>,
+    profile: ProfileInput,
+) -> Result<(), AppError> {
     let runtime = tauri::async_runtime::handle();
     let _guard = runtime.inner().enter();
     rssh_core::commands::profile::update_profile(state.inner().as_ref(), profile)

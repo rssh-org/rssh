@@ -23,6 +23,7 @@ pub const MAX_HOPS: usize = 8;
 /// 解析 `target` 的堡垒机链。返回顺序：入口 → 倒数第二跳。
 /// 无堡垒机返回空 `Vec`。
 pub fn resolve_chain(db: &Db, target: &Profile) -> AppResult<Vec<Profile>> {
+    super::proxy::validate(target)?;
     let mut chain: Vec<Profile> = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(target.id.clone());
@@ -54,6 +55,7 @@ pub fn resolve_chain(db: &Db, target: &Profile) -> AppResult<Vec<Profile>> {
             }
             other => other,
         })?;
+        super::proxy::validate(&bp)?;
         visited.insert(bid);
         next_id = bp.bastion_profile_id.clone();
         chain.push(bp);
@@ -84,6 +86,7 @@ mod tests {
             // 测试只关心 chain 解析，cred 是否真存在不重要，给个 placeholder。
             credential_id: "test-cred".into(),
             bastion_profile_id: bastion_id.map(|s| s.to_string()),
+            proxy: None,
             init_command: None,
             group_id: None,
             terminal_encoding: Default::default(),

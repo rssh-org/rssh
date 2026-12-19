@@ -89,7 +89,7 @@ Add monitoring, custom tools or a terminal pet in a side panel or status strip. 
 
 ## Features
 
-- **SSH** -- password, private key, SSH agent/Pageant, keyboard-interactive, jump host (ProxyJump)
+- **SSH** -- password, private key, SSH agent/Pageant, keyboard-interactive, jump host (ProxyJump), optional SOCKS5 or HTTP CONNECT proxy without authentication on the first hop
 - **Telnet** -- saved profiles, echo negotiation, line controls, expect/send login scripts
 - **Serial Console (desktop)** -- saved UART profiles, text/hex modes, flow control, login scripts, DTR/RTS/break
 - **Dynamic Discovery (Docker/K8S)** -- discover Docker containers and running Kubernetes pods through local CLI contexts, then open ephemeral exec terminals

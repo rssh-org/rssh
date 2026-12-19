@@ -27,6 +27,7 @@ async fn connect(host: &Host, base: &std::path::Path, port: u16, username: &str)
             port,
             credential_id: "temporary".into(),
             bastion_profile_id: None,
+            proxy: None,
             init_command: None,
             terminal_encoding: Default::default(),
             group_id: None,

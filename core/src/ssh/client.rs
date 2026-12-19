@@ -601,7 +601,26 @@ where
     Ok((handle, fwd))
 }
 
-/// 通过堡垒机链建立到 target 的 SSH 连接。链空则直连 target。
+/// Only the first SSH hop opens a local socket. Always verify the SSH
+/// server's host and port, even when the socket is connected to a proxy.
+async fn connect_entry(
+    ctx: DialCtx,
+    entry: &Profile,
+) -> AppResult<(client::Handle<SshHandler>, ForwardedChannelRouter)> {
+    let Some(proxy) = &entry.proxy else {
+        return ssh_connect_with_forward(ctx, entry.host.clone(), entry.port).await;
+    };
+    (ctx.log)(format!(
+        "Using {} proxy {}:{} ...",
+        proxy.kind.as_str(),
+        proxy.host,
+        proxy.port
+    ));
+    let stream = super::proxy::connect(proxy, &entry.host, entry.port, ctx.timeout_secs).await?;
+    ssh_connect_stream(ctx, stream, entry.host.clone(), entry.port).await
+}
+
+/// 通过堡垒机链建立到 target 的 SSH 连接。链空则 target 为首跳。
 /// 链中每一跳直接 authenticate；target 的 authenticate 由调用方负责。
 /// 返回 `(target_handle, target_fwd_sender)` —— remote 转发用 fwd_sender，其余可丢弃。
 ///
@@ -620,19 +639,16 @@ pub async fn establish_via_chain(
     verified_key: Option<Arc<StdMutex<Option<String>>>>,
 ) -> AppResult<(client::Handle<SshHandler>, ForwardedChannelRouter)> {
     if bastion_chain.is_empty() {
-        let target_host = target_profile.host.clone();
-        let target_port = target_profile.port;
         log(format!(
             "TCP connecting to {}:{} ...",
-            target_host, target_port
+            target_profile.host, target_profile.port
         ));
-        let (h, fwd) = ssh_connect_with_forward(
+        let (h, fwd) = connect_entry(
             DialCtx {
                 verified_key: verified_key.clone(),
                 ..dial_ctx_for_profile(&target_profile, &known_hosts_path, timeout_secs, &log, ctx)
             },
-            target_host,
-            target_port,
+            &target_profile,
         )
         .await?;
         log("TCP connected. SSH handshake OK.".to_owned());
@@ -642,16 +658,13 @@ pub async fn establish_via_chain(
     let mut hops = bastion_chain.into_iter();
     let (first_p, first_c) = hops.next().unwrap();
     let first_name = first_p.name.clone();
-    let first_host = first_p.host.clone();
-    let first_port = first_p.port;
     log(format!(
         "Connecting to bastion {} ({}:{}) ...",
-        first_name, first_host, first_port
+        first_name, first_p.host, first_p.port
     ));
-    let mut hop = ssh_connect(
+    let (mut hop, _) = connect_entry(
         dial_ctx_for_profile(&first_p, &known_hosts_path, timeout_secs, &log, ctx),
-        first_host,
-        first_port,
+        &first_p,
     )
     .await?;
     log(format!(
@@ -810,6 +823,7 @@ mod tests {
                 port,
                 credential_id: "credential".into(),
                 bastion_profile_id: None,
+                proxy: None,
                 init_command: None,
                 terminal_encoding: crate::models::TerminalEncoding::Gbk,
                 group_id: None,
@@ -909,6 +923,7 @@ mod tests {
                 port: 0,
                 credential_id: "credential".into(),
                 bastion_profile_id: None,
+                proxy: None,
                 init_command: Some("echo 😀".into()),
                 terminal_encoding: TerminalEncoding::Gbk,
                 group_id: None,

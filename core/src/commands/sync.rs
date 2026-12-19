@@ -657,6 +657,7 @@ mod tests {
             port: 22,
             credential_id: "c".into(),
             bastion_profile_id: None,
+            proxy: None,
             init_command: None,
             group_id: group.map(String::from),
             terminal_encoding: Default::default(),

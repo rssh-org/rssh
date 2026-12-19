@@ -38,6 +38,14 @@ describe("home connection details", () => {
     ]);
   });
 
+  it("shows the proxy protocol and address on the SSH profile", () => {
+    const rows = sshDetails({
+      ...profile, bastion_profile_id: null,
+      proxy: { kind: "http", host: "::1", port: 8080 },
+    }, [], []);
+    expect(rows).toContainEqual(["出站代理", "HTTP CONNECT [::1]:8080"]);
+  });
+
   it("shows every forwarding rule in the right direction", () => {
     setLocale("en");
     expect(forwardDetails({

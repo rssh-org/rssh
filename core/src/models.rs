@@ -39,6 +39,8 @@ pub struct Profile {
     ///   不再 `is_empty()` 降级到"无凭证"。
     pub credential_id: String,
     pub bastion_profile_id: Option<String>,
+    #[serde(default)]
+    pub proxy: Option<SshProxy>,
     pub init_command: Option<String>,
     #[serde(default)]
     pub terminal_encoding: TerminalEncoding,
@@ -46,6 +48,47 @@ pub struct Profile {
     pub group_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_ssh_algorithms")]
     pub algorithms: SshAlgorithms,
+}
+
+/// Older IPC and sync payloads omit the field. Only an explicit
+/// `proxy: null` requests removal of an existing route.
+pub struct ProfileInput {
+    pub(crate) profile: Profile,
+    pub(crate) keep_proxy: bool,
+}
+
+impl<'de> Deserialize<'de> for ProfileInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let fields = serde_json::Map::deserialize(deserializer)?;
+        Ok(Self {
+            keep_proxy: !fields.contains_key("proxy"),
+            profile: serde_json::from_value(fields.into()).map_err(serde::de::Error::custom)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshProxy {
+    pub kind: SshProxyKind,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SshProxyKind {
+    Socks5,
+    Http,
+}
+
+impl SshProxyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Socks5 => "socks5",
+            Self::Http => "http",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]

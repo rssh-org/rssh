@@ -2,12 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import ProfileEditor from "./ProfileEditor.svelte";
 import { setLocale } from "../i18n/index.svelte.ts";
+import type { Profile } from "../stores/app.svelte.ts";
 
 const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
 vi.mock("../stores/app.svelte.ts", () => ({
   loadCredentials: async () => [{ id: "credential", name: "Login", username: "root" }],
-  loadProfiles: async () => [],
+  loadProfiles: async () => [{ id: "jump", name: "Jump", host: "jump.example", port: 22 }],
   loadGroups: async () => [],
   navigate: vi.fn(),
 }));
@@ -24,7 +25,7 @@ const sourceProfile = {
   credential_id: "credential", bastion_profile_id: null, init_command: null,
   group_id: null, algorithms,
 };
-let profile: typeof sourceProfile & { terminal_encoding?: string };
+let profile: typeof sourceProfile & Partial<Profile>;
 let component: ReturnType<typeof mount> | undefined;
 
 async function settle() {
@@ -56,6 +57,13 @@ async function save() {
   await settle();
 }
 
+function input(id: string, value: string) {
+  const field = document.getElementById(id) as HTMLInputElement;
+  field.value = value;
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+  flushSync();
+}
+
 beforeEach(() => {
   profile = { ...sourceProfile };
   invokeMock.mockReset().mockImplementation(async (command: string) => {
@@ -77,17 +85,14 @@ describe("SSH profile terminal encoding", () => {
   it.each(["utf-8", "gbk"])("creates a profile with %s encoding", async (encoding) => {
     await render();
     expect(document.getElementById("profile-terminal-encoding")?.textContent).toContain("UTF-8");
-    for (const [id, value] of [["profile-name", "Server"], ["profile-host", "server.example"]]) {
-      const input = document.getElementById(id) as HTMLInputElement;
-      input.value = value;
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    }
+    input("profile-name", "Server");
+    input("profile-host", "server.example");
     await select("profile-credential", "Login (root)");
     if (encoding === "gbk") await select("profile-terminal-encoding", "GBK");
     await save();
 
     expect(invokeMock).toHaveBeenCalledWith("create_profile", {
-      profile: expect.objectContaining({ name: "Server", terminal_encoding: encoding }),
+      profile: expect.objectContaining({ name: "Server", terminal_encoding: encoding, proxy: null }),
     });
   });
 
@@ -115,6 +120,62 @@ describe("SSH profile terminal encoding", () => {
         name: mode === "edit" ? "Server" : "Server_copy",
         terminal_encoding: "gbk",
       }),
+    });
+  });
+});
+
+describe("SSH outbound proxy", () => {
+  const saveDisabled = () => document.querySelector<HTMLButtonElement>(".form-actions .btn-accent")!.disabled;
+
+  it.each([
+    ["SOCKS5", "socks5", "1080"], ["HTTP CONNECT", "http", "8080"],
+  ])("adds %s to a legacy profile and rejects malformed addresses and ports", async (label, kind, defaultPort) => {
+    await render({ id: "source" });
+    expect(document.getElementById("profile-proxy-host")).toBeNull();
+    await select("profile-proxy", "(none)");
+    await select("profile-proxy", label);
+    expect(document.querySelector<HTMLInputElement>("#profile-proxy-port")?.value).toBe(defaultPort);
+    expect(saveDisabled()).toBe(true);
+    for (const host of ["socks5://127.0.0.1:10808", "user:secret@proxy.example", "proxy example"]) {
+      input("profile-proxy-host", host);
+      expect(saveDisabled()).toBe(true);
+    }
+    input("profile-proxy-host", " 127.0.0.1 ");
+    for (const port of ["0", "65536", "1.5", ""]) {
+      input("profile-proxy-port", port);
+      expect(saveDisabled()).toBe(true);
+    }
+    input("profile-proxy-port", "10808");
+    await save();
+    expect(invokeMock).toHaveBeenCalledWith("update_profile", {
+      profile: expect.objectContaining({
+        credential_id: "credential",
+        proxy: { kind, host: "127.0.0.1", port: 10808 },
+      }),
+    });
+  });
+
+  it("preserves HTTP CONNECT on copy and blocks a conflicting bastion", async () => {
+    profile.proxy = { kind: "http", host: "proxy.example", port: 8888 };
+    await render({ copyFromId: "source" });
+    expect(document.getElementById("profile-proxy")?.textContent).toContain("HTTP CONNECT");
+    await select("profile-bastion", "Jump (jump.example:22)");
+    expect(saveDisabled()).toBe(true);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("bastion");
+    await select("profile-bastion", "(none)");
+    await save();
+    expect(invokeMock).toHaveBeenCalledWith("create_profile", {
+      profile: expect.objectContaining({ proxy: profile.proxy, bastion_profile_id: null }),
+    });
+  });
+
+  it("clears the proxy explicitly when switching back to direct", async () => {
+    profile.proxy = { kind: "socks5", host: "proxy.example", port: 1080 };
+    await render({ id: "source" });
+    await select("profile-proxy", "(none)");
+    await save();
+    expect(invokeMock).toHaveBeenCalledWith("update_profile", {
+      profile: expect.objectContaining({ proxy: null }),
     });
   });
 });

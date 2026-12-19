@@ -2,7 +2,8 @@
 
 use rssh_core::error::{AppError, AppResult};
 use rssh_core::models::{
-    Credential, CredentialType, Forward, ForwardRule, ForwardType, Profile, TerminalEncoding,
+    Credential, CredentialType, Forward, ForwardRule, ForwardType, Profile, SshProxy, SshProxyKind,
+    TerminalEncoding,
 };
 
 use crate::ctx::CliCtx;
@@ -56,6 +57,11 @@ pub fn cmd_add_profile(conn: &CliCtx) -> AppResult<()> {
         name,
         host,
         port,
+        proxy: if bastion_profile_id.is_none() {
+            prompt_proxy(None)?
+        } else {
+            None
+        },
         credential_id,
         bastion_profile_id,
         init_command,
@@ -66,6 +72,23 @@ pub fn cmd_add_profile(conn: &CliCtx) -> AppResult<()> {
     rssh_core::db::profile::insert(conn, &p)?;
     println!("Profile '{}' created.", p.name);
     Ok(())
+}
+
+pub(crate) fn prompt_proxy(current: Option<&SshProxy>) -> AppResult<Option<SshProxy>> {
+    let default = current.map_or("none", |p| p.kind.as_str());
+    let invalid = || AppError::config("ssh_proxy_invalid", serde_json::json!({}));
+    let (kind, port) = match prompt_default("Outbound proxy (none/socks5/http)", default).as_str() {
+        "none" => return Ok(None),
+        "socks5" => (SshProxyKind::Socks5, 1080),
+        "http" => (SshProxyKind::Http, 8080),
+        _ => return Err(invalid()),
+    };
+    let host = prompt_default("Proxy host", current.map_or("127.0.0.1", |p| &p.host));
+    let port = current.filter(|p| p.kind == kind).map_or(port, |p| p.port);
+    let port = prompt_default("Proxy port", &port.to_string())
+        .parse()
+        .map_err(|_| invalid())?;
+    Ok(Some(SshProxy { kind, host, port }))
 }
 
 pub(crate) fn prompt_terminal_encoding(current: TerminalEncoding) -> AppResult<TerminalEncoding> {

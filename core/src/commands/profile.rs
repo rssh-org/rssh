@@ -1,7 +1,8 @@
 use serde_json::json;
 
+use crate::db::profile::{self, Write};
 use crate::error::{AppError, AppResult};
-use crate::models::{Credential, Profile, SshAlgorithmCatalog};
+use crate::models::{Credential, Profile, ProfileInput, SshAlgorithmCatalog};
 use crate::secret::cred_secret_key;
 use crate::state::AppState;
 
@@ -13,12 +14,12 @@ pub fn get_profile(state: &AppState, id: String) -> Result<Profile, AppError> {
     crate::db::profile::get(&state.db, &id)
 }
 
-pub fn create_profile(state: &AppState, profile: Profile) -> Result<(), AppError> {
-    crate::db::profile::insert(&state.db, &profile)
+pub fn create_profile(state: &AppState, mut profile: ProfileInput) -> Result<(), AppError> {
+    profile::write_input(&state.db, &mut profile, Write::Upsert)
 }
 
-pub fn update_profile(state: &AppState, profile: Profile) -> Result<(), AppError> {
-    crate::db::profile::update(&state.db, &profile)
+pub fn update_profile(state: &AppState, mut profile: ProfileInput) -> Result<(), AppError> {
+    profile::write_input(&state.db, &mut profile, Write::Update)
 }
 
 pub fn delete_profile(state: &AppState, id: String) -> Result<(), AppError> {

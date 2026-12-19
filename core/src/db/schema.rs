@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 
 use crate::error::AppResult;
 
-const SCHEMA_VERSION: u32 = 38;
+const SCHEMA_VERSION: u32 = 39;
 
 fn column_exists(conn: &Connection, table: &str, col: &str) -> AppResult<bool> {
     let mut stmt = conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?;
@@ -810,6 +810,11 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
         )?;
     }
 
+    if version < 39 && table_exists(conn, "profiles")? && !column_exists(conn, "profiles", "proxy")?
+    {
+        conn.execute_batch("ALTER TABLE profiles ADD COLUMN proxy TEXT;")?;
+    }
+
     if version < SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -819,6 +824,22 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn migration_39_keeps_old_profiles_direct() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE profiles (id TEXT PRIMARY KEY);
+             INSERT INTO profiles VALUES ('existing');
+             PRAGMA user_version = 38;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let proxy: Option<String> = conn
+            .query_row("SELECT proxy FROM profiles", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(proxy, None);
+    }
+
     #[test]
     fn migration_38_preserves_sources_without_creating_instance_preferences() {
         let conn = Connection::open_in_memory().unwrap();

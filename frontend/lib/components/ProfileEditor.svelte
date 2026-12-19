@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import * as app from "../stores/app.svelte.ts";
-  import type { Credential, Profile, Group, SshAlgorithmCatalog, SshAlgorithms } from "../stores/app.svelte.ts";
+  import type { Credential, Profile, Group, SshAlgorithmCatalog, SshAlgorithms, SshProxy } from "../stores/app.svelte.ts";
   import { toast } from "../stores/toast.svelte.ts";
   import { t, errMsg } from "../i18n/index.svelte.ts";
   import type { MessageKey } from "../i18n/locales/en.ts";
@@ -32,6 +32,9 @@
   // 未选时 disabled。后端 add/edit 入口也校验，前端的禁用只是少一次往返。
   let credentialId = $state("");
   let bastionId = $state<string | null>(null);
+  let proxyKind = $state<SshProxy["kind"] | null>(null);
+  let proxyHost = $state("");
+  let proxyPort = $state<number>();
   let shellCommand = $state("");
   let terminalEncoding = $state<Profile["terminal_encoding"]>("utf-8");
   let credentials = $state<Credential[]>([]);
@@ -45,6 +48,16 @@
   let saving = $state(false);
 
   let bastionProfiles = $derived(profiles.filter(p => p.id !== id));
+  let proxyError = $derived.by(() => {
+    if (!proxyKind) return "";
+    if (bastionId) return t("error.ssh_proxy_bastion_conflict");
+    const address = proxyHost.trim();
+    if (!address || /[\s/@]/.test(address)
+      || proxyPort == null || !Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535) {
+      return t("error.ssh_proxy_invalid");
+    }
+    return "";
+  });
 
   /** 下拉选项 —— 列表动态，跟随 onMount 拉到的数据。 */
   let credentialOptions = $derived(
@@ -78,10 +91,13 @@
       // copied profile always reaches create_profile with a fresh UUID.
       const sourceId = id ?? copyFromId;
       if (sourceId) {
-        const p = await invoke<any>("get_profile", { id: sourceId });
+        const p = await invoke<Profile>("get_profile", { id: sourceId });
         name = copyFromId ? connectionCopyName(p.name) : p.name;
         host = p.host; port = p.port;
         credentialId = p.credential_id ?? ""; bastionId = p.bastion_profile_id;
+        proxyKind = p.proxy?.kind ?? null;
+        proxyHost = p.proxy?.host ?? "";
+        proxyPort = p.proxy?.port;
         shellCommand = p.init_command ?? "";
         terminalEncoding = p.terminal_encoding ?? "utf-8";
         groupId = p.group_id ?? null;
@@ -122,7 +138,7 @@
   }
 
   async function save() {
-    if (loading || loadError || saving) return;
+    if (loading || loadError || saving || proxyError) return;
     saving = true;
     try {
       const profile = {
@@ -130,6 +146,7 @@
         name, host, port,
         credential_id: credentialId,
         bastion_profile_id: bastionId || null,
+        proxy: proxyKind ? { kind: proxyKind, host: proxyHost.trim(), port: proxyPort } : null,
         init_command: shellCommand || null,
         terminal_encoding: terminalEncoding,
         group_id: groupId || null,
@@ -157,6 +174,21 @@
     <Select id="profile-credential" bind:value={credentialId} options={credentialOptions} placeholder={t("profile.select_credential")} />
     <label for="profile-bastion">{t("profile.bastion")} {t("common.optional")}</label>
     <Select id="profile-bastion" bind:value={bastionId} options={bastionOptions} />
+    <label for="profile-proxy">{t("profile.proxy")} {t("common.optional")}</label>
+    <Select id="profile-proxy" bind:value={proxyKind} options={[
+      { value: null, label: t("profile.none") },
+      { value: "socks5", label: "SOCKS5" },
+      { value: "http", label: "HTTP CONNECT" },
+    ]} onchange={(kind) => { if (kind) proxyPort ??= kind === "http" ? 8080 : 1080; }} />
+    {#if proxyKind}
+      <label for="profile-proxy-host">{t("profile.proxy_host")}</label>
+      <input id="profile-proxy-host" type="text" bind:value={proxyHost} placeholder="127.0.0.1" />
+      <label for="profile-proxy-port">{t("profile.proxy_port")}</label>
+      <input id="profile-proxy-port" type="number" bind:value={proxyPort} min="1" max="65535" />
+      {#if proxyError}
+        <p class="form-error" role="alert">{proxyError}</p>
+      {/if}
+    {/if}
     <label for="profile-group">{t("profile.group")} {t("common.optional")}</label>
     <Select id="profile-group" bind:value={groupId} options={groupOptions} />
     <label for="profile-init-command">{t("profile.init_command")} {t("common.optional")}</label>
@@ -197,7 +229,7 @@
       {/if}
     </details>
   <div class="form-actions">
-    <button type="button" class="btn btn-accent btn-sm" onclick={save} disabled={loading || !!loadError || saving || !name || !host || !credentialId || !algorithmSelectionComplete}>
+    <button type="button" class="btn btn-accent btn-sm" onclick={save} disabled={loading || !!loadError || saving || !name || !host || !credentialId || !!proxyError || !algorithmSelectionComplete}>
       {loading ? t("common.loading") : saving ? t("common.saving") : t("common.save")}
     </button>
     <button type="button" class="btn btn-sm" onclick={() => app.navigate("connections")}>{t("common.cancel")}</button>

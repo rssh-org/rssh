@@ -468,6 +468,7 @@ async fn ssh_port_authenticates_with_key_and_exchanges_shell_data() {
                 port,
                 credential_id: credential.id.clone(),
                 bastion_profile_id: None,
+                proxy: None,
                 init_command: None,
                 group_id: None,
                 algorithms: Default::default(),
