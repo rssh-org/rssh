@@ -4,15 +4,12 @@ use serde_json::json;
 use super::Db;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    validate_name, Profile, ProfileInput, SshAlgorithms, SshProxy, TerminalEncoding,
+    validate_name, Profile, ProfileInput, SshAlgorithms, SshRoute, TerminalEncoding,
 };
 
-fn read_proxy(row: &rusqlite::Row, index: usize) -> rusqlite::Result<Option<SshProxy>> {
-    // Only SQL NULL means direct. Corrupt JSON (including "null") must fail closed.
-    let Some(raw) = row.get::<_, Option<String>>(index)? else {
-        return Ok(None);
-    };
-    serde_json::from_str(&raw).map(Some).map_err(|e| {
+fn read_route(row: &rusqlite::Row, index: usize) -> rusqlite::Result<SshRoute> {
+    let raw: String = row.get(index)?;
+    serde_json::from_str(&raw).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e))
     })
 }
@@ -24,8 +21,7 @@ fn row_to_profile(row: &rusqlite::Row) -> rusqlite::Result<Profile> {
         host: row.get(2)?,
         port: row.get::<_, u32>(3)? as u16,
         credential_id: row.get(4)?,
-        bastion_profile_id: row.get(5)?,
-        proxy: read_proxy(row, 10)?,
+        route: read_route(row, 5)?,
         init_command: row.get(6)?,
         group_id: row.get(7)?,
         algorithms: parse_algorithms(row.get(8)?),
@@ -61,23 +57,15 @@ fn parse_algorithms(raw: Option<String>) -> SshAlgorithms {
     }
 }
 
-fn algorithms_json(p: &Profile) -> AppResult<String> {
-    serde_json::to_string(&p.algorithms)
-        .map_err(|e| AppError::other("serde_failed", json!({ "err": e.to_string() })))
-}
-
-fn proxy_json(p: &Profile) -> AppResult<Option<String>> {
-    p.proxy
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
+fn to_json(value: &impl serde::Serialize) -> AppResult<String> {
+    serde_json::to_string(value)
         .map_err(|e| AppError::other("serde_failed", json!({ "err": e.to_string() })))
 }
 
 pub fn list(db: &Db) -> AppResult<Vec<Profile>> {
     let conn = db.lock()?;
     let mut stmt = conn.prepare(
-        "SELECT id, name, host, port, credential_id, bastion_profile_id, init_command, group_id, algorithms, terminal_encoding, proxy FROM profiles ORDER BY name ASC",
+        "SELECT id, name, host, port, credential_id, route, init_command, group_id, algorithms, terminal_encoding FROM profiles ORDER BY name ASC",
     )?;
     let rows = stmt.query_map([], |row| row_to_profile(row))?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -90,7 +78,7 @@ pub fn get(db: &Db, id: &str) -> AppResult<Profile> {
 
 fn get_tx(conn: &rusqlite::Connection, id: &str) -> AppResult<Profile> {
     conn.query_row(
-        "SELECT id, name, host, port, credential_id, bastion_profile_id, init_command, group_id, algorithms, terminal_encoding, proxy FROM profiles WHERE id = ?1",
+        "SELECT id, name, host, port, credential_id, route, init_command, group_id, algorithms, terminal_encoding FROM profiles WHERE id = ?1",
         params![id],
         |row| row_to_profile(row),
     ).map_err(|e| match e {
@@ -124,15 +112,14 @@ fn validate_for_write(p: &Profile) -> AppResult<()> {
 
 pub fn insert_tx(conn: &rusqlite::Connection, p: &Profile) -> AppResult<()> {
     validate_for_write(p)?;
-    let algorithms = algorithms_json(p)?;
     conn.execute(
-        "INSERT INTO profiles (id, name, host, port, credential_id, bastion_profile_id, init_command, group_id, algorithms, terminal_encoding, proxy) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+        "INSERT INTO profiles (id, name, host, port, credential_id, route, init_command, group_id, algorithms, terminal_encoding) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
          ON CONFLICT(id) DO UPDATE SET \
          name=excluded.name, host=excluded.host, port=excluded.port, \
-         credential_id=excluded.credential_id, bastion_profile_id=excluded.bastion_profile_id, \
-         init_command=excluded.init_command, group_id=excluded.group_id, algorithms=excluded.algorithms, terminal_encoding=excluded.terminal_encoding, proxy=excluded.proxy",
-        params![p.id, p.name, p.host, p.port as u32, p.credential_id, p.bastion_profile_id, p.init_command, p.group_id, algorithms, p.terminal_encoding.as_str(), proxy_json(p)?],
+         credential_id=excluded.credential_id, route=excluded.route, \
+         init_command=excluded.init_command, group_id=excluded.group_id, algorithms=excluded.algorithms, terminal_encoding=excluded.terminal_encoding",
+        params![p.id, p.name, p.host, p.port as u32, p.credential_id, to_json(&p.route)?, p.init_command, p.group_id, to_json(&p.algorithms)?, p.terminal_encoding.as_str()],
     )?;
     Ok(())
 }
@@ -142,51 +129,62 @@ pub fn insert(db: &Db, p: &Profile) -> AppResult<()> {
     insert_tx(&conn, p)
 }
 
-pub(crate) enum Write {
+pub(crate) enum Write<'a> {
     Upsert,
-    Update,
+    Update(Option<&'a Profile>),
 }
 
-/// Validate the merged route and write it in the same transaction.
-pub(crate) fn write_input(db: &Db, input: &mut ProfileInput, action: Write) -> AppResult<()> {
+pub(crate) fn write_input(db: &Db, input: &mut ProfileInput, action: Write<'_>) -> AppResult<()> {
     let p = &mut input.profile;
     db.with_transaction(|tx| {
-        if input.keep_proxy {
-            p.proxy = tx
-                .query_row("SELECT proxy FROM profiles WHERE id = ?1", [&p.id], |row| {
-                    read_proxy(row, 0)
+        // Old editors cannot read route. A blank selection on edit must not
+        // clear a saved jump or proxy. Imports can still restore a direct route.
+        let keep_route = input.legacy
+            && matches!(action, Write::Update(_))
+            && matches!(p.route, SshRoute::Direct {});
+        if keep_route || input.keep_proxy {
+            let existing = tx
+                .query_row("SELECT route FROM profiles WHERE id = ?1", [&p.id], |row| {
+                    read_route(row, 0)
                 })
-                .optional()?
-                .flatten();
+                .optional()?;
+            if let Some(route) = existing.filter(|r| keep_route || r.proxy().is_some()) {
+                if matches!(p.route, SshRoute::Bastion { .. }) {
+                    return Err(AppError::config("ssh_route_invalid", json!({})));
+                }
+                p.route = route;
+            }
         }
         match action {
             Write::Upsert => insert_tx(tx, p),
-            Write::Update => update_tx(tx, p),
+            Write::Update(previous) => update_tx(tx, p, previous),
         }
     })
 }
 
 pub fn update(db: &Db, p: &Profile) -> AppResult<()> {
     let conn = db.lock()?;
-    update_tx(&conn, p)
+    update_tx(&conn, p, None)
 }
 
-/// A stale editor must not overwrite a route changed by another window or sync.
 pub fn update_if_unchanged(db: &Db, previous: &Profile, p: &Profile) -> AppResult<()> {
-    db.with_transaction(|tx| {
-        if get_tx(tx, &p.id)? != *previous {
+    db.with_transaction(|tx| update_tx(tx, p, Some(previous)))
+}
+
+fn update_tx(
+    conn: &rusqlite::Connection,
+    p: &Profile,
+    previous: Option<&Profile>,
+) -> AppResult<()> {
+    if let Some(previous) = previous {
+        if get_tx(conn, &p.id)? != *previous {
             return Err(AppError::config("profile_changed", json!({})));
         }
-        update_tx(tx, p)
-    })
-}
-
-fn update_tx(conn: &rusqlite::Connection, p: &Profile) -> AppResult<()> {
+    }
     validate_for_write(p)?;
-    let algorithms = algorithms_json(p)?;
     conn.execute(
-        "UPDATE profiles SET name=?1, host=?2, port=?3, credential_id=?4, bastion_profile_id=?5, init_command=?6, group_id=?7, algorithms=?8, terminal_encoding=?9, proxy=?10 WHERE id=?11",
-        params![p.name, p.host, p.port as u32, p.credential_id, p.bastion_profile_id, p.init_command, p.group_id, algorithms, p.terminal_encoding.as_str(), proxy_json(p)?, p.id],
+        "UPDATE profiles SET name=?1, host=?2, port=?3, credential_id=?4, route=?5, init_command=?6, group_id=?7, algorithms=?8, terminal_encoding=?9 WHERE id=?10",
+        params![p.name, p.host, p.port as u32, p.credential_id, to_json(&p.route)?, p.init_command, p.group_id, to_json(&p.algorithms)?, p.terminal_encoding.as_str(), p.id],
     )?;
     Ok(())
 }
@@ -229,8 +227,7 @@ mod tests {
             host: "h.example".into(),
             port: 22,
             credential_id: "c1".into(),
-            bastion_profile_id: None,
-            proxy: None,
+            route: crate::models::SshRoute::Direct {},
             init_command: None,
             terminal_encoding: Default::default(),
             group_id: None,
@@ -251,18 +248,20 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_proxy_does_not_fall_back_to_direct() {
+    fn corrupt_route_does_not_fall_back_to_direct() {
         let db = Db::open_in_memory().unwrap();
         insert(&db, &mk("p1", "alpha")).unwrap();
         for raw in [
             "",
             "null",
             "{}",
+            r#"{"kind":"direct","host":"proxy"}"#,
+            r#"{"kind":"bastion"}"#,
             r#"{"kind":"invalid","host":"proxy","port":1080}"#,
         ] {
             db.lock()
                 .unwrap()
-                .execute("UPDATE profiles SET proxy = ?1", [raw])
+                .execute("UPDATE profiles SET route = ?1", [raw])
                 .unwrap();
             assert!(get(&db, "p1").is_err());
             assert!(list(&db).is_err());

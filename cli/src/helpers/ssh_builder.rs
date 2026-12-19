@@ -7,7 +7,7 @@ use std::io::Write;
 use std::process::Command;
 
 use rssh_core::error::{AppError, AppResult};
-use rssh_core::models::{Credential, CredentialType, Profile, SshProxy};
+use rssh_core::models::{Credential, CredentialType, Profile, SshRoute};
 use serde::{Deserialize, Serialize};
 
 use super::cred::load_cred_secrets;
@@ -26,7 +26,8 @@ pub fn build_ssh_command(
     leaf_cred: &Credential,
 ) -> AppResult<Vec<tempfile::NamedTempFile>> {
     let chain = rssh_core::bastion::resolve_chain(conn, profile)?;
-    let proxy = chain.first().unwrap_or(profile).proxy.clone();
+    let entry = chain.first().unwrap_or(profile).route.clone();
+    let via_proxy = entry.proxy().is_some();
     let mut key_files = Vec::new();
     let mut jumps = Vec::new();
     let mut hops = Vec::new();
@@ -41,7 +42,7 @@ pub fn build_ssh_command(
             .filter(|_| c.credential_type == CredentialType::Key)
             .map(|pem| write_temp_key(conn, pem))
             .transpose()?;
-        if proxy.is_some() {
+        if via_proxy {
             jumps.push(Jump {
                 host: hop.host,
                 port: hop.port,
@@ -75,14 +76,14 @@ pub fn build_ssh_command(
         }
     }
 
-    if let Some(proxy) = proxy {
+    if via_proxy {
         let timeout = rssh_core::db::settings::get(conn, "connect_timeout")?
             .and_then(|s| s.parse().ok())
             .unwrap_or(rssh_core::ssh::client::DEFAULT_CONNECT_TIMEOUT);
         configure_proxy(
             cmd,
             &ProxyRoute {
-                proxy,
+                proxy: entry,
                 timeout,
                 jumps,
                 host: profile.host.clone(),
@@ -100,7 +101,7 @@ pub fn build_ssh_command(
 // of the validated route through ssh -W. Private keys stay in their temp files.
 #[derive(Serialize, Deserialize)]
 struct ProxyRoute {
-    proxy: SshProxy,
+    proxy: SshRoute,
     timeout: u64,
     host: String,
     port: u16,
@@ -153,9 +154,10 @@ fn configure_proxy(cmd: &mut Command, route: &ProxyRoute) -> AppResult<()> {
 }
 
 pub fn run_proxy() -> AppResult<()> {
-    let mut route: ProxyRoute = std::env::var(ROUTE)
+    let mut route = std::env::var(ROUTE)
         .ok()
-        .and_then(|value| serde_json::from_str(&value).ok())
+        .and_then(|value| serde_json::from_str::<ProxyRoute>(&value).ok())
+        .filter(|route| matches!(route.proxy, SshRoute::Socks5 { .. } | SshRoute::Http { .. }))
         .ok_or_else(|| AppError::config("ssh_proxy_invalid", serde_json::json!({})))?;
     if let Some(jump) = route.jumps.pop() {
         let target = format!("[{}]:{}", route.host, route.port);
@@ -278,12 +280,15 @@ mod tests {
         db::credential::insert(&conn, &login).unwrap();
         let mut entry: Profile = serde_json::from_value(json!({
             "id":"entry", "name":"entry", "host":"entry.invalid", "port":2200, "credential_id":"login",
+            "route":{"kind":"direct"},
         })).unwrap();
         db::profile::insert(&conn, &entry).unwrap();
         let mut target = entry.clone();
         target.id = "target".into();
         target.host = "target.invalid".into();
-        target.bastion_profile_id = Some(entry.id.clone());
+        target.route = SshRoute::Bastion {
+            profile_id: entry.id.clone(),
+        };
         let args = |p: &Profile| {
             let mut cmd = Command::new("ssh");
             build_ssh_command(&mut cmd, &conn, p, &login).unwrap();
@@ -304,21 +309,16 @@ mod tests {
             ]
         );
 
-        entry.proxy = Some(
-            serde_json::from_value(json!({
-                "kind":"socks5", "host":"proxy.invalid", "port":1080
-            }))
-            .unwrap(),
-        );
+        entry.route = SshRoute::Socks5 {
+            host: "proxy.invalid".into(),
+            port: 1080,
+        };
         let proxied = args(&entry);
         assert!(proxied
             .iter()
             .any(|a| a.starts_with("ProxyCommand=") && a.ends_with(" ssh-proxy")));
         assert!(proxied.iter().any(|a| a == "ControlPath=none"));
         assert!(proxied.iter().any(|a| a == "ConnectTimeout=13"));
-        target.proxy = entry.proxy.clone();
-        assert!(build_ssh_command(&mut Command::new("ssh"), &conn, &target, &login).is_err());
-        target.proxy = None;
 
         let key = Credential {
             id: "key".into(),
@@ -342,6 +342,7 @@ mod tests {
         let route = route.unwrap().to_str().unwrap();
         assert!(!route.contains("synthetic-private-key"));
         let route: serde_json::Value = serde_json::from_str(route).unwrap();
+        assert_eq!(route["proxy"], json!(entry.route));
         assert_eq!(route["host"], "target.invalid");
         assert_eq!(route["jumps"][0]["host"], "entry.invalid");
         assert_eq!(route["jumps"][0]["key"], files[0].path().to_str().unwrap());

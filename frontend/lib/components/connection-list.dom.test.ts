@@ -25,7 +25,7 @@ const importedProfile: Profile = {
   host: "prod.example.com",
   port: 22,
   credential_id: "credential-1",
-  bastion_profile_id: null,
+  route: { kind: "direct" },
   init_command: null,
   terminal_encoding: "utf-8",
   group_id: null,

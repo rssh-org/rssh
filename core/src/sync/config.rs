@@ -836,8 +836,7 @@ mod tests {
             host: "h.example".into(),
             port: 22,
             credential_id: cred_id.into(),
-            bastion_profile_id: None,
-            proxy: None,
+            route: crate::models::SshRoute::Direct {},
             init_command: None,
             group_id: None,
             terminal_encoding: Default::default(),
@@ -994,17 +993,27 @@ mod tests {
     }
 
     #[test]
-    fn proxy_sync_preserves_legacy_writes_and_requires_explicit_clear() {
+    fn route_sync_reads_legacy_profiles_and_exports_only_route() {
         let (db, ss, dir) = fixture();
         let import = |p: &Value| merge_import(&db, &ss, dir.path(), &json!({ "profiles": [p] }));
         let mut p =
             json!({"id":"p", "name":"P", "host":"h.example", "port":22, "credential_id":"c"});
+        let route =
+            || serde_json::to_value(profile::get(&db, "p").unwrap()).unwrap()["route"].clone();
         import(&p).unwrap();
-        let local = build_payload(&db, &ss, dir.path(), &ExportMode::LocalBackup).unwrap();
-        assert_eq!(local["profiles"][0].get("proxy"), Some(&Value::Null));
+        assert_eq!(route(), json!({"kind":"direct"}));
+        p["bastion_profile_id"] = json!("jump");
+        import(&p).unwrap();
+        assert_eq!(route(), json!({"kind":"bastion","profile_id":"jump"}));
+        p["bastion_profile_id"] = Value::Null;
+        import(&p).unwrap();
+        assert_eq!(route(), json!({"kind":"direct"}));
 
-        let proxy = json!({"kind":"socks5", "host":"proxy", "port":10808});
+        let proxy = json!({"kind":"socks5","host":"proxy","port":10808});
+        p["bastion_profile_id"] = json!("jump");
         p["proxy"] = proxy.clone();
+        assert!(import(&p).is_err());
+        p["bastion_profile_id"] = Value::Null;
         import(&p).unwrap();
         p.as_object_mut().unwrap().remove("proxy");
         p["name"] = json!("renamed");
@@ -1014,14 +1023,25 @@ mod tests {
             ExportMode::RemotePush(read_sync_prefs(&db).unwrap()),
         ] {
             let output = build_payload(&db, &ss, dir.path(), &mode).unwrap();
-            assert_eq!(output["profiles"][0]["name"], "renamed");
-            assert_eq!(output["profiles"][0]["proxy"], proxy);
+            let row = &output["profiles"][0];
+            assert_eq!(row["name"], "renamed");
+            assert_eq!(row["route"], proxy);
+            assert!(row.get("proxy").is_none() && row.get("bastion_profile_id").is_none());
         }
-
-        p["proxy"] = json!({"kind":"http", "host":"proxy", "port":8080, "unknown":true});
+        p["route"] = json!({"kind":"direct"});
         assert!(import(&p).is_err());
-        // A positional row has no named fields and must not count as a legacy profile.
-        let positional = json!([
+        p.as_object_mut().unwrap().remove("bastion_profile_id");
+        for invalid in [
+            Value::Null,
+            json!({"kind":"bogus"}),
+            json!({"kind":"direct","profile_id":"jump"}),
+            json!({"kind":"http","host":"proxy","port":8080,"unknown":true}),
+            json!({"kind":"bastion","profile_id":"jump","host":"proxy"}),
+        ] {
+            p["route"] = invalid;
+            assert!(import(&p).is_err());
+        }
+        assert!(import(&json!([
             "p",
             "P",
             "h.example",
@@ -1033,12 +1053,12 @@ mod tests {
             "utf-8",
             null,
             {}
-        ]);
-        assert!(import(&positional).is_err());
-        assert_eq!(json!(profile::get(&db, "p").unwrap())["proxy"], proxy);
-        p["proxy"] = Value::Null;
+        ]))
+        .is_err());
+        assert_eq!(route(), proxy);
+        p["route"] = json!({"kind":"direct"});
         import(&p).unwrap();
-        assert_eq!(json!(profile::get(&db, "p").unwrap())["proxy"], Value::Null);
+        assert_eq!(route(), p["route"]);
     }
 
     #[test]

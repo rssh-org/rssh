@@ -1139,7 +1139,7 @@ const zh: Messages = {
   "error.ssh_host_key_changed": "{host}:{port} 的主机密钥已变更，连接已拒绝。如确认安全（如服务器重装），请在终端中重连，按提示输入 'replace' 信任新密钥；SFTP / 端口转发等后台连接需先在终端走完此流程。",
   "error.ssh_connect_failed": "连接失败：{err}",
   "error.ssh_proxy_invalid": "代理和 SSH 服务器地址只能填写主机名或 IP，端口请单独填写，范围为 1 到 65535。",
-  "error.ssh_proxy_bastion_conflict": "此连接已使用堡垒机。请在第一跳堡垒机上配置代理，并清除此处的代理。",
+  "error.ssh_route_invalid": "SSH 连接方式无效。",
   "error.ssh_proxy_connect_failed": "代理连接失败：{err}",
   "error.ssh_proxy_timeout": "代理连接超时（{secs} 秒）。",
   "error.ssh_proxy_auth_required": "此代理要求认证。RSSH 仅支持免认证代理。",

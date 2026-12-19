@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration};
 
 use crate::error::{locked, AppError, AppResult};
-use crate::models::{Credential, Profile, TerminalEncoding};
+use crate::models::{Credential, Profile, SshRoute, TerminalEncoding};
 use crate::terminal::capture::OutputTap;
 use crate::terminal::recorder::Recorder;
 
@@ -607,16 +607,16 @@ async fn connect_entry(
     ctx: DialCtx,
     entry: &Profile,
 ) -> AppResult<(client::Handle<SshHandler>, ForwardedChannelRouter)> {
-    let Some(proxy) = &entry.proxy else {
+    if matches!(entry.route, SshRoute::Direct {}) {
         return ssh_connect_with_forward(ctx, entry.host.clone(), entry.port).await;
+    }
+    let Some((kind, host, port)) = entry.route.proxy() else {
+        // A resolved entry cannot depend on another bastion.
+        return Err(AppError::config("ssh_route_invalid", json!({})));
     };
-    (ctx.log)(format!(
-        "Using {} proxy {}:{} ...",
-        proxy.kind.as_str(),
-        proxy.host,
-        proxy.port
-    ));
-    let stream = super::proxy::connect(proxy, &entry.host, entry.port, ctx.timeout_secs).await?;
+    (ctx.log)(format!("Using {kind} proxy {host}:{port} ..."));
+    let stream =
+        super::proxy::connect(&entry.route, &entry.host, entry.port, ctx.timeout_secs).await?;
     ssh_connect_stream(ctx, stream, entry.host.clone(), entry.port).await
 }
 
@@ -822,8 +822,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port,
                 credential_id: "credential".into(),
-                bastion_profile_id: None,
-                proxy: None,
+                route: SshRoute::Direct {},
                 init_command: None,
                 terminal_encoding: crate::models::TerminalEncoding::Gbk,
                 group_id: None,
@@ -922,8 +921,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 0,
                 credential_id: "credential".into(),
-                bastion_profile_id: None,
-                proxy: None,
+                route: SshRoute::Direct {},
                 init_command: Some("echo 😀".into()),
                 terminal_encoding: TerminalEncoding::Gbk,
                 group_id: None,

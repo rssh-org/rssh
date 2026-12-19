@@ -2,14 +2,14 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::models::Profile;
+use crate::models::{Profile, SshRoute};
 use crate::ssh::client::{establish_via_chain, null_logger};
 use crate::ssh::{bastion, client, proxy, test_support};
 
 fn profile(listener: &TcpListener, kind: &str) -> Profile {
     serde_json::from_value(json!({
         "id":"test", "name":"test", "host":"ssh.internal.invalid", "port":2222,
-        "credential_id":"ssh", "proxy":{
+        "credential_id":"ssh", "route":{
             "kind":kind, "host":"127.0.0.1", "port":listener.local_addr().unwrap().port()
         }
     }))
@@ -59,7 +59,7 @@ async fn expect_bytes(s: &mut TcpStream, expected: &[u8]) {
 #[tokio::test]
 async fn http_connect_preserves_ipv6_authority_and_pipelined_banner() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = profile(&listener, "http").proxy.unwrap();
+    let proxy = profile(&listener, "http").route;
     let responder = tokio::spawn(async move {
         let (mut s, _) = listener.accept().await.unwrap();
         expect_bytes(
@@ -83,7 +83,7 @@ async fn http_connect_preserves_ipv6_authority_and_pipelined_banner() {
 #[tokio::test]
 async fn socks_no_auth_and_ipv4_connect_denial() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = profile(&listener, "socks5").proxy.unwrap();
+    let proxy = profile(&listener, "socks5").route;
     let responder = tokio::spawn(async move {
         let (mut s, _) = listener.accept().await.unwrap();
         expect_bytes(&mut s, &[5, 1, 0]).await;
@@ -101,7 +101,7 @@ async fn socks_no_auth_and_ipv4_connect_denial() {
 #[tokio::test]
 async fn stalled_proxy_is_bounded_by_connect_timeout() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = profile(&listener, "socks5").proxy.unwrap();
+    let proxy = profile(&listener, "socks5").route;
     let error = proxy::connect(&proxy, "target", 22, 1).await.unwrap_err();
     assert_eq!(error.code(), "ssh_proxy_timeout");
 }
@@ -127,7 +127,7 @@ async fn proxy_auth_and_malformed_http_responses_fail_without_echoing_headers() 
         ),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = profile(&listener, "http").proxy.unwrap();
+        let proxy = profile(&listener, "http").route;
         let responder = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
             expect_bytes(
@@ -191,28 +191,71 @@ async fn proxy_connections_authenticate_ssh_only_against_the_target_key() {
 }
 
 #[tokio::test]
+async fn proxy_transport_rejects_non_proxy_routes() {
+    for route in [
+        SshRoute::Direct {},
+        SshRoute::Bastion {
+            profile_id: "jump".into(),
+        },
+    ] {
+        let err = proxy::connect(&route, "target.invalid", 22, 2)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "ssh_route_invalid");
+    }
+}
+
+#[tokio::test]
+async fn unresolved_bastion_never_dials_the_target() {
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = serde_json::from_value(json!({
+        "id":"leaf", "name":"leaf", "host":"127.0.0.1", "port":target.local_addr().unwrap().port(),
+        "credential_id":"ssh", "route":{"kind":"bastion","profile_id":"missing"}
+    }))
+    .unwrap();
+    let result = establish_via_chain(
+        Vec::new(),
+        profile,
+        Default::default(),
+        1,
+        null_logger(),
+        None,
+        None,
+    );
+    tokio::select! {
+        _ = target.accept() => panic!("attempted a direct connection"),
+        result = result => assert_eq!(result.err().unwrap().code(), "ssh_route_invalid"),
+    }
+}
+
+#[tokio::test]
 async fn proxy_is_only_used_for_the_first_bastion() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let entry = profile(&listener, "socks5");
-    let mut target = entry.clone();
-    target.id = "leaf".into();
-    target.host = "leaf.invalid".into();
-    target.bastion_profile_id = Some(entry.id.clone());
+    let via = |id: &str, previous: &str| -> Profile {
+        serde_json::from_value(json!({
+            "id":id, "name":id, "host":format!("{id}.invalid"), "port":22,
+            "credential_id":"ssh", "route":{"kind":"bastion","profile_id":previous}
+        }))
+        .unwrap()
+    };
+    let mid = via("mid", &entry.id);
+    let target = via("leaf", &mid.id);
     let db = crate::db::Db::open_in_memory().unwrap();
     crate::db::profile::insert(&db, &entry).unwrap();
-    assert_eq!(
-        bastion::resolve_chain(&db, &target).unwrap_err().code(),
-        "ssh_proxy_bastion_conflict"
-    );
-    target.proxy = None;
+    crate::db::profile::insert(&db, &mid).unwrap();
     let chain = bastion::resolve_chain(&db, &target).unwrap();
+    assert_eq!(chain, [entry, mid]);
     let responder = tokio::spawn(async move {
         let (mut s, _) = listener.accept().await.unwrap();
         expect_bytes(&mut s, &[5, 1, 0]).await;
         s.write_all(&[5, 0xff]).await.unwrap();
     });
     let result = establish_via_chain(
-        vec![(chain[0].clone(), test_support::echo_ssh_credential())],
+        chain
+            .into_iter()
+            .map(|p| (p, test_support::echo_ssh_credential()))
+            .collect(),
         target,
         Default::default(),
         2,
@@ -237,7 +280,10 @@ async fn endpoints_reject_urls_userinfo_headers_and_invalid_ports() {
         "",
     ] {
         let mut invalid = p.clone();
-        invalid.proxy.as_mut().unwrap().host = bad.into();
+        invalid.route = SshRoute::Http {
+            host: bad.into(),
+            port: 8080,
+        };
         assert!(proxy::validate(&invalid).is_err());
         invalid = p.clone();
         invalid.host = bad.into();
@@ -247,6 +293,9 @@ async fn endpoints_reject_urls_userinfo_headers_and_invalid_ports() {
     invalid.port = 0;
     assert!(proxy::validate(&invalid).is_err());
     invalid = p;
-    invalid.proxy.as_mut().unwrap().port = 0;
+    invalid.route = SshRoute::Http {
+        host: "proxy".into(),
+        port: 0,
+    };
     assert!(proxy::validate(&invalid).is_err());
 }

@@ -2145,7 +2145,7 @@ mod tests {
         .unwrap();
         let direct = get();
         let mut proxied = direct.clone();
-        proxied["proxy"] = json!({"kind":"socks5","host":"proxy.example","port":1080});
+        proxied["route"] = json!({"kind":"socks5","host":"proxy.example","port":1080});
         run(
             "update_profile",
             json!({"previous":direct,"profile":proxied}),
@@ -2167,7 +2167,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_proxy_survives_legacy_ipc_writes() {
+    fn profile_routes_survive_legacy_ipc_writes() {
         let (state, _dir) = test_state();
         let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -2179,7 +2179,7 @@ mod tests {
         for cmd in ["update_profile", "create_profile"] {
             run(cmd, json!({"profile":profile})).unwrap();
             assert_eq!(
-                run("get_profile", json!({"id":"p"})).unwrap()["proxy"],
+                run("get_profile", json!({"id":"p"})).unwrap()["route"],
                 proxy
             );
         }
@@ -2188,9 +2188,24 @@ mod tests {
         profile["proxy"] = Value::Null;
         run("update_profile", json!({"profile":profile})).unwrap();
         assert_eq!(
-            run("list_profiles", json!({})).unwrap()[0]["proxy"],
-            Value::Null
+            run("list_profiles", json!({})).unwrap()[0]["route"],
+            json!({"kind":"bastion","profile_id":"jump"})
         );
+
+        // Editors that do not understand route send an empty selection on rename.
+        profile["name"] = json!("Renamed");
+        profile["bastion_profile_id"] = Value::Null;
+        let mut v38 = profile.clone();
+        v38.as_object_mut().unwrap().remove("proxy");
+        for legacy in [v38, profile] {
+            run("update_profile", json!({"profile":legacy})).unwrap();
+            let saved = run("get_profile", json!({"id":"p"})).unwrap();
+            assert_eq!(saved["name"], "Renamed");
+            assert_eq!(
+                saved["route"],
+                json!({"kind":"bastion","profile_id":"jump"})
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

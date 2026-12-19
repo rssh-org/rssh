@@ -65,7 +65,7 @@ beforeEach(() => {
   app.localPty = true;
   app.setActivePane.mockImplementation((paneId: string) => { app.activePane = paneId; });
   app.loadProfiles.mockResolvedValue([
-    { id: "profile:one", name: "Production", host: "example.com", port: 22, credential_id: "credential:one", group_id: null },
+    { id: "profile:one", name: "Production", host: "example.com", port: 22, credential_id: "credential:one", group_id: null, route: { kind: "direct" } },
   ]);
 });
 
@@ -147,8 +147,8 @@ describe("Home card details", () => {
 
   it("switches the preview directly between cards on consecutive long presses", async () => {
     app.loadProfiles.mockResolvedValue([
-      { id: "a", name: "A", host: "one.example", port: 22 },
-      { id: "b", name: "B", host: "two.example", port: 22 },
+      { id: "a", name: "A", host: "one.example", port: 22, route: { kind: "direct" } },
+      { id: "b", name: "B", host: "two.example", port: 22, route: { kind: "direct" } },
     ]);
     const home = await renderHome("home:a");
     vi.useFakeTimers();

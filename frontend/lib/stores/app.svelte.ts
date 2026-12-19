@@ -104,14 +104,13 @@ export interface SshAlgorithmCatalog {
   defaults: SshAlgorithms;
   supported: SshAlgorithms;
 }
-export interface SshProxy {
-  kind: "socks5" | "http";
-  host: string; port: number;
-}
+export type SshRoute =
+  | { kind: "direct" }
+  | { kind: "bastion"; profile_id: string }
+  | { kind: "socks5" | "http"; host: string; port: number };
 export interface Profile {
   id: string; name: string; host: string; port: number;
-  credential_id: string; bastion_profile_id: string | null; init_command: string | null;
-  proxy?: SshProxy | null;
+  credential_id: string; route: SshRoute; init_command: string | null;
   terminal_encoding: "utf-8" | "gbk";
   group_id: string | null;
   algorithms: SshAlgorithms;

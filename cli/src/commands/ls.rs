@@ -32,13 +32,8 @@ pub fn cmd_list_profiles(conn: &CliCtx, query: Option<&str>) -> AppResult<()> {
             .map(|c| c.username.as_str())
             .unwrap_or("?");
         let mut label = format!("{} ({}@{}:{})", p.name, user, p.host, p.port);
-        if let Some(proxy) = &p.proxy {
-            label.push_str(&format!(
-                " via {} {}:{}",
-                proxy.kind.as_str(),
-                proxy.host,
-                proxy.port
-            ));
+        if let Some((kind, host, port)) = p.route.proxy() {
+            label.push_str(&format!(" via {kind} {host}:{port}"));
         }
         if let Some(g) = p
             .group_id

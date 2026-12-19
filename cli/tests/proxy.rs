@@ -5,7 +5,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use rssh_core::db::{self, Db};
-use rssh_core::models::{Credential, CredentialType};
+use rssh_core::models::{Credential, CredentialType, SshRoute};
 
 #[tokio::test]
 async fn proxy_bridge_forwards_domains_and_propagates_denial() {
@@ -42,6 +42,29 @@ async fn proxy_bridge_forwards_domains_and_propagates_denial() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("ssh_proxy_http_status"));
     server.await.unwrap();
+}
+
+#[test]
+fn proxy_bridge_rejects_non_proxy_routes_before_starting_a_jump() {
+    let home = tempfile::tempdir().unwrap();
+    for proxy in [
+        serde_json::json!({"kind":"direct"}),
+        serde_json::json!({"kind":"bastion","profile_id":"gateway"}),
+    ] {
+        let route = serde_json::json!({
+            "proxy": proxy, "host":"ssh.invalid", "port":22, "timeout":2,
+            "jumps":[{"host":"jump.invalid", "port":22, "username":"alice"}],
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_rssh-cli"))
+            .env("HOME", home.path())
+            .env("PATH", home.path())
+            .env("RSSH_PROXY_ROUTE", route.to_string())
+            .arg("ssh-proxy")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("ssh_proxy_invalid"));
+    }
 }
 
 #[test]
@@ -91,6 +114,13 @@ fn profile_add_edit_and_list_preserve_routes_until_explicitly_changed() {
         "box\nbox.invalid\n2201\n1\n\n\nsocks5\nproxy.invalid\n1180\n",
         true,
     );
+    let box_json = serde_json::to_value(&db::profile::list(&db).unwrap()[0]).unwrap();
+    assert_eq!(
+        box_json["route"],
+        serde_json::json!({"kind":"socks5", "host":"proxy.invalid", "port":1180})
+    );
+    assert!(box_json.get("proxy").is_none());
+    assert!(box_json.get("bastion_profile_id").is_none());
     assert!(list().contains("via socks5 proxy.invalid:1180"));
     edit("", true);
     edit("unknown", false);
@@ -106,21 +136,20 @@ fn profile_add_edit_and_list_preserve_routes_until_explicitly_changed() {
     gateway.id = "gateway".into();
     gateway.name = "gateway".into();
     db::profile::insert(&db, &gateway).unwrap();
-    box_profile.bastion_profile_id = Some(gateway.id);
+    box_profile.route = SshRoute::Bastion {
+        profile_id: gateway.id,
+    };
     db::profile::update(&db, &box_profile).unwrap();
-    let saved = || db::profile::get(&db, &box_profile.id).unwrap();
+    let saved = || db::profile::get(&db, &box_profile.id).unwrap().route;
     edit("", true);
-    assert_eq!(saved().bastion_profile_id, box_profile.bastion_profile_id);
+    assert_eq!(saved(), box_profile.route);
     for input in ["y", "y\n", "y\nsocks5", "y\nhttp\nproxy.invalid"] {
         edit(input, false);
-        assert_eq!(saved().bastion_profile_id, box_profile.bastion_profile_id);
-        assert!(saved().proxy.is_none());
+        assert_eq!(saved(), box_profile.route);
     }
     edit("y\ndirect", true);
-    assert!(saved().bastion_profile_id.is_none());
-    assert!(saved().proxy.is_none());
+    assert_eq!(saved(), SshRoute::Direct {});
     db::profile::update(&db, &box_profile).unwrap();
     edit("y\nsocks5\nproxy.invalid\n", true);
-    assert!(saved().bastion_profile_id.is_none());
-    assert_eq!(saved().proxy.unwrap().port, 1080);
+    assert!(matches!(saved(), SshRoute::Socks5 { port: 1080, .. }));
 }

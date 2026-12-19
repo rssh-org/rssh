@@ -38,9 +38,7 @@ pub struct Profile {
     ///   `credential::get(&id)`，引用错就 fail-fast 报 `*_cred_not_found`，
     ///   不再 `is_empty()` 降级到"无凭证"。
     pub credential_id: String,
-    pub bastion_profile_id: Option<String>,
-    #[serde(default)]
-    pub proxy: Option<SshProxy>,
+    pub route: SshRoute,
     pub init_command: Option<String>,
     #[serde(default)]
     pub terminal_encoding: TerminalEncoding,
@@ -50,44 +48,62 @@ pub struct Profile {
     pub algorithms: SshAlgorithms,
 }
 
-/// Older IPC and sync payloads omit the field. Only an explicit
-/// `proxy: null` requests removal of an existing route.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum SshRoute {
+    Direct {},
+    Bastion { profile_id: String },
+    Socks5 { host: String, port: u16 },
+    Http { host: String, port: u16 },
+}
+
+impl SshRoute {
+    pub fn proxy(&self) -> Option<(&'static str, &str, u16)> {
+        match self {
+            Self::Socks5 { host, port } => Some(("socks5", host, *port)),
+            Self::Http { host, port } => Some(("http", host, *port)),
+            Self::Direct {} | Self::Bastion { .. } => None,
+        }
+    }
+}
+
+/// Accept older IPC and sync payloads at the boundary. Only route is exported.
 pub struct ProfileInput {
     pub(crate) profile: Profile,
+    pub(crate) legacy: bool,
     pub(crate) keep_proxy: bool,
 }
 
 impl<'de> Deserialize<'de> for ProfileInput {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let fields = serde_json::Map::deserialize(deserializer)?;
-        Ok(Self {
-            keep_proxy: !fields.contains_key("proxy"),
-            profile: serde_json::from_value(fields.into()).map_err(serde::de::Error::custom)?,
-        })
-    }
-}
+        use serde::de::Error;
+        use serde_json::{json, Value};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct SshProxy {
-    pub kind: SshProxyKind,
-    pub host: String,
-    pub port: u16,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum SshProxyKind {
-    Socks5,
-    Http,
-}
-
-impl SshProxyKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Socks5 => "socks5",
-            Self::Http => "http",
+        let mut fields = serde_json::Map::deserialize(deserializer)?;
+        let legacy = !fields.contains_key("route");
+        let keep_proxy = legacy && !fields.contains_key("proxy");
+        if legacy {
+            let bastion = fields.remove("bastion_profile_id").unwrap_or_default();
+            let proxy = fields.remove("proxy").unwrap_or_default();
+            let route = match (bastion, proxy) {
+                (Value::Null, Value::Null) => json!({"kind":"direct"}),
+                (Value::String(id), Value::Null) => json!({"kind":"bastion","profile_id":id}),
+                (Value::Null, proxy)
+                    if matches!(proxy["kind"].as_str(), Some("socks5" | "http")) =>
+                {
+                    proxy
+                }
+                _ => return Err(D::Error::custom("invalid legacy SSH route")),
+            };
+            fields.insert("route".into(), route);
+        } else if fields.contains_key("bastion_profile_id") || fields.contains_key("proxy") {
+            return Err(D::Error::custom("conflicting SSH routes"));
         }
+        Ok(Self {
+            legacy,
+            keep_proxy,
+            profile: serde_json::from_value(fields.into()).map_err(D::Error::custom)?,
+        })
     }
 }
 
@@ -735,7 +751,9 @@ mod tests {
             "id": "p1", "name": "P1", "host": "h.example", "port": 22,
             "credential_id": "c1", "bastion_profile_id": null, "init_command": null
         });
-        let legacy: Profile = serde_json::from_value(value.clone()).unwrap();
+        let legacy = serde_json::from_value::<ProfileInput>(value.clone())
+            .unwrap()
+            .profile;
         assert_eq!(
             serde_json::to_value(legacy).unwrap()["terminal_encoding"],
             "utf-8"
@@ -743,14 +761,16 @@ mod tests {
 
         for encoding in ["utf-8", "gbk"] {
             value["terminal_encoding"] = serde_json::json!(encoding);
-            let profile: Profile = serde_json::from_value(value.clone()).unwrap();
+            let profile = serde_json::from_value::<ProfileInput>(value.clone())
+                .unwrap()
+                .profile;
             assert_eq!(
                 serde_json::to_value(profile).unwrap()["terminal_encoding"],
                 encoding
             );
         }
         value["terminal_encoding"] = serde_json::json!("invalid");
-        assert!(serde_json::from_value::<Profile>(value).is_err());
+        assert!(serde_json::from_value::<ProfileInput>(value).is_err());
     }
 
     /// DB credentials.type 列存的就是这套小写字符串——CLI 直接读 DB（AGENT.md P5）。
@@ -853,7 +873,7 @@ mod tests {
             "host": "h.example",
             "port": 22,
             "credential_id": "c1",
-            "bastion_profile_id": null,
+            "route": {"kind":"direct"},
             "init_command": null,
             "group_id": null,
             "algorithms": { "kex": "not-a-list" }

@@ -1136,7 +1136,7 @@ const en = {
   "error.ssh_host_key_changed": "Host key for {host}:{port} has changed; connection rejected. If safe (e.g. server reinstalled), reconnect via the SSH terminal and type 'replace' when prompted; SFTP/port-forward background connections require finishing this flow in the terminal first.",
   "error.ssh_connect_failed": "Connect failed: {err}",
   "error.ssh_proxy_invalid": "For both hosts, enter only a hostname or IP address. Enter each port separately (1–65535).",
-  "error.ssh_proxy_bastion_conflict": "This profile uses a bastion. Set the proxy on the first bastion in the chain and clear it here.",
+  "error.ssh_route_invalid": "Invalid SSH connection method.",
   "error.ssh_proxy_connect_failed": "Proxy connection failed: {err}",
   "error.ssh_proxy_timeout": "Proxy connection timed out after {secs}s.",
   "error.ssh_proxy_auth_required": "This proxy requires authentication. RSSH only supports proxies without authentication.",

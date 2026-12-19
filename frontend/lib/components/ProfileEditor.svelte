@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import * as app from "../stores/app.svelte.ts";
-  import type { Credential, Profile, Group, SshAlgorithmCatalog, SshAlgorithms, SshProxy } from "../stores/app.svelte.ts";
+  import type { Credential, Profile, Group, SshAlgorithmCatalog, SshAlgorithms, SshRoute } from "../stores/app.svelte.ts";
   import { toast } from "../stores/toast.svelte.ts";
   import { t, errMsg } from "../i18n/index.svelte.ts";
   import type { MessageKey } from "../i18n/locales/en.ts";
@@ -33,13 +33,15 @@
   // credential_id 必填：空串 placeholder 仅用于 select 初始值，Save 按钮在
   // 未选时 disabled。后端 add/edit 入口也校验，前端的禁用只是少一次往返。
   let credentialId = $state("");
-  let method = $state<"direct" | "bastion" | SshProxy["kind"]>("direct");
-  let bastionId = $state<string | null>(null);
-  const proxies = $state({
-    socks5: { host: "", port: 1080 },
-    http: { host: "", port: 8080 },
+  let method = $state<SshRoute["kind"]>("direct");
+  const routes = $state<Record<SshRoute["kind"], SshRoute>>({
+    direct: { kind: "direct" },
+    bastion: { kind: "bastion", profile_id: "" },
+    socks5: { kind: "socks5", host: "", port: 1080 },
+    http: { kind: "http", host: "", port: 8080 },
   });
-  let proxy = $derived(method === "socks5" || method === "http" ? proxies[method] : null);
+  const route = $derived(routes[method]);
+  const proxy = $derived(route.kind === "socks5" || route.kind === "http" ? route : null);
   let shellCommand = $state("");
   let terminalEncoding = $state<Profile["terminal_encoding"]>("utf-8");
   let credentials = $state<Credential[]>([]);
@@ -83,7 +85,7 @@
   );
   let canSave = $derived(!loading && !loadError && !saving && !!name && !!host && !!credentialId
     && algorithmSelectionComplete && !proxyError
-    && (method !== "bastion" || bastionOptions.some(p => p.value === bastionId)));
+    && (route.kind !== "bastion" || bastionOptions.some(p => p.value === route.profile_id)));
 
   onMount(async () => {
     try {
@@ -102,9 +104,10 @@
         if (id) previous = p;
         name = copyFromId ? connectionCopyName(p.name) : p.name;
         host = p.host; port = p.port;
-        credentialId = p.credential_id ?? ""; bastionId = p.bastion_profile_id;
-        method = p.proxy?.kind ?? (bastionId == null ? "direct" : "bastion");
-        if (p.proxy) proxies[p.proxy.kind] = { ...p.proxy };
+        credentialId = p.credential_id ?? "";
+        if (!p.route || !Object.keys(routes).includes(p.route.kind)) throw new Error(t("error.ssh_route_invalid"));
+        method = p.route.kind;
+        routes[method] = { ...p.route };
         shellCommand = p.init_command ?? "";
         terminalEncoding = p.terminal_encoding ?? "utf-8";
         groupId = p.group_id ?? null;
@@ -148,12 +151,11 @@
     if (!canSave) return;
     saving = true;
     try {
-      const profile = {
+      const profile: Profile = {
         id: id ?? crypto.randomUUID(),
         name, host, port,
         credential_id: credentialId,
-        bastion_profile_id: method === "bastion" ? bastionId : null,
-        proxy: proxy ? { kind: method, host: proxy.host.trim(), port: proxy.port } : null,
+        route: proxy ? { ...proxy, host: proxy.host.trim() } : route,
         init_command: shellCommand || null,
         terminal_encoding: terminalEncoding,
         group_id: groupId || null,
@@ -199,10 +201,10 @@
           ]} />
         </div>
       </div>
-      {#if method === "bastion"}
+      {#if route.kind === "bastion"}
         <div class="field">
           <label for="profile-bastion">{t("profile.bastion")}</label>
-          <Select id="profile-bastion" bind:value={bastionId} options={bastionOptions}
+          <Select id="profile-bastion" bind:value={route.profile_id} options={bastionOptions}
             disabled={!bastionOptions.length}
             placeholder={t(bastionOptions.length ? "profile.select_bastion" : "profile.no_bastion")} />
         </div>

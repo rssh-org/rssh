@@ -6,19 +6,21 @@ use tokio::time::{timeout, Duration};
 use tokio_socks::tcp::Socks5Stream;
 
 use crate::error::{AppError, AppResult};
-use crate::models::{Profile, SshProxy, SshProxyKind};
+use crate::models::{Profile, SshRoute};
 
 pub fn validate(profile: &Profile) -> AppResult<()> {
-    let Some(proxy) = &profile.proxy else {
-        return Ok(());
-    };
-    if profile.bastion_profile_id.is_some() {
-        return Err(AppError::config("ssh_proxy_bastion_conflict", json!({})));
+    match &profile.route {
+        SshRoute::Bastion { profile_id } if profile_id.trim().is_empty() => {
+            Err(AppError::config("ssh_route_invalid", json!({})))
+        }
+        SshRoute::Direct {} | SshRoute::Bastion { .. } => Ok(()),
+        SshRoute::Socks5 { host, port } | SshRoute::Http { host, port } => {
+            validate_endpoints(host, *port, &profile.host, profile.port)
+        }
     }
-    validate_endpoints(proxy, &profile.host, profile.port)
 }
 
-fn validate_endpoints(proxy: &SshProxy, host: &str, port: u16) -> AppResult<()> {
+fn validate_endpoints(proxy_host: &str, proxy_port: u16, host: &str, port: u16) -> AppResult<()> {
     // Only a host, never a URL, userinfo, a port or injected HTTP headers.
     let valid = |name: &str| {
         name.parse::<std::net::Ipv6Addr>().is_ok()
@@ -28,7 +30,7 @@ fn validate_endpoints(proxy: &SshProxy, host: &str, port: u16) -> AppResult<()> 
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')))
     };
-    if !valid(host) || !valid(&proxy.host) || port == 0 || proxy.port == 0 {
+    if !valid(host) || !valid(proxy_host) || port == 0 || proxy_port == 0 {
         return Err(AppError::config("ssh_proxy_invalid", json!({})));
     }
     Ok(())
@@ -39,31 +41,33 @@ fn failed(e: impl std::fmt::Display) -> AppError {
 }
 
 pub async fn connect(
-    proxy: &SshProxy,
+    route: &SshRoute,
     host: &str,
     port: u16,
     timeout_secs: u64,
 ) -> AppResult<BufReader<TcpStream>> {
-    validate_endpoints(proxy, host, port)?;
+    let Some((_, proxy_host, proxy_port)) = route.proxy() else {
+        return Err(AppError::config("ssh_route_invalid", json!({})));
+    };
+    validate_endpoints(proxy_host, proxy_port, host, port)?;
     timeout(Duration::from_secs(timeout_secs), async {
-        let socket = TcpStream::connect((proxy.host.as_str(), proxy.port))
+        let socket = TcpStream::connect((proxy_host, proxy_port))
             .await
             .map_err(failed)?;
-        match proxy.kind {
-            SshProxyKind::Socks5 => {
-                use tokio_socks::Error;
-                let stream = Socks5Stream::connect_with_socket(socket, (host, port))
-                    .await
-                    .map_err(|e| match e {
-                        Error::AuthorizationRequired | Error::NoAcceptableAuthMethods => {
-                            AppError::ssh("ssh_proxy_auth_required", json!({}))
-                        }
-                        other => failed(other),
-                    })?;
-                Ok(BufReader::new(stream.into_inner()))
-            }
-            SshProxyKind::Http => http_connect(socket, host, port).await,
+        if matches!(route, SshRoute::Http { .. }) {
+            return http_connect(socket, host, port).await;
         }
+
+        use tokio_socks::Error;
+        let stream = Socks5Stream::connect_with_socket(socket, (host, port))
+            .await
+            .map_err(|e| match e {
+                Error::AuthorizationRequired | Error::NoAcceptableAuthMethods => {
+                    AppError::ssh("ssh_proxy_auth_required", json!({}))
+                }
+                other => failed(other),
+            })?;
+        Ok(BufReader::new(stream.into_inner()))
     })
     .await
     .map_err(|_| AppError::ssh("ssh_proxy_timeout", json!({"secs": timeout_secs})))?

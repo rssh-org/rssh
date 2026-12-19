@@ -34,12 +34,12 @@ export function sshDetails(profile: Profile, credentials: Credential[], profiles
     [t("aws.connection_method"), t("connection.type.ssh")],
     ...credentialDetails(profile.credential_id, credentials),
   ];
-  if (profile.bastion_profile_id) {
-    const bastion = profiles.find(p => p.id === profile.bastion_profile_id);
+  const { route } = profile;
+  if (route.kind === "bastion") {
+    const bastion = profiles.find(p => p.id === route.profile_id);
     rows.push([t("profile.bastion"), bastion?.name ?? "—"]);
-  }
-  if (profile.proxy) {
-    const { kind, host, port } = profile.proxy;
+  } else if (route.kind === "socks5" || route.kind === "http") {
+    const { kind, host, port } = route;
     const address = host.includes(":") ? `[${host}]` : host;
     rows.push([t("profile.proxy"), `${kind === "http" ? "HTTP CONNECT" : "SOCKS5"} ${address}:${port}`]);
   }

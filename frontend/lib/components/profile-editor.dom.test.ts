@@ -25,7 +25,7 @@ const algorithms = {
 };
 const sourceProfile = {
   id: "source", name: "Server", host: "server.example", port: 22,
-  credential_id: "credential", bastion_profile_id: null, init_command: null,
+  credential_id: "credential", route: { kind: "direct" as const }, init_command: null,
   group_id: null, algorithms,
 };
 let profile: Partial<Profile>;
@@ -174,7 +174,7 @@ describe("SSH profile terminal encoding", () => {
     await save();
 
     expect(invokeMock).toHaveBeenCalledWith("create_profile", {
-      profile: expect.objectContaining({ name: "Server", terminal_encoding: encoding, proxy: null }),
+      profile: expect.objectContaining({ name: "Server", terminal_encoding: encoding, route: { kind: "direct" } }),
     });
   });
 
@@ -223,9 +223,16 @@ describe("SSH connection method", () => {
       .toEqual(["Direct", "SSH jump host", "SOCKS5", "HTTP CONNECT"]);
   });
 
+  it.each([undefined, { kind: "future" }])("blocks editing a missing or unknown route (%j)", async (route) => {
+    profile.route = route as Profile["route"];
+    await render({ id: "source" });
+    expect(document.querySelector(".load-error")).not.toBeNull();
+    expect(saveDisabled()).toBe(true);
+  });
+
   it.each([
     ["SOCKS5", "socks5", "1080"], ["HTTP CONNECT", "http", "8080"],
-  ])("adds %s to a legacy profile and rejects malformed addresses and ports", async (label, kind, defaultPort) => {
+  ])("adds %s to a direct profile and rejects malformed addresses and ports", async (label, kind, defaultPort) => {
     await render({ id: "source" });
     expect(document.getElementById("profile-connection-method")?.textContent).toContain("Direct");
     await choose(label);
@@ -249,13 +256,13 @@ describe("SSH connection method", () => {
       previous: sourceProfile,
       profile: expect.objectContaining({
         credential_id: "credential",
-        proxy: { kind, host: "127.0.0.1", port: 10808 },
+        route: { kind, host: "127.0.0.1", port: 10808 },
       }),
     });
   });
 
   it("validates both endpoints for a proxy and keeps the original route while editing", async () => {
-    profile.proxy = { kind: "http", host: "proxy.example", port: 8080 };
+    profile.route = { kind: "http", host: "proxy.example", port: 8080 };
     await render({ id: "source" });
     input("profile-host", "server.example:22");
     expect(saveDisabled()).toBe(true);
@@ -268,16 +275,16 @@ describe("SSH connection method", () => {
     input("profile-port", "2222");
     await save();
     expect(invokeMock).toHaveBeenCalledWith("update_profile", {
-      previous: { ...sourceProfile, proxy: { kind: "http", host: "proxy.example", port: 8080 } },
+      previous: { ...sourceProfile, route: { kind: "http", host: "proxy.example", port: 8080 } },
       profile: expect.objectContaining({
         host: "2001:db8::1", port: 2222,
-        proxy: { kind: "http", host: "::ffff:192.0.2.1", port: 8080 },
+        route: { kind: "http", host: "::ffff:192.0.2.1", port: 8080 },
       }),
     });
   });
 
   it("keeps each protocol's port while editing a copy and saves only the selected method", async () => {
-    profile.proxy = { kind: "http", host: "proxy.example", port: 8888 };
+    profile.route = { kind: "http", host: "proxy.example", port: 8888 };
     await render({ copyFromId: "source" });
     expect(document.getElementById("profile-connection-method")?.textContent).toContain("HTTP CONNECT");
     await choose("SOCKS5");
@@ -287,12 +294,12 @@ describe("SSH connection method", () => {
     await choose("HTTP CONNECT");
     await save();
     expect(invokeMock).toHaveBeenCalledWith("create_profile", {
-      profile: expect.objectContaining({ proxy: profile.proxy, bastion_profile_id: null }),
+      profile: { ...profile, id: expect.any(String), name: "Server_copy", terminal_encoding: "utf-8" },
     });
   });
 
   it("requires a jump host when switching from a proxy and clears the proxy on save", async () => {
-    profile.proxy = { kind: "socks5", host: "proxy.example", port: 1080 };
+    profile.route = { kind: "socks5", host: "proxy.example", port: 1080 };
     await render({ id: "source" });
     await choose("SSH jump host");
     expect(document.querySelector("#profile-proxy-host, #profile-proxy-port")).toBeNull();
@@ -301,12 +308,12 @@ describe("SSH connection method", () => {
     await save();
     expect(invokeMock).toHaveBeenCalledWith("update_profile", {
       previous: profile,
-      profile: expect.objectContaining({ bastion_profile_id: "jump", proxy: null }),
+      profile: { ...sourceProfile, terminal_encoding: "utf-8", route: { kind: "bastion", profile_id: "jump" } },
     });
   });
 
-  it("restores a legacy jump host and clears it when switching to a proxy", async () => {
-    profile.bastion_profile_id = "jump";
+  it("restores a jump host and clears it when switching to a proxy", async () => {
+    profile.route = { kind: "bastion", profile_id: "jump" };
     await render({ id: "source" });
     expect(document.getElementById("profile-connection-method")?.textContent).toContain("SSH jump host");
     expect(document.getElementById("profile-bastion")?.textContent).toContain("Jump (jump.example:22)");
@@ -316,14 +323,13 @@ describe("SSH connection method", () => {
     expect(invokeMock).toHaveBeenCalledWith("update_profile", {
       previous: profile,
       profile: expect.objectContaining({
-        bastion_profile_id: null,
-        proxy: { kind: "socks5", host: "proxy.example", port: 1080 },
+        route: { kind: "socks5", host: "proxy.example", port: 1080 },
       }),
     });
   });
 
   it("does not silently make a missing jump host direct", async () => {
-    profile.bastion_profile_id = "deleted";
+    profile.route = { kind: "bastion", profile_id: "deleted" };
     await render({ id: "source" });
     expect(document.getElementById("profile-bastion")).not.toBeNull();
     expect(saveDisabled()).toBe(true);
@@ -331,12 +337,12 @@ describe("SSH connection method", () => {
     await save();
     expect(invokeMock).toHaveBeenCalledWith("update_profile", {
       previous: profile,
-      profile: expect.objectContaining({ bastion_profile_id: null, proxy: null }),
+      profile: expect.objectContaining({ route: { kind: "direct" } }),
     });
   });
 
   it("clears an invalid proxy explicitly when switching back to direct", async () => {
-    profile.proxy = { kind: "socks5", host: "proxy.example", port: 1080 };
+    profile.route = { kind: "socks5", host: "proxy.example", port: 1080 };
     await render({ id: "source" });
     input("profile-proxy-port", "");
     expect(saveDisabled()).toBe(true);
@@ -344,7 +350,7 @@ describe("SSH connection method", () => {
     await save();
     expect(invokeMock).toHaveBeenCalledWith("update_profile", {
       previous: profile,
-      profile: expect.objectContaining({ bastion_profile_id: null, proxy: null }),
+      profile: expect.objectContaining({ route: { kind: "direct" } }),
     });
   });
 });

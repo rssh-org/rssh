@@ -23,13 +23,7 @@ pub fn update_profile(
     mut input: ProfileInput,
     previous: Option<Profile>,
 ) -> Result<(), AppError> {
-    let Some(previous) = previous else {
-        return profile::write_input(&state.db, &mut input, Write::Update);
-    };
-    if input.keep_proxy {
-        input.profile.proxy.clone_from(&previous.proxy);
-    }
-    profile::update_if_unchanged(&state.db, &previous, &input.profile)
+    profile::write_input(&state.db, &mut input, Write::Update(previous.as_ref()))
 }
 
 pub fn delete_profile(state: &AppState, id: String) -> Result<(), AppError> {
