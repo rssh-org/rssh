@@ -93,6 +93,21 @@
     padding: 16px;
     margin-bottom: 12px;
   }
+  .editor-card :global(.connection-section) {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+    margin: 0;
+    padding: 10px;
+    border: 1px solid var(--divider);
+    border-radius: 6px;
+  }
+  .editor-card :global(.connection-section > legend) {
+    padding: 0 4px;
+    color: var(--text-sub);
+    font-size: 12px;
+  }
   .type-picker { min-width: 0; margin: 0; padding: 0; border: 0; }
   .type-legend {
     margin-bottom: 8px;

@@ -502,6 +502,9 @@ const en = {
   "home.detail.summary": "Details",
 
   // ── Profile editor ──
+  "profile.section.general": "General",
+  "profile.section.connection": "SSH connection",
+  "profile.section.terminal": "Terminal",
   "profile.name": "Name",
   "profile.host": "Host",
   "profile.port": "Port",

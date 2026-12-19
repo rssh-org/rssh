@@ -504,6 +504,9 @@ const zh: Messages = {
   "home.detail.summary": "详情",
 
   // ── Profile 编辑器 ──
+  "profile.section.general": "基本信息",
+  "profile.section.connection": "SSH 连接",
+  "profile.section.terminal": "终端",
   "profile.name": "名称",
   "profile.host": "主机",
   "profile.port": "端口",

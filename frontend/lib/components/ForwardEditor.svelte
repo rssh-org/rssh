@@ -110,7 +110,7 @@
       <button type="button" class="btn btn-sm" onclick={() => rules.push(newRule(rules))}>{t("forward.rule_add")}</button>
     </div>
     {#each rules as rule, index (rule)}
-      <fieldset class="rule">
+      <fieldset class="connection-section">
         <legend>{t("forward.rule")} {index + 1}</legend>
         <div class="rule-head">
           <Select id={`forward-type-${index}`} bind:value={rule.type} options={forwardTypeOptions} />
@@ -143,8 +143,6 @@
   .field { display: flex; flex-direction: column; gap: 4px; }
   .rules-header, .rule-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .rules-label { font-size: 12px; font-weight: 600; color: var(--text-sub); }
-  .rule { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 10px; border: 1px solid var(--divider); border-radius: 6px; }
-  .rule legend { padding: 0 4px; color: var(--text-sub); font-size: 12px; }
   .form-error {
     padding: 6px 10px;
     border-radius: 4px;

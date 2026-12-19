@@ -166,44 +166,85 @@
     {#if loadError}
       <div class="form-error load-error" role="alert">{loadError}</div>
     {/if}
-    <label for="profile-name">{t("profile.name")}</label>
-    <input id="profile-name" type="text" bind:value={name} placeholder={t("profile.placeholder.name")} />
-    <label for="profile-host">{t("profile.host")}</label>
-    <input id="profile-host" type="text" bind:value={host} placeholder={t("profile.placeholder.host")} />
-    <label for="profile-port">{t("profile.port")}</label>
-    <input id="profile-port" type="number" bind:value={port} min="1" max="65535" />
-    <label for="profile-credential">{t("profile.credential")}</label>
-    <Select id="profile-credential" bind:value={credentialId} options={credentialOptions} placeholder={t("profile.select_credential")} />
-    <label for="profile-connection-method">{t("profile.connection_method")}</label>
-    <Select id="profile-connection-method" bind:value={method} options={[
-      { value: "direct", label: t("profile.direct") },
-      { value: "bastion", label: t("profile.jump_host") },
-      { value: "socks5", label: "SOCKS5" },
-      { value: "http", label: "HTTP CONNECT" },
-    ]} />
-    {#if method === "bastion"}
-      <label for="profile-bastion">{t("profile.bastion")}</label>
-      <Select id="profile-bastion" bind:value={bastionId} options={bastionOptions}
-        disabled={!bastionOptions.length}
-        placeholder={t(bastionOptions.length ? "profile.select_bastion" : "profile.no_bastion")} />
-    {:else if proxy}
-      <label for="profile-proxy-host">{t("profile.proxy_host")}</label>
-      <input id="profile-proxy-host" type="text" bind:value={proxy.host} placeholder="127.0.0.1" />
-      <label for="profile-proxy-port">{t("profile.proxy_port")}</label>
-      <input id="profile-proxy-port" type="number" bind:value={proxy.port} min="1" max="65535" />
-      {#if proxyError}
-        <p class="form-error" role="alert">{proxyError}</p>
+    <fieldset class="connection-section">
+      <legend>{t("profile.section.general")}</legend>
+      <div class="row">
+        <div class="field">
+          <label for="profile-name">{t("profile.name")}</label>
+          <input id="profile-name" type="text" bind:value={name} placeholder={t("profile.placeholder.name")} />
+        </div>
+        <div class="field">
+          <label for="profile-group">{t("profile.group")} {t("common.optional")}</label>
+          <Select id="profile-group" bind:value={groupId} options={groupOptions} />
+        </div>
+      </div>
+    </fieldset>
+    <fieldset class="connection-section">
+      <legend>{t("profile.section.connection")}</legend>
+      <div class="address-row">
+        <div class="field">
+          <label for="profile-host">{t("profile.host")}</label>
+          <input id="profile-host" type="text" bind:value={host} placeholder={t("profile.placeholder.host")} />
+        </div>
+        <div class="field">
+          <label for="profile-port">{t("profile.port")}</label>
+          <input id="profile-port" type="number" bind:value={port} min="1" max="65535" />
+        </div>
+      </div>
+      <div class="row">
+        <div class="field">
+          <label for="profile-credential">{t("profile.credential")}</label>
+          <Select id="profile-credential" bind:value={credentialId} options={credentialOptions} placeholder={t("profile.select_credential")} />
+        </div>
+        <div class="field">
+          <label for="profile-connection-method">{t("profile.connection_method")}</label>
+          <Select id="profile-connection-method" bind:value={method} options={[
+            { value: "direct", label: t("profile.direct") },
+            { value: "bastion", label: t("profile.jump_host") },
+            { value: "socks5", label: "SOCKS5" },
+            { value: "http", label: "HTTP CONNECT" },
+          ]} />
+        </div>
+      </div>
+      {#if method === "bastion"}
+        <div class="field">
+          <label for="profile-bastion">{t("profile.bastion")}</label>
+          <Select id="profile-bastion" bind:value={bastionId} options={bastionOptions}
+            disabled={!bastionOptions.length}
+            placeholder={t(bastionOptions.length ? "profile.select_bastion" : "profile.no_bastion")} />
+        </div>
+      {:else if proxy}
+        <div class="address-row">
+          <div class="field">
+            <label for="profile-proxy-host">{t("profile.proxy_host")}</label>
+            <input id="profile-proxy-host" type="text" bind:value={proxy.host} placeholder="127.0.0.1" />
+          </div>
+          <div class="field">
+            <label for="profile-proxy-port">{t("profile.proxy_port")}</label>
+            <input id="profile-proxy-port" type="number" bind:value={proxy.port} min="1" max="65535" />
+          </div>
+        </div>
+        {#if proxyError}
+          <p class="form-error" role="alert">{proxyError}</p>
+        {/if}
       {/if}
-    {/if}
-    <label for="profile-group">{t("profile.group")} {t("common.optional")}</label>
-    <Select id="profile-group" bind:value={groupId} options={groupOptions} />
-    <label for="profile-init-command">{t("profile.init_command")} {t("common.optional")}</label>
-    <input id="profile-init-command" type="text" bind:value={shellCommand} placeholder={t("profile.placeholder.init")} />
-    <label for="profile-terminal-encoding">{t("profile.terminal_encoding")}</label>
-    <Select id="profile-terminal-encoding" bind:value={terminalEncoding} options={[
-      { value: "utf-8", label: "UTF-8" },
-      { value: "gbk", label: "GBK" },
-    ]} />
+    </fieldset>
+    <fieldset class="connection-section">
+      <legend>{t("profile.section.terminal")}</legend>
+      <div class="row">
+        <div class="field">
+          <label for="profile-init-command">{t("profile.init_command")} {t("common.optional")}</label>
+          <input id="profile-init-command" type="text" bind:value={shellCommand} placeholder={t("profile.placeholder.init")} />
+        </div>
+        <div class="field">
+          <label for="profile-terminal-encoding">{t("profile.terminal_encoding")}</label>
+          <Select id="profile-terminal-encoding" bind:value={terminalEncoding} options={[
+            { value: "utf-8", label: "UTF-8" },
+            { value: "gbk", label: "GBK" },
+          ]} />
+        </div>
+      </div>
+    </fieldset>
     <details class="algorithm-panel">
       <summary>{t("profile.algorithms")}</summary>
       {#if algorithmCatalog}
@@ -244,6 +285,14 @@
 
 <style>
   .form { display: flex; flex-direction: column; gap: 10px; }
+  .row, .address-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+    gap: 8px;
+  }
+  .address-row { grid-template-columns: minmax(0, 1fr) clamp(96px, 20%, 132px); }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .field input { width: 100%; min-width: 0; }
   .form-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 8px; }
   .algorithm-panel {
     border: 1px solid var(--divider);
@@ -260,6 +309,7 @@
     margin: 10px 0;
   }
   .algorithm-category {
+    min-width: 0;
     border: 0;
     margin: 0 0 12px;
     padding: 0;
@@ -272,7 +322,7 @@
   }
   .algorithm-list {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
     gap: 6px 12px;
   }
   .algorithm-option {

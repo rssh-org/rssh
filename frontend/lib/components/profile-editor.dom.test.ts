@@ -81,6 +81,22 @@ afterEach(async () => {
   document.body.innerHTML = "";
 });
 
+it("groups SSH fields and keeps each host next to its own port", async () => {
+  await render();
+  const sections = [...document.querySelectorAll(".form > fieldset")];
+  expect(sections.map(section => section.querySelector("legend")?.textContent))
+    .toEqual(["General", "SSH connection", "Terminal"]);
+  expect(sections[0].querySelectorAll("#profile-name, #profile-group")).toHaveLength(2);
+  expect(sections[1].querySelectorAll("#profile-credential, #profile-connection-method")).toHaveLength(2);
+  expect(sections[2].querySelectorAll("#profile-init-command, #profile-terminal-encoding")).toHaveLength(2);
+
+  await select("profile-connection-method", "SOCKS5");
+  const rows = sections[1].querySelectorAll(".address-row");
+  expect(rows).toHaveLength(2);
+  expect(rows[0].querySelectorAll("#profile-host, #profile-port")).toHaveLength(2);
+  expect(rows[1].querySelectorAll("#profile-proxy-host, #profile-proxy-port")).toHaveLength(2);
+});
+
 describe("SSH profile terminal encoding", () => {
   it.each(["utf-8", "gbk"])("creates a profile with %s encoding", async (encoding) => {
     await render();
