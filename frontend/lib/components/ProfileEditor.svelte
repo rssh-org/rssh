@@ -31,10 +31,13 @@
   // credential_id 必填：空串 placeholder 仅用于 select 初始值，Save 按钮在
   // 未选时 disabled。后端 add/edit 入口也校验，前端的禁用只是少一次往返。
   let credentialId = $state("");
+  let method = $state<"direct" | "bastion" | SshProxy["kind"]>("direct");
   let bastionId = $state<string | null>(null);
-  let proxyKind = $state<SshProxy["kind"] | null>(null);
-  let proxyHost = $state("");
-  let proxyPort = $state<number>();
+  const proxies = $state({
+    socks5: { host: "", port: 1080 },
+    http: { host: "", port: 8080 },
+  });
+  let proxy = $derived(method === "socks5" || method === "http" ? proxies[method] : null);
   let shellCommand = $state("");
   let terminalEncoding = $state<Profile["terminal_encoding"]>("utf-8");
   let credentials = $state<Credential[]>([]);
@@ -47,13 +50,11 @@
   let loadError = $state<string | null>(null);
   let saving = $state(false);
 
-  let bastionProfiles = $derived(profiles.filter(p => p.id !== id));
   let proxyError = $derived.by(() => {
-    if (!proxyKind) return "";
-    if (bastionId) return t("error.ssh_proxy_bastion_conflict");
-    const address = proxyHost.trim();
+    if (!proxy) return "";
+    const address = proxy.host.trim();
     if (!address || /[\s/@]/.test(address)
-      || proxyPort == null || !Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535) {
+      || !Number.isInteger(proxy.port) || proxy.port < 1 || proxy.port > 65535) {
       return t("error.ssh_proxy_invalid");
     }
     return "";
@@ -63,10 +64,9 @@
   let credentialOptions = $derived(
     credentials.map((c) => ({ value: c.id, label: `${c.name} (${c.username})` })),
   );
-  let bastionOptions = $derived([
-    { value: null, label: t("profile.none") },
-    ...bastionProfiles.map((p) => ({ value: p.id, label: `${p.name} (${p.host}:${p.port})` })),
-  ]);
+  let bastionOptions = $derived(profiles
+    .filter(p => p.id !== id)
+    .map(p => ({ value: p.id, label: `${p.name} (${p.host}:${p.port})` })));
   let groupOptions = $derived([
     { value: null, label: t("profile.none") },
     ...groups.map((g) => ({ value: g.id, label: g.name })),
@@ -77,6 +77,9 @@
       return algorithms[category.id].some((name) => supported.includes(name));
     }),
   );
+  let canSave = $derived(!loading && !loadError && !saving && !!name && !!host && !!credentialId
+    && algorithmSelectionComplete && !proxyError
+    && (method !== "bastion" || bastionOptions.some(p => p.value === bastionId)));
 
   onMount(async () => {
     try {
@@ -95,9 +98,8 @@
         name = copyFromId ? connectionCopyName(p.name) : p.name;
         host = p.host; port = p.port;
         credentialId = p.credential_id ?? ""; bastionId = p.bastion_profile_id;
-        proxyKind = p.proxy?.kind ?? null;
-        proxyHost = p.proxy?.host ?? "";
-        proxyPort = p.proxy?.port;
+        method = p.proxy?.kind ?? (bastionId == null ? "direct" : "bastion");
+        if (p.proxy) proxies[p.proxy.kind] = p.proxy;
         shellCommand = p.init_command ?? "";
         terminalEncoding = p.terminal_encoding ?? "utf-8";
         groupId = p.group_id ?? null;
@@ -138,15 +140,15 @@
   }
 
   async function save() {
-    if (loading || loadError || saving || proxyError) return;
+    if (!canSave) return;
     saving = true;
     try {
       const profile = {
         id: id ?? crypto.randomUUID(),
         name, host, port,
         credential_id: credentialId,
-        bastion_profile_id: bastionId || null,
-        proxy: proxyKind ? { kind: proxyKind, host: proxyHost.trim(), port: proxyPort } : null,
+        bastion_profile_id: method === "bastion" ? bastionId : null,
+        proxy: proxy ? { kind: method, host: proxy.host.trim(), port: proxy.port } : null,
         init_command: shellCommand || null,
         terminal_encoding: terminalEncoding,
         group_id: groupId || null,
@@ -172,19 +174,23 @@
     <input id="profile-port" type="number" bind:value={port} min="1" max="65535" />
     <label for="profile-credential">{t("profile.credential")}</label>
     <Select id="profile-credential" bind:value={credentialId} options={credentialOptions} placeholder={t("profile.select_credential")} />
-    <label for="profile-bastion">{t("profile.bastion")} {t("common.optional")}</label>
-    <Select id="profile-bastion" bind:value={bastionId} options={bastionOptions} />
-    <label for="profile-proxy">{t("profile.proxy")} {t("common.optional")}</label>
-    <Select id="profile-proxy" bind:value={proxyKind} options={[
-      { value: null, label: t("profile.none") },
+    <label for="profile-connection-method">{t("profile.connection_method")}</label>
+    <Select id="profile-connection-method" bind:value={method} options={[
+      { value: "direct", label: t("profile.direct") },
+      { value: "bastion", label: t("profile.jump_host") },
       { value: "socks5", label: "SOCKS5" },
       { value: "http", label: "HTTP CONNECT" },
-    ]} onchange={(kind) => { if (kind) proxyPort ??= kind === "http" ? 8080 : 1080; }} />
-    {#if proxyKind}
+    ]} />
+    {#if method === "bastion"}
+      <label for="profile-bastion">{t("profile.bastion")}</label>
+      <Select id="profile-bastion" bind:value={bastionId} options={bastionOptions}
+        disabled={!bastionOptions.length}
+        placeholder={t(bastionOptions.length ? "profile.select_bastion" : "profile.no_bastion")} />
+    {:else if proxy}
       <label for="profile-proxy-host">{t("profile.proxy_host")}</label>
-      <input id="profile-proxy-host" type="text" bind:value={proxyHost} placeholder="127.0.0.1" />
+      <input id="profile-proxy-host" type="text" bind:value={proxy.host} placeholder="127.0.0.1" />
       <label for="profile-proxy-port">{t("profile.proxy_port")}</label>
-      <input id="profile-proxy-port" type="number" bind:value={proxyPort} min="1" max="65535" />
+      <input id="profile-proxy-port" type="number" bind:value={proxy.port} min="1" max="65535" />
       {#if proxyError}
         <p class="form-error" role="alert">{proxyError}</p>
       {/if}
@@ -229,7 +235,7 @@
       {/if}
     </details>
   <div class="form-actions">
-    <button type="button" class="btn btn-accent btn-sm" onclick={save} disabled={loading || !!loadError || saving || !name || !host || !credentialId || !!proxyError || !algorithmSelectionComplete}>
+    <button type="button" class="btn btn-accent btn-sm" onclick={save} disabled={!canSave}>
       {loading ? t("common.loading") : saving ? t("common.saving") : t("common.save")}
     </button>
     <button type="button" class="btn btn-sm" onclick={() => app.navigate("connections")}>{t("common.cancel")}</button>

@@ -25,7 +25,7 @@ const sourceProfile = {
   credential_id: "credential", bastion_profile_id: null, init_command: null,
   group_id: null, algorithms,
 };
-let profile: typeof sourceProfile & Partial<Profile>;
+let profile: Partial<Profile>;
 let component: ReturnType<typeof mount> | undefined;
 
 async function settle() {
@@ -124,16 +124,28 @@ describe("SSH profile terminal encoding", () => {
   });
 });
 
-describe("SSH outbound proxy", () => {
+describe("SSH connection method", () => {
   const saveDisabled = () => document.querySelector<HTMLButtonElement>(".form-actions .btn-accent")!.disabled;
+  const choose = (label: string) => select("profile-connection-method", label);
+
+  it("offers one method selector and hides the route fields by default", async () => {
+    await render();
+    const method = document.getElementById("profile-connection-method")!;
+    expect(method.textContent).toContain("Direct");
+    expect(document.querySelector("#profile-bastion, #profile-proxy, #profile-proxy-host, #profile-proxy-port")).toBeNull();
+    method.click();
+    await settle();
+    expect([...method.parentElement!.querySelectorAll(".rssh-select-option")].map(el => el.textContent?.trim()))
+      .toEqual(["Direct", "SSH jump host", "SOCKS5", "HTTP CONNECT"]);
+  });
 
   it.each([
     ["SOCKS5", "socks5", "1080"], ["HTTP CONNECT", "http", "8080"],
   ])("adds %s to a legacy profile and rejects malformed addresses and ports", async (label, kind, defaultPort) => {
     await render({ id: "source" });
-    expect(document.getElementById("profile-proxy-host")).toBeNull();
-    await select("profile-proxy", "(none)");
-    await select("profile-proxy", label);
+    expect(document.getElementById("profile-connection-method")?.textContent).toContain("Direct");
+    await choose(label);
+    expect(document.getElementById("profile-bastion")).toBeNull();
     expect(document.querySelector<HTMLInputElement>("#profile-proxy-port")?.value).toBe(defaultPort);
     expect(saveDisabled()).toBe(true);
     for (const host of ["socks5://127.0.0.1:10808", "user:secret@proxy.example", "proxy example"]) {
@@ -155,27 +167,71 @@ describe("SSH outbound proxy", () => {
     });
   });
 
-  it("preserves HTTP CONNECT on copy and blocks a conflicting bastion", async () => {
+  it("keeps each protocol's port while editing a copy and saves only the selected method", async () => {
     profile.proxy = { kind: "http", host: "proxy.example", port: 8888 };
     await render({ copyFromId: "source" });
-    expect(document.getElementById("profile-proxy")?.textContent).toContain("HTTP CONNECT");
+    expect(document.getElementById("profile-connection-method")?.textContent).toContain("HTTP CONNECT");
+    await choose("SOCKS5");
+    expect(document.querySelector<HTMLInputElement>("#profile-proxy-port")?.value).toBe("1080");
+    await choose("SSH jump host");
     await select("profile-bastion", "Jump (jump.example:22)");
-    expect(saveDisabled()).toBe(true);
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain("bastion");
-    await select("profile-bastion", "(none)");
+    await choose("HTTP CONNECT");
     await save();
     expect(invokeMock).toHaveBeenCalledWith("create_profile", {
       profile: expect.objectContaining({ proxy: profile.proxy, bastion_profile_id: null }),
     });
   });
 
-  it("clears the proxy explicitly when switching back to direct", async () => {
+  it("requires a jump host when switching from a proxy and clears the proxy on save", async () => {
     profile.proxy = { kind: "socks5", host: "proxy.example", port: 1080 };
     await render({ id: "source" });
-    await select("profile-proxy", "(none)");
+    await choose("SSH jump host");
+    expect(document.querySelector("#profile-proxy-host, #profile-proxy-port")).toBeNull();
+    expect(saveDisabled()).toBe(true);
+    await select("profile-bastion", "Jump (jump.example:22)");
     await save();
     expect(invokeMock).toHaveBeenCalledWith("update_profile", {
-      profile: expect.objectContaining({ proxy: null }),
+      profile: expect.objectContaining({ bastion_profile_id: "jump", proxy: null }),
+    });
+  });
+
+  it("restores a legacy jump host and clears it when switching to a proxy", async () => {
+    profile.bastion_profile_id = "jump";
+    await render({ id: "source" });
+    expect(document.getElementById("profile-connection-method")?.textContent).toContain("SSH jump host");
+    expect(document.getElementById("profile-bastion")?.textContent).toContain("Jump (jump.example:22)");
+    await choose("SOCKS5");
+    input("profile-proxy-host", "proxy.example");
+    await save();
+    expect(invokeMock).toHaveBeenCalledWith("update_profile", {
+      profile: expect.objectContaining({
+        bastion_profile_id: null,
+        proxy: { kind: "socks5", host: "proxy.example", port: 1080 },
+      }),
+    });
+  });
+
+  it("does not silently make a missing jump host direct", async () => {
+    profile.bastion_profile_id = "deleted";
+    await render({ id: "source" });
+    expect(document.getElementById("profile-bastion")).not.toBeNull();
+    expect(saveDisabled()).toBe(true);
+    await choose("Direct");
+    await save();
+    expect(invokeMock).toHaveBeenCalledWith("update_profile", {
+      profile: expect.objectContaining({ bastion_profile_id: null, proxy: null }),
+    });
+  });
+
+  it("clears an invalid proxy explicitly when switching back to direct", async () => {
+    profile.proxy = { kind: "socks5", host: "proxy.example", port: 1080 };
+    await render({ id: "source" });
+    input("profile-proxy-port", "");
+    expect(saveDisabled()).toBe(true);
+    await choose("Direct");
+    await save();
+    expect(invokeMock).toHaveBeenCalledWith("update_profile", {
+      profile: expect.objectContaining({ bastion_profile_id: null, proxy: null }),
     });
   });
 });
