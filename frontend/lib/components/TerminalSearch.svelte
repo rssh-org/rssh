@@ -5,6 +5,7 @@
     import {toast} from "../stores/toast.svelte.ts";
     import {t} from "../i18n/index.svelte.ts";
     import * as app from "../stores/app.svelte.ts";
+    import * as layout from "../stores/layout.svelte.ts";
     import {findTerminalMatches, locateTerminalMatch, type SearchSource, type TerminalMatch} from "../terminal/search.ts";
 
     let {source, tabId, frame, query = $bindable(""), onClose}: {
@@ -192,7 +193,7 @@
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions (Escape also closes from panel buttons.) -->
-<aside class="search-bar" aria-label={t("terminal.search.placeholder")}
+<aside class="search-bar" class:compact={layout.compact()} aria-label={t("terminal.search.placeholder")}
        onfocusin={() => app.setActivePane(tabId)} onkeydown={handleKey}
        oncontextmenu={(event) => event.stopPropagation()}>
     <div class="controls">
@@ -260,7 +261,7 @@
         display: flex;
         flex-direction: column;
         grid-area: 2 / 2;
-        width: clamp(310px, 38cqw, 420px);
+        width: min(75cqw, clamp(310px, 38cqw, 420px));
         min-width: 0;
         min-height: 0;
         padding: 12px;
@@ -275,9 +276,9 @@
         align-items: center;
         gap: 5px;
     }
-    .controls { gap: 1px; }
+    .controls { gap: 1px; flex-wrap: wrap; justify-content: flex-end; }
     .field {
-        flex: 1;
+        flex: 1 1 120px;
         min-width: 0;
         padding-left: 9px;
         border-radius: var(--radius-sm);
@@ -348,19 +349,17 @@
     .empty { padding: 20px 0; text-align: center; }
     .hint { justify-content: center; }
     kbd { padding: 1px 4px; border: 1px solid var(--divider); border-radius: var(--radius-xs); }
-    @container (max-width: 685px) {
-        .search-bar {
-            grid-area: 1 / 1;
-            width: auto;
-            height: min(50cqh, 275px);
-            padding: 6px 9px;
-            gap: 5px;
-            border-left: 0;
-            border-bottom: 1px solid var(--divider);
-        }
-        .result { padding: 6px 9px; }
-        .hint { display: none; }
+    .compact {
+        grid-area: 1 / 1;
+        width: auto;
+        height: min(50cqh, 275px);
+        padding: 6px 9px;
+        gap: 5px;
+        border-left: 0;
+        border-bottom: 1px solid var(--divider);
     }
+    .compact .result { padding: 6px 9px; }
+    .compact .hint { display: none; }
     @container (max-height: 290px) {
         .search-bar { padding: 4px 7px; gap: 3px; }
         .hint { display: none; }

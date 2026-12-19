@@ -2,6 +2,7 @@ import { Terminal } from "@xterm/xterm";
 import { flushSync, mount, unmount } from "svelte";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { setLocale } from "../i18n/index.svelte.ts";
+import * as layout from "../stores/layout.svelte.ts";
 import { createCommandBlockTracker } from "../terminal/command-blocks.ts";
 import { createFoldStore } from "../terminal/folds.ts";
 import TerminalSearch from "./TerminalSearch.svelte";
@@ -45,6 +46,26 @@ function setup() {
 }
 
 describe("terminal search panel", () => {
+  it("follows the shared viewport layout even in a narrow split pane", () => {
+    const width = window.innerWidth;
+    const stop = layout.observeViewport();
+    onTestFinished(() => {
+      window.innerWidth = width;
+      window.dispatchEvent(new Event("resize"));
+      stop();
+    });
+    const { target, input, search } = setup();
+    target.style.width = "400px";
+    search("error");
+    for (const viewport of [1024, 639, 640]) {
+      window.innerWidth = viewport;
+      window.dispatchEvent(new Event("resize"));
+      flushSync();
+      expect(target.querySelector(".search-bar")!.classList.contains("compact")).toBe(layout.compact());
+      expect(input.value).toBe("error");
+    }
+  });
+
   it("previews hits, navigates occurrences, and expands only on activation", async () => {
     const { term, folds, write, results, select, search, key, close, clear, input } = setup();
     term.input("\r");
