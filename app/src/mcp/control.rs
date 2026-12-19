@@ -54,6 +54,9 @@ impl ControlService {
             endpoint,
             host: host.to_owned(),
         };
+        if let Err(error) = mcp_control::remove_stale_descriptors(&control.state.data_dir) {
+            log::warn!("Failed to clean up old MCP control descriptors: {error}");
+        }
         mcp_control::publish_descriptor(&control.state.data_dir, &descriptor)?;
         let (shutdown, mut stopped) = watch::channel(false);
         let serving = control.clone();

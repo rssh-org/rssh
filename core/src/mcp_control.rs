@@ -17,7 +17,7 @@ pub use wire::{read_json, request, write_json, ControlRequest, REQUEST_LIMIT, RE
 pub const CONTROL_VERSION: u32 = 2;
 const MAX_DESCRIPTOR_BYTES: u64 = 4096;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ControlDescriptor {
     pub version: u32,
@@ -106,6 +106,24 @@ fn publish_metadata(directory: &Path, instance_id: &str, bytes: &[u8]) -> AppRes
     result
 }
 
+fn read_descriptor(path: &Path) -> AppResult<ControlDescriptor> {
+    let mut file = OpenOptions::new();
+    file.read(true);
+    #[cfg(any(macos, linux))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut bytes = Vec::new();
+    file.open(path)?
+        .take(MAX_DESCRIPTOR_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_DESCRIPTOR_BYTES {
+        return Err(invalid("descriptor is too large"));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| invalid("invalid descriptor JSON"))
+}
+
 /// A damaged or stale file must not hide another healthy running instance.
 pub fn read_descriptors(data_dir: &Path) -> AppResult<DescriptorScan> {
     let entries = match fs::read_dir(descriptor_dir(data_dir)) {
@@ -127,15 +145,7 @@ pub fn read_descriptors(data_dir: &Path) -> AppResult<DescriptorScan> {
             if !entry.file_type()?.is_file() || entry.metadata()?.len() > MAX_DESCRIPTOR_BYTES {
                 return Err(invalid("descriptor must be a small regular file"));
             }
-            let mut bytes = Vec::new();
-            fs::File::open(&path)?
-                .take(MAX_DESCRIPTOR_BYTES + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_DESCRIPTOR_BYTES {
-                return Err(invalid("descriptor is too large"));
-            }
-            let descriptor: ControlDescriptor =
-                serde_json::from_slice(&bytes).map_err(|_| invalid("invalid descriptor JSON"))?;
+            let descriptor = read_descriptor(&path)?;
             descriptor.validate()?;
             if filename != format!("{}.json", descriptor.instance_id) {
                 return Err(invalid("descriptor filename does not match its instance"));
@@ -150,6 +160,29 @@ pub fn read_descriptors(data_dir: &Path) -> AppResult<DescriptorScan> {
     scan.descriptors
         .sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
     Ok(scan)
+}
+
+/// Run on the host's Tokio runtime at startup. CLI discovery stays read-only.
+#[cfg(any(macos, linux, windows))]
+pub fn remove_stale_descriptors(data_dir: &Path) -> AppResult<()> {
+    let directory = descriptor_dir(data_dir);
+    if !directory.try_exists()?
+        || !fs::symlink_metadata(data_dir.join("runtime"))?.is_dir()
+        || !fs::symlink_metadata(&directory)?.is_dir()
+    {
+        return Ok(());
+    }
+    #[cfg(any(macos, linux))]
+    transport::validate_directory(&directory)?;
+    for descriptor in read_descriptors(data_dir)?.descriptors {
+        let path = directory.join(format!("{}.json", descriptor.instance_id));
+        if let Err(error) = transport::remove_stale(&path, &descriptor) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("MCP control descriptor cleanup failed: {error}");
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn remove_descriptor(data_dir: &Path, instance_id: &str) -> AppResult<()> {
@@ -216,6 +249,32 @@ mod tests {
         let scan = read_descriptors(dir.path()).unwrap();
         assert_eq!(scan.descriptors.len(), 1);
         assert_eq!(scan.ignored.len(), 1);
+    }
+
+    #[cfg(any(macos, linux))]
+    #[tokio::test]
+    async fn cleanup_preserves_replaced_and_untrusted_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let data = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut stale = descriptor();
+        stale.pid = i32::MAX as u32;
+        let path = descriptor_dir(data.path()).join(format!("{}.json", stale.instance_id));
+        publish_descriptor(data.path(), &stale).unwrap();
+
+        symlink(data.path().join("runtime"), other.path().join("runtime")).unwrap();
+        remove_stale_descriptors(other.path()).unwrap();
+        assert!(path.exists());
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        remove_stale_descriptors(data.path()).unwrap();
+        assert!(path.exists());
+
+        let mut live = stale.clone();
+        live.pid = std::process::id();
+        publish_descriptor(data.path(), &live).unwrap();
+        transport::remove_stale(&path, &stale).unwrap();
+        assert_eq!(read_descriptor(&path).unwrap(), live);
     }
 
     #[test]
