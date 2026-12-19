@@ -4,9 +4,11 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt}
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use tokio::net::{UnixListener, UnixStream};
 
 use super::{validate_instance, BoxStream, LocalListener, LocalTransport};
+use crate::mcp_control::{read_descriptor, ControlDescriptor};
 
 pub(super) static TRANSPORT: UnixTransport = UnixTransport;
 pub(super) struct UnixTransport;
@@ -23,7 +25,7 @@ fn runtime_dir() -> PathBuf {
     PathBuf::from(format!("/tmp/rssh-{}", effective_uid()))
 }
 
-fn validate_directory(path: &Path) -> io::Result<()> {
+pub(in crate::mcp_control) fn validate_directory(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.file_type().is_dir()
         || metadata.uid() != effective_uid()
@@ -110,6 +112,60 @@ impl LocalTransport for UnixTransport {
         }
         Ok(())
     }
+}
+
+pub(in crate::mcp_control) fn remove_stale(
+    path: &Path,
+    descriptor: &ControlDescriptor,
+) -> io::Result<()> {
+    // kill(pid, 0) sends no signal. Permission errors and reused PIDs must
+    // preserve the descriptor. Never pass a process group to kill.
+    let Ok(pid) = libc::pid_t::try_from(descriptor.pid) else {
+        return Ok(());
+    };
+    if pid <= 0
+        || unsafe { libc::kill(pid, 0) } == 0
+        || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    {
+        return Ok(());
+    }
+    let file = fs::symlink_metadata(path)?;
+    if !file.is_file() || file.uid() != effective_uid() || file.mode() & 0o777 != 0o600 {
+        return Ok(());
+    }
+
+    let endpoint = &descriptor.endpoint;
+    let socket = match fs::symlink_metadata(endpoint) {
+        Ok(socket) => {
+            // Even a descriptor pointing to an exited PID might now refer
+            // to a replacement listener. Only remove a refused, private socket.
+            // Skip pending probes so busy sockets never delay startup.
+            let probe = TRANSPORT.connect(endpoint).now_or_never();
+            if !matches!(probe, Some(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused)
+            {
+                return Ok(());
+            }
+            Some(socket)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let current = fs::symlink_metadata(path)?;
+    if (file.dev(), file.ino()) != (current.dev(), current.ino())
+        || !read_descriptor(path).is_ok_and(|current| current == *descriptor)
+    {
+        return Ok(());
+    }
+    if let Some(socket) = socket {
+        let current = fs::symlink_metadata(endpoint)?;
+        if (socket.dev(), socket.ino()) != (current.dev(), current.ino()) {
+            return Ok(());
+        }
+        fs::remove_file(endpoint)?;
+    } else if Path::new(endpoint).try_exists()? {
+        return Ok(());
+    }
+    fs::remove_file(path)
 }
 
 struct SocketListener {

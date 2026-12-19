@@ -1,6 +1,5 @@
 import { Terminal } from "@xterm/xterm";
-import { WebglAddon } from "@xterm/addon-webgl";
-import { disposeWebglAddon } from "./webgl-addon";
+import { WebglAddon, disposeWebglAddon } from "./webgl-addon";
 
 /** Check initialization and early context loss; this does not measure performance. */
 export async function assertWebglAvailable(): Promise<void> {

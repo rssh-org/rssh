@@ -13,6 +13,11 @@ mod platform;
 #[path = "unsupported.rs"]
 mod platform;
 
+#[cfg(any(macos, linux, windows))]
+pub(super) use platform::remove_stale;
+#[cfg(any(macos, linux))]
+pub(super) use platform::validate_directory;
+
 pub trait LocalStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> LocalStream for T {}
 pub type BoxStream = Box<dyn LocalStream>;

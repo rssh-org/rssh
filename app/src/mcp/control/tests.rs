@@ -516,3 +516,70 @@ async fn control_lifecycle_does_not_access_an_unavailable_secret_store() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn startup_only_removes_abandoned_control_endpoints() {
+    let first = Fixture::new().await;
+    let state = first.service.control.state.clone();
+    let directory = mcp_control::descriptor_dir(&state.data_dir);
+    let dead_pid = {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        child.id()
+    };
+    let publish = |pid| {
+        let instance_id = uuid::Uuid::new_v4().to_string();
+        let endpoint = native_transport().endpoint(&instance_id).unwrap();
+        let descriptor = ControlDescriptor {
+            version: CONTROL_VERSION,
+            instance_id,
+            pid,
+            endpoint,
+            host: "headless".into(),
+        };
+        mcp_control::publish_descriptor(&state.data_dir, &descriptor).unwrap();
+        descriptor
+    };
+    let missing = publish(dead_pid);
+    let alive = publish(std::process::id());
+    let replaced = publish(dead_pid);
+    let _listener = native_transport().bind(&replaced.endpoint).await.unwrap();
+    let damaged = directory.join("broken.json");
+    std::fs::write(&damaged, b"{").unwrap();
+
+    #[cfg(any(macos, linux))]
+    let refused = {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        let descriptor = publish(dead_pid);
+        drop(UnixListener::bind(&descriptor.endpoint).unwrap());
+        std::fs::set_permissions(&descriptor.endpoint, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        descriptor
+    };
+
+    let second = ControlService::start(state.clone(), "headless")
+        .await
+        .unwrap();
+    let registered = |id: &str| directory.join(format!("{id}.json")).exists();
+    #[cfg(any(macos, linux))]
+    {
+        let socket = std::path::Path::new(&refused.endpoint);
+        let leftover = socket.exists();
+        if leftover {
+            std::fs::remove_file(socket).unwrap();
+        }
+        assert!(!leftover);
+        assert!(!registered(&refused.instance_id));
+    }
+    assert!(!registered(&missing.instance_id));
+    assert!(registered(&first.service.control.instance_id));
+    assert!(registered(&second.control.instance_id));
+    assert!(registered(&alive.instance_id));
+    assert!(registered(&replaced.instance_id));
+    assert!(damaged.exists());
+    assert!(first.call(ControlRequest::Targets).await["targets"].is_array());
+}

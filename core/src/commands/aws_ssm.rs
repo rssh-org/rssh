@@ -84,14 +84,8 @@ pub async fn aws_ssm_open(
 fn owned_handle(state: &AppState, owner: &SessionOwner, id: &str) -> AppResult<SsmHandle> {
     let registry = locked(&state.lifecycle_sessions)?;
     let record = registry
-        .get(id)
+        .owned(id, owner)?
         .ok_or_else(|| AppError::not_found("aws_ssm_not_found", serde_json::json!({})))?;
-    if &record.owner != owner {
-        return Err(AppError::config(
-            "session_owner_mismatch",
-            serde_json::json!({"id":id}),
-        ));
-    }
     if record.kind != SessionKind::Ssm || record.phase() != SessionPhase::Ready {
         return Err(AppError::not_found(
             "aws_ssm_not_found",

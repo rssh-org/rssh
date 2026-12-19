@@ -123,7 +123,7 @@ pub(crate) mod test_support {
             ),
             secret_store,
             db,
-            lifecycle_sessions: Mutex::new(HashMap::new()),
+            lifecycle_sessions: Default::default(),
             sessions: Mutex::new(HashMap::new()),
             #[cfg(any(windows, macos, linux, ohos))]
             pty_sessions: Mutex::new(HashMap::new()),
