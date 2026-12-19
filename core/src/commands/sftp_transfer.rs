@@ -250,14 +250,15 @@ pub fn session_identity(
     session_id: &str,
 ) -> AppResult<VerifiedSshIdentity> {
     let registry = locked(&state.lifecycle_sessions)?;
-    let record = registry
-        .get(session_id)
-        .ok_or_else(|| AppError::not_found("ssh_session_not_found_msg", json!({})))?;
-    if &record.owner != owner
-        || record.kind != SessionKind::Ssh
-        || record.phase() != SessionPhase::Ready
-    {
-        return Err(AppError::sftp("transfer_identity_changed", json!({})));
+    match registry.get(session_id) {
+        Some(record)
+            if &record.owner == owner
+                && record.phase() == SessionPhase::Ready
+                && record.kind == SessionKind::Ssh => {}
+        None if !registry.has_id(session_id)? => {
+            return Err(AppError::not_found("ssh_session_not_found_msg", json!({})))
+        }
+        _ => return Err(AppError::sftp("transfer_identity_changed", json!({}))),
     }
     locked(&state.sessions)?
         .get(session_id)
@@ -285,11 +286,12 @@ pub async fn run(
         .ok_or_else(|| AppError::sftp("transfer_identity_changed", json!({})))?;
     {
         let sessions = locked(&state.lifecycle_sessions)?;
-        let record = sessions
-            .get(sftp_id)
-            .ok_or_else(|| AppError::not_found("sftp_session_not_found", json!({})))?;
-        if &record.owner != owner || record.phase() != SessionPhase::Ready {
-            return Err(AppError::sftp("transfer_identity_changed", json!({})));
+        match sessions.get(sftp_id) {
+            Some(record) if &record.owner == owner && record.phase() == SessionPhase::Ready => {}
+            None if !sessions.has_id(sftp_id)? => {
+                return Err(AppError::not_found("sftp_session_not_found", json!({})))
+            }
+            _ => return Err(AppError::sftp("transfer_identity_changed", json!({}))),
         }
     }
     let identity = session_identity(state, owner, parent)?;
