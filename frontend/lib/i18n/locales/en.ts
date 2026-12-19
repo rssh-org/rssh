@@ -275,6 +275,8 @@ const en = {
   "terminal.search.placeholder": "Find in terminal",
   "terminal.search.scope": "Commands and output",
   "terminal.search.clear": "Clear search",
+  "terminal.search.mark_all": "Mark all",
+  "terminal.search.selection_conflict": "Expanding this block would change your selection. Clear the selection to jump.",
   "terminal.search.prev": "Previous match",
   "terminal.search.next": "Next match",
   "terminal.search.count": "Matches {n}",

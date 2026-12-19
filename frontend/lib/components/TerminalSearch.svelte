@@ -1,4 +1,5 @@
 <script lang="ts">
+    import type {IBuffer, IMarker} from "@xterm/xterm";
     import {onMount} from "svelte";
     import {setupSoftKeyboardInset} from "../soft-keyboard-inset.ts";
     import {detectPrompt} from "../terminal/prompt.ts";
@@ -6,7 +7,7 @@
     import {t} from "../i18n/index.svelte.ts";
     import * as app from "../stores/app.svelte.ts";
     import * as layout from "../stores/layout.svelte.ts";
-    import {findTerminalMatches, locateTerminalMatch, type SearchSource, type TerminalMatch} from "../terminal/search.ts";
+    import {findTerminalMatches, locateTerminalMatch, visibleSearchMarks, type SearchSource, type TerminalMatch} from "../terminal/search.ts";
 
     let {source, tabId, frame, query = $bindable(""), onClose}: {
         source?: SearchSource;
@@ -23,6 +24,16 @@
     let matches = $state.raw<TerminalMatch[]>([]);
     let active = $state(0);
     let located = $state(-1);
+    let markAll = $state(false);
+    let viewportY = $state(0);
+    let pulse = $state(0);
+    let anchor: IMarker | undefined;
+    let unfolded = $derived(markAll ? matches.filter(m => m.foldedBlockId === undefined) : []);
+    let marks = $derived.by(() => {
+        const current = matches[located];
+        if (!source || (!current && !unfolded.length)) return;
+        return visibleSearchMarks(source.term, markAll ? unfolded : [current], viewportY, current);
+    });
     let page = $derived(Math.floor(active / pageSize));
     let pageStart = $derived(page * pageSize);
     let pages = $derived(Math.ceil(matches.length / pageSize));
@@ -55,10 +66,25 @@
         return prompt ? line.slice(prompt.end).trimStart() || line : line;
     }
 
+    // The screen is exactly the cell grid for both WebGL and DOM renderers.
+    // Its children follow frame panning and font changes without pixel offsets.
+    function mountMarks(node: HTMLElement) {
+        source?.term.element?.querySelector(".xterm-screen")?.appendChild(node);
+        return {destroy: () => node.remove()};
+    }
+
     function clearHit() {
         cancelAnimationFrame(scrollFrame);
-        if (located >= 0) source?.term.clearSelection();
+        anchor?.dispose();
+        anchor = undefined;
         located = -1;
+    }
+
+    // Reflow can remove the row containing the hit. Anchor the beginning
+    // of the logical line and keep the match's offset within it.
+    function lineStart(buf: IBuffer, row: number) {
+        while (row > 0 && buf.getLine(row)?.isWrapped) row--;
+        return row;
     }
 
     function refresh() {
@@ -67,27 +93,19 @@
         if (!source) return;
         const previous = matches[located];
         matches = findTerminalMatches(source, query);
-        if (previous) refreshSelection(source, previous);
-        active = Math.min(active, Math.max(0, matches.length - 1));
-    }
-
-    function refreshSelection(current: SearchSource, previous: TerminalMatch) {
-        const {term} = current;
-        const selection = term.getSelectionPosition();
-        if (!selection) return clearHit();
-        const {start, end} = selection;
-        const index = matches.findIndex(m => !m.foldedBlockId && m.row === start.y &&
-            m.start === previous.start && m.blockId === previous.blockId);
-        if (index < 0) return clearHit();
-        const range = locateTerminalMatch(current, matches[index]);
-        if (!range) return clearHit();
-        if (active === located) active = index;
-        // A carriage return can replace a narrow glyph with a wide one
-        // without changing the match's UTF-16 offset.
-        if (start.x !== range.col || (end.y - start.y) * term.cols + end.x - start.x !== range.size) {
-            term.select(range.col, range.row, range.size);
+        const buf = source.term.buffer.active;
+        viewportY = buf.viewportY;
+        if (previous) {
+            const row = anchor?.line ?? lineStart(buf, previous.row);
+            const index = matches.findIndex(m => !m.foldedBlockId && m.blockId === previous.blockId &&
+                m.index === previous.index && m.row >= row && lineStart(buf, m.row) === row);
+            if (index < 0) clearHit();
+            else {
+                if (active === located) active = index;
+                located = index;
+            }
         }
-        located = index;
+        active = Math.min(active, Math.max(0, matches.length - 1));
     }
 
     // FoldStore splices rows without an xterm write. Never use a previous
@@ -103,10 +121,12 @@
         matches = current ? findTerminalMatches(current, value) : [];
         if (!current || !value) return;
         const {term, tracker, folds} = current;
+        viewportY = term.buffer.active.viewportY;
         const subscriptions = [
             term.onWriteParsed(invalidate), term.onResize(invalidate),
-            term.buffer.onBufferChange(invalidate), tracker.onChange(invalidate), folds.onChange(invalidate),
-            term.onSelectionChange(() => { located = -1; }),
+            term.onScroll(() => { viewportY = term.buffer.active.viewportY; }),
+            term.buffer.onBufferChange(() => { clearHit(); refresh(); }),
+            tracker.onChange(invalidate), folds.onChange(invalidate),
         ];
         return () => {
             subscriptions.forEach(s => s.dispose());
@@ -135,6 +155,10 @@
         const {term} = source;
         clearHit();
         const range = locateTerminalMatch(source, hit);
+        if (range === "selection") {
+            toast.info(t("terminal.search.selection_conflict"));
+            return;
+        }
         if (hit.foldedBlockId) refresh();
         if (!range) {
             toast.info(t("terminal.search.out_of_range"));
@@ -147,15 +171,18 @@
             if (index < 0) return;
         }
         active = index;
-        term.select(col, row, size);
+        const buf = term.buffer.active;
+        if (buf.type === "normal") anchor = term.registerMarker(lineStart(buf, row) - buf.baseY - buf.cursorY);
         located = active;
+        pulse++;
         focus();
 
         // xterm updates the scroll height of a restored fold on its next render.
         scrollFrame = requestAnimationFrame(() => {
             if (located < 0) return;
-            const y = term.getSelectionPosition()?.start.y ?? row;
+            const y = matches[located].row;
             term.scrollToLine(Math.max(0, y - Math.floor(term.rows / 2)));
+            viewportY = term.buffer.active.viewportY;
             const screen = term.element?.querySelector(".xterm-screen")?.getBoundingClientRect();
             if (!screen) return;
             const x = (col + Math.min(size, term.cols - col) / 2) * screen.width / term.cols;
@@ -192,6 +219,23 @@
     }
 </script>
 
+{#if marks}
+    <div class="search-marks" aria-hidden="true" use:mountMarks>
+        {#if marks.path}
+            <svg viewBox="0 0 {marks.cols} {marks.rows}" preserveAspectRatio="none">
+                <path d={marks.path} vector-effect="non-scaling-stroke" />
+            </svg>
+        {/if}
+        {#key pulse}
+            {#each marks.halos as ring}
+                <span class="search-halo"
+                      style:left={ring.col * 100 / marks.cols + "%"} style:top={ring.row * 100 / marks.rows + "%"}
+                      style:width={ring.width * 100 / marks.cols + "%"} style:height={100 / marks.rows + "%"}></span>
+            {/each}
+        {/key}
+    </div>
+{/if}
+
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions (Escape also closes from panel buttons.) -->
 <aside class="search-bar" class:compact={layout.compact()} aria-label={t("terminal.search.placeholder")}
        onfocusin={() => app.setActivePane(tabId)} onkeydown={handleKey}
@@ -223,6 +267,10 @@
         <span {id} aria-live="polite">
             {#if query}{t("terminal.search.count", {n: matches.length ? (active + 1) + " / " + matches.length : 0})}{/if}
         </span>
+        <button class="mark-all" aria-label={t("terminal.search.mark_all")} aria-pressed={markAll}
+                onclick={() => { markAll = !markAll; focus(); }}>
+            {t("terminal.search.mark_all")}
+        </button>
     </div>
     <div class="results" bind:this={list}>
         {#each matches.slice(pageStart, pageStart + pageSize) as match, i}
@@ -257,6 +305,32 @@
 </aside>
 
 <style>
+    .search-marks {
+        position: absolute;
+        inset: 0;
+        z-index: 4;
+        pointer-events: none;
+    }
+    .search-marks svg {
+        width: 100%;
+        height: 100%;
+        stroke: var(--warning);
+        stroke-width: 1.5;
+        opacity: 0.8;
+        overflow: visible;
+    }
+    .search-halo {
+        position: absolute;
+        border-radius: 3px;
+        color: var(--accent);
+        box-shadow: 0 0 0 2px currentColor, 0 0 6px 1px currentColor;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+        .search-halo { animation: search-pulse 400ms ease-in-out 2; }
+    }
+    @keyframes search-pulse {
+        50% { box-shadow: 0 0 0 3px currentColor, 0 0 14px 4px currentColor; }
+    }
     .search-bar {
         display: flex;
         flex-direction: column;
@@ -326,7 +400,18 @@
     button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
     .scope, .caption, .pages { justify-content: space-between; font-variant-numeric: tabular-nums; }
     .scope span:first-child, .command { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .scope span:last-child { flex: none; }
+    .scope span:nth-child(2) { flex: none; margin-left: auto; }
+    .mark-all {
+        flex: none;
+        padding: 0 7px;
+        min-height: 26px;
+        border: 1px solid var(--divider);
+    }
+    .mark-all[aria-pressed="true"] {
+        color: color-mix(in srgb, var(--accent) 60%, var(--text));
+        border-color: var(--accent);
+        background: var(--accent-soft);
+    }
     .results { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
     .result {
         display: block;
@@ -365,7 +450,7 @@
         .hint { display: none; }
     }
     @media (pointer: coarse) {
-        button { min-height: 44px; min-width: 44px; }
+        button, .mark-all { min-height: 44px; min-width: 44px; }
         input { font-size: 16px; }
     }
 </style>

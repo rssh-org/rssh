@@ -173,6 +173,7 @@ it("uses the current search binding with the block bar off and leaves Ctrl+R to 
   keymap.setOverride("term.search", { key: "g", ctrl: true });
   try {
     press("r", 82);
+    terminal.select(2, 0, 4);
     press("g", 71);
     await vi.waitFor(() => expect(document.activeElement).toBe(target.querySelector(".search-bar input")));
     const field = target.querySelector<HTMLInputElement>(".search-bar input")!;
@@ -183,14 +184,47 @@ it("uses the current search binding with the block bar off and leaves Ctrl+R to 
     expect(results).toHaveLength(2);
     results[1].click();
     await settle();
-    expect(terminal.getSelection()).toBe("hello");
-    expect(terminal.getSelectionPosition()?.start).toEqual({ x: 0, y: 1 });
+    expect(target.querySelector(".xterm-screen .search-halo")).not.toBeNull();
+    expect(terminal.getSelection()).toBe("echo");
+    expect(terminal.getSelectionPosition()?.start).toEqual({ x: 2, y: 0 });
     field.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await settle();
     expect(document.activeElement).toBe(input);
     expect(data).toEqual(["\x12"]);
+    expect(terminal.getSelection()).toBe("echo");
+    expect(target.querySelector(".search-marks")).toBeNull();
   } finally {
     listener.dispose();
     keymap.reset("term.search");
   }
+});
+
+it("keeps the user's original text selected when a search expands rows above it", async () => {
+  await menuAction("Fold");
+  terminal.select(2, 0, terminal.cols - 1);
+  const original = terminal.getSelection();
+  app.requestSearch(tabId);
+  await settle();
+  const input = target.querySelector<HTMLInputElement>(".search-bar input")!;
+  input.value = "hello";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  const match = () => target.querySelectorAll<HTMLButtonElement>(".search-bar .result")[1];
+  match().click();
+  await settle();
+  expect(terminal.getSelection()).toBe(original);
+  expect(target.querySelector(".fold-label")).not.toBeNull();
+  terminal.select(0, 1, 1);
+  expect(terminal.getSelection()).toBe("$");
+  match().click();
+  await settle();
+  expect(terminal.getSelection()).toBe("$");
+  expect(terminal.getSelectionPosition()?.start).toEqual({ x: 0, y: 2 });
+  expect(target.querySelector(".fold-label")).toBeNull();
+  terminal.select(2, 0, 4);
+  await settle();
+  expect(target.querySelector(".search-halo")).not.toBeNull();
+  input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await settle();
+  expect(terminal.getSelection()).toBe("echo");
 });
