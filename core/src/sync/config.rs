@@ -668,15 +668,7 @@ pub(crate) fn build_fingerprint_payload(
     data_dir: &Path,
     prefs: SyncPrefs,
 ) -> AppResult<Value> {
-    let mut payload = build_payload_inner(db, ss, data_dir, &ExportMode::RemotePush(prefs), true)?;
-    // Preserve pre-proxy digests, including field order. Real exports need null
-    // to explicitly clear a proxy on another device.
-    if let Some(profiles) = payload["profiles"].as_array_mut() {
-        for fields in profiles.iter_mut().filter_map(Value::as_object_mut) {
-            fields.retain(|key, value| key != "proxy" || !value.is_null());
-        }
-    }
-    Ok(payload)
+    build_payload_inner(db, ss, data_dir, &ExportMode::RemotePush(prefs), true)
 }
 
 fn build_payload_inner(
@@ -999,43 +991,6 @@ mod tests {
                 exported["profiles"]
             );
         }
-    }
-
-    #[test]
-    fn proxy_fingerprint_keeps_legacy_profiles_stable_until_a_route_changes() {
-        let (db, ss, dir) = fixture();
-        let mut a = prof("a", "A", "c");
-        let mut b = prof("b", "B", "c");
-        b.bastion_profile_id = Some(a.id.clone());
-        profile::insert(&db, &a).unwrap();
-        profile::insert(&db, &b).unwrap();
-
-        let mode = ExportMode::RemotePush(read_sync_prefs(&db).unwrap());
-        let mut legacy = build_payload(&db, &ss, dir.path(), &mode).unwrap();
-        for row in legacy["profiles"].as_array_mut().unwrap() {
-            assert_eq!(row.get("proxy"), Some(&Value::Null));
-            row.as_object_mut().unwrap().retain(|key, _| key != "proxy");
-        }
-        let fingerprint =
-            build_fingerprint_payload(&db, &ss, dir.path(), read_sync_prefs(&db).unwrap()).unwrap();
-        // The digest hashes serialized bytes, including the original field order.
-        assert_eq!(
-            fingerprint["profiles"].to_string(),
-            legacy["profiles"].to_string()
-        );
-
-        let refresh = || crate::sync::metadata::refresh_local_metadata(&db, dir.path()).unwrap();
-        let initial = refresh();
-        a.proxy = Some(
-            serde_json::from_value(json!({"kind":"http", "host":"proxy", "port":8080})).unwrap(),
-        );
-        profile::update(&db, &a).unwrap();
-        assert_eq!(refresh().version, initial.version + 1);
-        a.proxy = None;
-        profile::update(&db, &a).unwrap();
-        let cleared = refresh();
-        assert_eq!(cleared.version, initial.version + 2);
-        assert_eq!(cleared.config_digest, initial.config_digest);
     }
 
     #[test]
