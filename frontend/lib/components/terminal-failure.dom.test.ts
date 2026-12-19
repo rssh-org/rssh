@@ -75,7 +75,6 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: mocks.listen }));
 vi.mock("@xterm/xterm", () => ({ Terminal: mocks.Terminal }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: mocks.Addon }));
 vi.mock("@xterm/addon-webgl", () => ({ WebglAddon: mocks.Addon }));
-vi.mock("@xterm/addon-search", () => ({ SearchAddon: mocks.Addon }));
 vi.mock("@xterm/addon-unicode11", () => ({ Unicode11Addon: mocks.Addon }));
 vi.mock("@xterm/addon-image", () => ({ ImageAddon: mocks.Addon }));
 

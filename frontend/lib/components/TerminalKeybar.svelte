@@ -133,6 +133,12 @@
             {/each}
             <!-- Keys keep the panel open (you may press several); panel actions
                navigate away, so they dismiss it. -->
+            <button class="key ext" title={t("tab.context.search")} aria-label={t("tab.context.search")}
+                    onpointerdown={prevent} onclick={() => { extOpen = false; app.requestSearch(app.activePaneId()); }}>
+                <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                    <circle cx="8.5" cy="8.5" r="5.8"/><path d="m13 13 4.5 4.5"/>
+                </svg>
+            </button>
             <button class="key ext" title="Snippets" aria-label="Snippets" onpointerdown={prevent} onclick={() => { extOpen = false; app.openSnippetPicker(); }}>
                 <AppIcon name="snippet" size={16} />
             </button>
