@@ -213,6 +213,25 @@ describe("Home card details", () => {
 });
 
 describe("Home in split panes", () => {
+  it("scrolls the keyboard selection into view only in the active pane", async () => {
+    app.loadProfiles.mockResolvedValue([
+      { id: "1", name: "A", host: "one.test", port: 22 },
+      { id: "2", name: "B", host: "two.test", port: 22 },
+    ]);
+    await renderHome("home:b");
+    const pane = await renderHome("home:a");
+    const cards = pane.querySelectorAll<HTMLButtonElement>(".card-btn");
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    for (const [index, card] of cards.entries()) {
+      document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      await settle();
+      expect(pane.querySelector(".card-btn.selected")).toBe(card);
+      expect(scroll.mock.contexts[index]).toBe(card);
+      expect(scroll).toHaveBeenLastCalledWith({ block: "nearest" });
+    }
+    expect(scroll).toHaveBeenCalledTimes(2);
+  });
+
   it("starts a search in the active Home and returns to the filtered grid on Enter", async () => {
     app.loadProfiles.mockResolvedValue([
       { id: "1", name: "Prod API", host: "one.test", port: 22 },
