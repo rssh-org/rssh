@@ -131,26 +131,18 @@ export function locateTerminalMatch({ term, folds, tracker }: SearchSource, matc
     row -= trim;
     if (row < 0) return; // Unfolding would evict the hit itself.
 
-    // xterm adjusts selections for head trims, but not inserted rows. A
-    // contiguous selection cannot span new content and keep its original text.
+    // xterm adjusts selections for head trims, but not inserted rows.
     const selection = term.getSelectionPosition();
     const insertAt = block.start.line + 1;
-    if (selection) {
-      const { start, end } = selection;
-      if (start.y < insertAt && (end.y >= insertAt || start.y < trim)) return "selection" as const;
-      // select(length) cannot encode an end at column zero of the next
-      // line, nor can we reselect blank padding removed during unfold.
-      if (start.y >= insertAt && (end.x === 0 ||
-          (fold.pushedBlankRefs.length && end.y > buf.baseY + buf.cursorY))) return "selection" as const;
-    }
 
     // unfold returns false if the command was trimmed, even when the
     // requested output row survived. Resolve that row in the new buffer.
     if (!folds.unfold(match.foldedBlockId) && folds.isFolded(match.foldedBlockId)) return;
-    if (selection && selection.start.y >= insertAt) {
+    const shift = fold.count - trim;
+    if (selection && selection.start.y >= insertAt && selection.end.y + shift < buf.length) {
       const { start, end } = selection;
       const length = (end.y - start.y) * term.cols + end.x - start.x;
-      term.select(start.x, start.y + fold.count - trim, length);
+      term.select(start.x, start.y + shift, length);
     }
   }
   return matchRange(term, match, row);

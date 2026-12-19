@@ -278,7 +278,6 @@ const zh: Messages = {
   "terminal.search.scope": "命令与输出",
   "terminal.search.clear": "清空搜索",
   "terminal.search.mark_all": "全部标记",
-  "terminal.search.selection_conflict": "展开这个块会改变当前选区。取消选区后可定位。",
   "terminal.search.prev": "上一处",
   "terminal.search.next": "下一处",
   "terminal.search.count": "{n} 处匹配",

@@ -199,28 +199,24 @@ it("uses the current search binding with the block bar off and leaves Ctrl+R to 
   }
 });
 
-it("keeps the user's original text selected when a search expands rows above it", async () => {
+it.each(["across", "below"])("locates a folded hit with a selection %s the fold", async (position) => {
   await menuAction("Fold");
-  terminal.select(2, 0, terminal.cols - 1);
-  const original = terminal.getSelection();
+  if (position === "across") terminal.select(2, 0, terminal.cols - 1);
+  else terminal.select(0, 1, 1);
   app.requestSearch(tabId);
   await settle();
   const input = target.querySelector<HTMLInputElement>(".search-bar input")!;
   input.value = "hello";
   input.dispatchEvent(new Event("input", { bubbles: true }));
   await settle();
-  const match = () => target.querySelectorAll<HTMLButtonElement>(".search-bar .result")[1];
-  match().click();
+  target.querySelectorAll<HTMLButtonElement>(".search-bar .result")[1].click();
   await settle();
-  expect(terminal.getSelection()).toBe(original);
-  expect(target.querySelector(".fold-label")).not.toBeNull();
-  terminal.select(0, 1, 1);
-  expect(terminal.getSelection()).toBe("$");
-  match().click();
-  await settle();
-  expect(terminal.getSelection()).toBe("$");
-  expect(terminal.getSelectionPosition()?.start).toEqual({ x: 0, y: 2 });
   expect(target.querySelector(".fold-label")).toBeNull();
+  expect(target.querySelector(".search-halo")).not.toBeNull();
+  if (position === "below") {
+    expect(terminal.getSelection()).toBe("$");
+    expect(terminal.getSelectionPosition()?.start).toEqual({ x: 0, y: 2 });
+  }
   terminal.select(2, 0, 4);
   await settle();
   expect(target.querySelector(".search-halo")).not.toBeNull();

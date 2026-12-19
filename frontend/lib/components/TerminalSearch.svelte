@@ -155,10 +155,6 @@
         const {term} = source;
         clearHit();
         const range = locateTerminalMatch(source, hit);
-        if (range === "selection") {
-            toast.info(t("terminal.search.selection_conflict"));
-            return;
-        }
         if (hit.foldedBlockId) refresh();
         if (!range) {
             toast.info(t("terminal.search.out_of_range"));
