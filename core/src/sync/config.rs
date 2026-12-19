@@ -135,7 +135,7 @@ pub fn merge_import(db: &Db, ss: &dyn SecretStore, data_dir: &Path, data: &Value
         for item in arr {
             match serde_json::from_value::<Credential>(item.clone()) {
                 Ok(c) => {
-                    if let Err(e) = credential::insert(db, &c) {
+                    if let Err(e) = credential::import(db, &c) {
                         errors.push(ImportError {
                             kind: "credential",
                             name: Some(c.name.clone()),
@@ -1040,6 +1040,12 @@ mod tests {
         assert_eq!(remote["profiles"].as_array().unwrap().len(), 1);
         assert_eq!(remote["profiles"][0]["proxy"], proxy);
         assert!(!remote.to_string().contains("proxy-password"));
+        // Incoming metadata cannot opt the local-only password into the next push.
+        let mut metadata = remote["credentials"][0].clone();
+        metadata["save_to_remote"] = json!(true);
+        merge_import(&db, &ss, dir.path(), &json!({"credentials":[metadata]})).unwrap();
+        let next = build_payload(&db, &ss, dir.path(), &mode).unwrap();
+        assert!(!next.to_string().contains("proxy-password"));
         let (restored, store, path) = fixture();
         merge_import(&restored, &store, path.path(), &remote).unwrap();
         let saved = profile::get(&restored, "p").unwrap();
