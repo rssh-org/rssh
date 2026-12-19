@@ -2258,7 +2258,17 @@ mod tests {
 
     #[tokio::test]
     async fn recent_commands_are_shared_across_connections_without_losing_updates() {
-        let (state, _dir) = test_state();
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            AppState::open_with_services(
+                dir.path().into(),
+                crate::state::NativeServices {
+                    serial: serial::native_backend().unwrap(),
+                    keyring: None,
+                },
+            )
+            .unwrap(),
+        );
         let a = SessionOwner::Headless(uuid::Uuid::new_v4());
         let b = SessionOwner::Headless(uuid::Uuid::new_v4());
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -2293,6 +2303,10 @@ mod tests {
             .unwrap()
             .sort_by(|a, b| a.as_str().cmp(&b.as_str()));
         assert_eq!(rows, json!(["echo  a", "echo a", "ls", "pwd"]));
+        assert!(!state
+            .secret_store
+            .exists("terminal:recent_commands")
+            .unwrap());
     }
 
     #[tokio::test(flavor = "current_thread")]

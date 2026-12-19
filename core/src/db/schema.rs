@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 
 use crate::error::AppResult;
 
-const SCHEMA_VERSION: u32 = 38;
+const SCHEMA_VERSION: u32 = 42;
 
 fn column_exists(conn: &Connection, table: &str, col: &str) -> AppResult<bool> {
     let mut stmt = conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?;
@@ -810,6 +810,21 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
         )?;
     }
 
+    if version < 41 && table_exists(conn, "profiles")? && !column_exists(conn, "profiles", "proxy")?
+    {
+        conn.execute_batch("ALTER TABLE profiles ADD COLUMN proxy TEXT;")?;
+    }
+
+    if version < 42 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS recent_commands (
+                id          INTEGER PRIMARY KEY,
+                fingerprint BLOB NOT NULL UNIQUE,
+                ciphertext  TEXT NOT NULL
+            );",
+        )?;
+    }
+
     if version < SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -819,6 +834,67 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn migration_42_preserves_existing_proxy_and_recent_commands() {
+        let conn = Connection::open_in_memory().unwrap();
+        let proxy = r#"{"kind":"socks5","host":"localhost","port":1080}"#;
+        conn.execute_batch(
+            "CREATE TABLE profiles (id TEXT PRIMARY KEY, proxy TEXT);
+             PRAGMA user_version = 41;",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO profiles VALUES ('existing', ?1)", [proxy])
+            .unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO recent_commands (fingerprint, ciphertext) VALUES (X'01', 'enc:v1:test');",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+
+        let saved: String = conn
+            .query_row("SELECT proxy FROM profiles", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(saved, proxy);
+        let inserted = conn
+            .execute(
+                "INSERT INTO recent_commands (fingerprint, ciphertext) VALUES (X'01', 'duplicate')
+                 ON CONFLICT(fingerprint) DO NOTHING",
+                [],
+            )
+            .unwrap();
+        assert_eq!(inserted, 0);
+        let ciphertext: String = conn
+            .query_row(
+                "SELECT ciphertext FROM recent_commands WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ciphertext, "enc:v1:test");
+    }
+
+    #[test]
+    fn migration_41_keeps_old_profiles_direct() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE profiles (id TEXT PRIMARY KEY);
+             INSERT INTO profiles VALUES ('existing');
+             PRAGMA user_version = 38;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let proxy: Option<String> = conn
+            .query_row("SELECT proxy FROM profiles", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(proxy, None);
+    }
+
     #[test]
     fn migration_38_preserves_sources_without_creating_instance_preferences() {
         let conn = Connection::open_in_memory().unwrap();

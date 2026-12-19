@@ -56,7 +56,7 @@ mod keyring_store;
 mod master_key;
 
 pub use db_store::DbStore;
-pub use hybrid_store::HybridStore;
+pub use hybrid_store::{CommandCipher, HybridStore};
 #[cfg(any(macos, ios, windows, linux))]
 pub use keyring_store::KeyringStore;
 pub use master_key::{FileMasterKey, KeyringMasterKey, MasterKeyBackend};
@@ -75,6 +75,12 @@ pub trait SecretStore: Send + Sync {
     fn set(&self, key: &str, value: &str) -> AppResult<()>;
     fn delete(&self, key: &str) -> AppResult<()>;
     fn backend_name(&self) -> &'static str;
+
+    /// Recent commands have their own table. Never fall back to plaintext
+    /// when the store is a raw keyring or a non-encrypting backend.
+    fn command_cipher(&self) -> AppResult<CommandCipher<'_>> {
+        Err(AppError::other("secret_encrypt_failed", json!({})))
+    }
 
     /// Does a secret exist for `key`, WITHOUT decrypting it?
     ///

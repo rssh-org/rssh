@@ -25,6 +25,10 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
 use super::crypto::{self, MASTER_KEY_LEN};
 use super::db_store::DbStore;
 use super::master_key::MasterKeyBackend;
@@ -91,7 +95,38 @@ impl HybridStore {
     }
 }
 
+/// Borrow the cached key without exposing it to the database layer.
+pub struct CommandCipher<'a>(&'a [u8; MASTER_KEY_LEN]);
+
+impl CommandCipher<'_> {
+    pub(crate) fn fingerprint(&self, command: &str) -> [u8; 32] {
+        // A plain digest would let anyone with the DB guess common commands.
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.0).expect("HMAC accepts any key length");
+        mac.update(b"rssh:recent_commands:v1\0");
+        mac.update(command.as_bytes());
+        mac.finalize().into_bytes().into()
+    }
+
+    fn aad(fingerprint: &[u8; 32]) -> String {
+        format!("terminal:recent_command:{}", STANDARD.encode(fingerprint))
+    }
+
+    pub(crate) fn encrypt(&self, fingerprint: &[u8; 32], command: &str) -> AppResult<String> {
+        crypto::encrypt(self.0, &Self::aad(fingerprint), command.as_bytes())
+    }
+
+    pub(crate) fn decrypt(&self, fingerprint: &[u8; 32], ciphertext: &str) -> AppResult<String> {
+        let bytes = crypto::decrypt(self.0, &Self::aad(fingerprint), ciphertext)?;
+        String::from_utf8(bytes)
+            .map_err(|_| AppError::other("recent_commands_invalid", serde_json::json!({})))
+    }
+}
+
 impl SecretStore for HybridStore {
+    fn command_cipher(&self) -> AppResult<CommandCipher<'_>> {
+        Ok(CommandCipher(self.master_key()?))
+    }
+
     fn get(&self, key: &str) -> AppResult<Option<String>> {
         let Some(stored) = self.db_store.get(key)? else {
             return Ok(None);
