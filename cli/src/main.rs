@@ -226,6 +226,10 @@ fn format_lib_error(e: &rssh_core::error::AppError) -> String {
         .and_then(|c| c.as_str())
         .unwrap_or("error");
     let params = payload.get("params").and_then(|p| p.as_object());
+    if code == "ssh_proxy_review_required" {
+        let name = payload["params"]["name"].as_str().unwrap_or("profile");
+        return format!("Review the proxy address and credential for '{name}' and save it locally with 'rssh profile edit' before reconnecting.");
+    }
     match params {
         Some(o) if !o.is_empty() => {
             let parts: Vec<String> = o

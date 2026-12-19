@@ -57,12 +57,12 @@ pub fn cmd_add_profile(conn: &CliCtx) -> AppResult<()> {
         name,
         host,
         port,
-        credential_id,
         proxy: if bastion_profile_id.is_none() {
-            prompt_proxy(None, &creds)?
+            prompt_proxy(None, &creds, &credential_id)?
         } else {
             None
         },
+        credential_id,
         bastion_profile_id,
         init_command,
         terminal_encoding,
@@ -77,6 +77,7 @@ pub fn cmd_add_profile(conn: &CliCtx) -> AppResult<()> {
 pub(crate) fn prompt_proxy(
     current: Option<&SshProxy>,
     creds: &[Credential],
+    login_id: &str,
 ) -> AppResult<Option<SshProxy>> {
     let default = current.map_or("none", |p| p.kind.as_str());
     let invalid = || AppError::config("ssh_proxy_invalid", serde_json::json!({}));
@@ -97,7 +98,7 @@ pub(crate) fn prompt_proxy(
 
     let passwords: Vec<_> = creds
         .iter()
-        .filter(|c| c.credential_type == CredentialType::Password)
+        .filter(|c| c.credential_type == CredentialType::Password && c.id != login_id)
         .collect();
     let selected = match current.and_then(|p| p.credential_id.as_ref()) {
         None => "0".to_owned(),

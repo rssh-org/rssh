@@ -208,9 +208,9 @@ describe("AppShell sidebar", () => {
 });
 
 describe("AppShell compact panels", () => {
-  it("waits for saved SSH sessions instead of dialing a separate SFTP connection", async () => {
-    const tabId = "ssh:proxy";
-    app.addTab({ id: tabId, type: "ssh", label: "Proxy", meta: { profileId: "saved", host: "internal.test", port: "3022" } });
+  it.each(["saved", ""])("waits for SSH profile %j instead of dialing a separate SFTP connection", async (profileId) => {
+    const tabId = `ssh:proxy:${profileId}`;
+    app.addTab({ id: tabId, type: "ssh", label: "Proxy", meta: { profileId, host: "internal.test", port: "3022" } });
     app.openSftp();
     const target = document.createElement("div");
     document.body.append(target);
@@ -219,6 +219,9 @@ describe("AppShell compact panels", () => {
     expect(invokeMock.mock.calls.some(([name]) => name === "sftp_connect")).toBe(false);
     app.registerSession({ tabId, sessionId: "ssh:ready", type: "ssh" });
     await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sftp_connect_session", { sessionId: "ssh:ready" }));
+    app.unregisterSession(tabId);
+    await settle();
+    expect(invokeMock.mock.calls.some(([name]) => name === "sftp_connect")).toBe(false);
   });
 
   it.each([

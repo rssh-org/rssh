@@ -18,6 +18,9 @@ pub fn validate(profile: &Profile) -> AppResult<()> {
     if profile.bastion_profile_id.is_some() {
         return Err(AppError::config("ssh_proxy_bastion_conflict", json!({})));
     }
+    if proxy.credential_id.as_ref() == Some(&profile.credential_id) {
+        return Err(AppError::config("ssh_proxy_login_credential", json!({})));
+    }
     validate_endpoints(proxy, &profile.host, profile.port)
 }
 
@@ -51,11 +54,19 @@ fn invalid_credential() -> AppError {
 pub fn load_credential(
     db: &Db,
     store: &dyn SecretStore,
-    proxy: &SshProxy,
+    entry: &Profile,
 ) -> AppResult<Option<Credential>> {
-    let Some(id) = &proxy.credential_id else {
+    let Some(id) = entry.proxy.as_ref().and_then(|p| p.credential_id.as_ref()) else {
         return Ok(None);
     };
+    // Proxy authentication precedes SSH host-key verification. An import
+    // must never authorize sending a saved password to a new endpoint.
+    if !db::profile::proxy_confirmed(db, entry)? {
+        return Err(AppError::config(
+            "ssh_proxy_review_required",
+            json!({ "name": entry.name }),
+        ));
+    }
     let mut c = db::credential::get(db, id).map_err(|e| match e {
         AppError::NotFound(_) => invalid_credential(),
         other => other,

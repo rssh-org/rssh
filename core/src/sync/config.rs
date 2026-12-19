@@ -168,7 +168,7 @@ pub fn merge_import(db: &Db, ss: &dyn SecretStore, data_dir: &Path, data: &Value
         for item in arr {
             match ProfileInput::try_from(item.clone()) {
                 Ok(mut input) => {
-                    if let Err(e) = profile::write_input(db, &mut input, false) {
+                    if let Err(e) = profile::write_input(db, &mut input, profile::Write::Import) {
                         errors.push(ImportError {
                             kind: "profile",
                             name: Some(input.profile.name),

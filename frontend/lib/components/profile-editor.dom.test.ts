@@ -161,6 +161,25 @@ describe("SSH outbound proxy", () => {
     });
   });
 
+  it("excludes the SSH password from proxy choices without discarding a conflicting selection", async () => {
+    profile.proxy = { kind: "http", host: "proxy.example", port: 8080, credential_id: "proxy-auth" };
+    await render({ id: "source" });
+    await select("profile-credential", "Proxy (user)");
+    expect(saveDisabled()).toBe(true);
+    expect(document.querySelector('[role="alert"]')).not.toBeNull();
+    const auth = document.getElementById("profile-proxy-credential")!;
+    auth.click();
+    await settle();
+    expect(auth.parentElement!.textContent).not.toContain("Proxy (user)");
+    auth.click();
+    await select("profile-credential", "Login (root)");
+    expect(auth.textContent).toContain("Proxy (user)");
+    await save();
+    expect(invokeMock).toHaveBeenCalledWith("update_profile", {
+      profile: expect.objectContaining({ proxy: profile.proxy }),
+    });
+  });
+
   it("copies HTTP CONNECT settings and blocks a conflicting bastion until explicitly cleared", async () => {
     profile.proxy = { kind: "http", host: "proxy.example", port: 8080, credential_id: null };
     await render({ copyFromId: "source" });

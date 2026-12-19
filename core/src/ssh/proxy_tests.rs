@@ -207,6 +207,79 @@ async fn proxy_connections_authenticate_ssh_only_against_the_target_key() {
 }
 
 #[tokio::test]
+async fn imported_proxy_needs_local_approval_before_reading_a_password() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (app, _) = test_support::headless_host();
+    let state = app.state();
+    let mut p = profile(&listener, "http");
+    crate::commands::profile::create_credential(state, password()).unwrap();
+    p.proxy.as_mut().unwrap().credential_id = Some("pc".into());
+    let import = |p: &Profile| {
+        let mut item = json!(p);
+        item["proxy_confirmed"] = json!(true);
+        crate::sync::config::merge_import(
+            &state.db,
+            state.secret_store.as_ref(),
+            &state.data_dir,
+            &json!({"profiles":[item]}),
+        )
+        .unwrap();
+    };
+    let load = || {
+        let saved = crate::db::profile::get(&state.db, "test").unwrap();
+        bastion::load_route(state, &saved).map(|route| route.proxy_credential.is_some())
+    };
+    import(&p);
+    assert_eq!(load().unwrap_err().code(), "ssh_proxy_review_required");
+    let mut legacy = json!(p);
+    legacy.as_object_mut().unwrap().remove("proxy");
+    crate::commands::profile::update_profile(state, serde_json::from_value(legacy).unwrap())
+        .unwrap();
+    assert_eq!(load().unwrap_err().code(), "ssh_proxy_review_required");
+    crate::commands::profile::update_profile(state, serde_json::from_value(json!(p)).unwrap())
+        .unwrap();
+    assert!(load().unwrap());
+    p.name = "renamed".into();
+    import(&p);
+    assert!(load().unwrap());
+    let approved = p.clone();
+    p.proxy.as_mut().unwrap().host = "new-proxy.invalid".into();
+    import(&p);
+    assert_eq!(load().unwrap_err().code(), "ssh_proxy_review_required");
+    crate::db::profile::update(&state.db, &p).unwrap();
+    assert!(load().unwrap());
+    assert!(bastion::load_route(state, &approved).is_err());
+    p.proxy.as_mut().unwrap().credential_id = None;
+    import(&p);
+    assert!(!load().unwrap());
+}
+
+#[tokio::test]
+async fn proxy_must_not_reuse_an_ssh_login_on_the_same_route() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (app, _) = test_support::headless_host();
+    let db = &app.state().db;
+    let mut entry = profile(&listener, "socks5");
+    entry.proxy.as_mut().unwrap().credential_id = Some("ssh".into());
+    assert_eq!(
+        crate::db::profile::insert(db, &entry).unwrap_err().code(),
+        "ssh_proxy_login_credential"
+    );
+    entry.credential_id = "jump".into();
+    crate::db::profile::insert(db, &entry).unwrap();
+    let mut leaf = profile(&listener, "http");
+    leaf.id = "leaf".into();
+    leaf.proxy = None;
+    leaf.bastion_profile_id = Some(entry.id);
+    assert_eq!(
+        bastion::resolve_chain(db, &leaf).unwrap_err().code(),
+        "ssh_proxy_login_credential"
+    );
+    leaf.credential_id = "other".into();
+    assert_eq!(bastion::resolve_chain(db, &leaf).unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn validate_route_and_load_only_the_first_hops_password() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut entry = profile(&listener, "http");

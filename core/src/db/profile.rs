@@ -74,6 +74,16 @@ fn proxy_json(p: &Profile) -> AppResult<Option<String>> {
         .map_err(|e| AppError::other("serde_failed", json!({ "err": e.to_string() })))
 }
 
+/// Match the entire proxy snapshot, including the credential ID. A stale
+/// route must not borrow the approval of a newer local edit.
+pub(crate) fn proxy_confirmed(db: &Db, p: &Profile) -> AppResult<bool> {
+    Ok(db.lock()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM profiles WHERE id = ?1 AND proxy = ?2 AND proxy_confirmed = 1)",
+        params![p.id, proxy_json(p)?],
+        |row| row.get(0),
+    )?)
+}
+
 pub fn list(db: &Db) -> AppResult<Vec<Profile>> {
     let conn = db.lock()?;
     let mut stmt = conn.prepare(
@@ -119,16 +129,21 @@ fn validate_for_write(p: &Profile) -> AppResult<()> {
 }
 
 pub fn insert_tx(conn: &rusqlite::Connection, p: &Profile) -> AppResult<()> {
+    upsert_tx(conn, p, true)
+}
+
+fn upsert_tx(conn: &rusqlite::Connection, p: &Profile, confirm_proxy: bool) -> AppResult<()> {
     validate_for_write(p)?;
     let algorithms = algorithms_json(p)?;
     conn.execute(
-        "INSERT INTO profiles (id, name, host, port, credential_id, bastion_profile_id, init_command, group_id, algorithms, terminal_encoding, proxy) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+        "INSERT INTO profiles (id, name, host, port, credential_id, bastion_profile_id, init_command, group_id, algorithms, terminal_encoding, proxy, proxy_confirmed) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
          ON CONFLICT(id) DO UPDATE SET \
          name=excluded.name, host=excluded.host, port=excluded.port, \
          credential_id=excluded.credential_id, bastion_profile_id=excluded.bastion_profile_id, \
-         init_command=excluded.init_command, group_id=excluded.group_id, algorithms=excluded.algorithms, terminal_encoding=excluded.terminal_encoding, proxy=excluded.proxy",
-        params![p.id, p.name, p.host, p.port as u32, p.credential_id, p.bastion_profile_id, p.init_command, p.group_id, algorithms, p.terminal_encoding.as_str(), proxy_json(p)?],
+         init_command=excluded.init_command, group_id=excluded.group_id, algorithms=excluded.algorithms, terminal_encoding=excluded.terminal_encoding, proxy=excluded.proxy, \
+         proxy_confirmed=excluded.proxy_confirmed OR (profiles.proxy IS excluded.proxy AND profiles.proxy_confirmed)",
+        params![p.id, p.name, p.host, p.port as u32, p.credential_id, p.bastion_profile_id, p.init_command, p.group_id, algorithms, p.terminal_encoding.as_str(), proxy_json(p)?, confirm_proxy],
     )?;
     Ok(())
 }
@@ -138,37 +153,45 @@ pub fn insert(db: &Db, p: &Profile) -> AppResult<()> {
     insert_tx(&conn, p)
 }
 
-/// Keep the legacy read and write in one transaction, including validation
-/// against the new bastion selection.
-pub(crate) fn write_input(db: &Db, input: &mut ProfileInput, update_only: bool) -> AppResult<()> {
-    let write = if update_only { update_tx } else { insert_tx };
+pub(crate) enum Write {
+    Create,
+    Update,
+    Import,
+}
+
+/// Only an explicit local save confirms a proxy. An old client omitting
+/// the field must preserve both the proxy and its confirmation state.
+pub(crate) fn write_input(db: &Db, input: &mut ProfileInput, action: Write) -> AppResult<()> {
     let p = &mut input.profile;
-    if !input.keep_proxy {
-        let conn = db.lock()?;
-        return write(&conn, p);
-    }
     db.with_transaction(|tx| {
-        p.proxy = tx
-            .query_row("SELECT proxy FROM profiles WHERE id = ?1", [&p.id], |row| {
-                read_proxy(row, 0)
-            })
-            .optional()?
-            .flatten();
-        write(tx, p)
+        if input.keep_proxy {
+            p.proxy = tx
+                .query_row("SELECT proxy FROM profiles WHERE id = ?1", [&p.id], |row| {
+                    read_proxy(row, 0)
+                })
+                .optional()?
+                .flatten();
+        }
+        match action {
+            Write::Create => upsert_tx(tx, p, !input.keep_proxy),
+            Write::Update => update_tx(tx, p, !input.keep_proxy),
+            Write::Import => upsert_tx(tx, p, false),
+        }
     })
 }
 
 pub fn update(db: &Db, p: &Profile) -> AppResult<()> {
     let conn = db.lock()?;
-    update_tx(&conn, p)
+    update_tx(&conn, p, true)
 }
 
-fn update_tx(conn: &rusqlite::Connection, p: &Profile) -> AppResult<()> {
+fn update_tx(conn: &rusqlite::Connection, p: &Profile, confirm_proxy: bool) -> AppResult<()> {
     validate_for_write(p)?;
     let algorithms = algorithms_json(p)?;
     conn.execute(
-        "UPDATE profiles SET name=?1, host=?2, port=?3, credential_id=?4, bastion_profile_id=?5, init_command=?6, group_id=?7, algorithms=?8, terminal_encoding=?9, proxy=?10 WHERE id=?11",
-        params![p.name, p.host, p.port as u32, p.credential_id, p.bastion_profile_id, p.init_command, p.group_id, algorithms, p.terminal_encoding.as_str(), proxy_json(p)?, p.id],
+        "UPDATE profiles SET name=?1, host=?2, port=?3, credential_id=?4, bastion_profile_id=?5, init_command=?6, group_id=?7, algorithms=?8, terminal_encoding=?9, \
+         proxy=?10, proxy_confirmed=?11 OR (proxy IS ?10 AND proxy_confirmed) WHERE id=?12",
+        params![p.name, p.host, p.port as u32, p.credential_id, p.bastion_profile_id, p.init_command, p.group_id, algorithms, p.terminal_encoding.as_str(), proxy_json(p)?, confirm_proxy, p.id],
     )?;
     Ok(())
 }

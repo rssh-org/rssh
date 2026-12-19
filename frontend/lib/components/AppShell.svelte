@@ -1519,7 +1519,7 @@
                 >
                     {#snippet pane(p)}
                         {@const tab = sftpTabs.find((entry) => entry.id === p.id)}
-                        {#if (tab?.meta?.profileId || tab?.meta?.awsSshTarget) && !app.sessionIdForTab(tab.id)}
+                        {#if (tab?.meta?.profileId != null || tab?.meta?.awsSshTarget) && !app.sessionIdForTab(tab.id)}
                             <p>{t(app.terminalConnectionStatus(tab.id) === "connecting" ? "common.connecting" : "common.disconnected")}</p>
                         {:else if tab}
                             <SftpBrowser meta={{...tab.meta ?? {}, sessionId: app.sessionIdForTab(tab.id) ?? ''}}/>

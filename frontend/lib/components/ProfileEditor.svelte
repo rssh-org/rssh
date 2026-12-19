@@ -55,7 +55,7 @@
   let credentialOptions = $derived(credentials.map(credentialOption));
   let proxyCredentialOptions = $derived([
     { value: null, label: t("profile.none") },
-    ...credentials.filter(c => c.type === "password").map(credentialOption),
+    ...credentials.filter(c => c.type === "password" && c.id !== credentialId).map(credentialOption),
   ]);
   let proxyError = $derived.by(() => {
     if (!proxyKind) return "";

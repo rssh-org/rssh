@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 
 use crate::error::AppResult;
 
-const SCHEMA_VERSION: u32 = 39;
+const SCHEMA_VERSION: u32 = 40;
 
 fn column_exists(conn: &Connection, table: &str, col: &str) -> AppResult<bool> {
     let mut stmt = conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?;
@@ -813,6 +813,15 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
     if version < 39 && table_exists(conn, "profiles")? && !column_exists(conn, "profiles", "proxy")?
     {
         conn.execute_batch("ALTER TABLE profiles ADD COLUMN proxy TEXT;")?;
+    }
+
+    if version < 40
+        && table_exists(conn, "profiles")?
+        && !column_exists(conn, "profiles", "proxy_confirmed")?
+    {
+        conn.execute_batch(
+            "ALTER TABLE profiles ADD COLUMN proxy_confirmed INTEGER NOT NULL DEFAULT 0;",
+        )?;
     }
 
     if version < SCHEMA_VERSION {

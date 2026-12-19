@@ -63,6 +63,15 @@ pub fn resolve_chain(db: &Db, target: &Profile) -> AppResult<Vec<Profile>> {
         chain.push(bp);
     }
     chain.reverse();
+    if let Some(id) = chain
+        .first()
+        .and_then(|p| p.proxy.as_ref())
+        .and_then(|p| p.credential_id.as_ref())
+    {
+        if chain.iter().chain([target]).any(|p| &p.credential_id == id) {
+            return Err(AppError::config("ssh_proxy_login_credential", json!({})));
+        }
+    }
     Ok(chain)
 }
 
@@ -77,12 +86,8 @@ pub struct Route {
 pub fn load_route(state: &AppState, target: &Profile) -> AppResult<Route> {
     let chain = resolve_chain(&state.db, target)?;
     let entry = chain.first().unwrap_or(target);
-    let proxy_credential = match &entry.proxy {
-        Some(proxy) => {
-            super::proxy::load_credential(&state.db, state.secret_store.as_ref(), proxy)?
-        }
-        None => None,
-    };
+    let proxy_credential =
+        super::proxy::load_credential(&state.db, state.secret_store.as_ref(), entry)?;
     let mut hops = Vec::with_capacity(chain.len());
     for hop in chain {
         let mut cred = db::credential::get(&state.db, &hop.credential_id).map_err(|e| match e {

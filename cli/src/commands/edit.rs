@@ -100,7 +100,7 @@ pub fn cmd_edit_profile(conn: &CliCtx, name: &str) -> AppResult<()> {
         || confirm("Remove bastion and configure outbound proxy?", false)
     {
         updated.bastion_profile_id = None;
-        updated.proxy = prompt_proxy(p.proxy.as_ref(), &creds)?;
+        updated.proxy = prompt_proxy(p.proxy.as_ref(), &creds, &updated.credential_id)?;
     }
     rssh_core::db::profile::update(conn, &updated)?;
     println!("Profile '{}' updated.", updated.name);

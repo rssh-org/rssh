@@ -68,10 +68,7 @@ fn open_ssh(conn: &CliCtx, name: &str) -> AppResult<()> {
         cmd.arg("--").arg(&profile.host);
     }
 
-    let status = cmd
-        .status()
-        .unwrap_or_else(|e| die(format!("Failed to run ssh: {e}")));
-    let code = status.code().unwrap_or(1);
+    let code = cmd.status()?.code().unwrap_or(1);
     // 必须显式 drop —— `process::exit` 跳过 stack unwind，NamedTempFile 的
     // Drop 不会跑，私钥临时文件留在磁盘。
     drop(key_files);
@@ -122,10 +119,7 @@ fn open_forward(conn: &CliCtx, name: &str) -> AppResult<()> {
     cmd.arg("--").arg(&profile.host);
 
     println!("Forwarding {} ...", descriptions.join(", "));
-    let status = cmd
-        .status()
-        .unwrap_or_else(|e| die(format!("Failed to run ssh: {e}")));
-    let code = status.code().unwrap_or(1);
+    let code = cmd.status()?.code().unwrap_or(1);
     // 同 cmd_open_ssh：process::exit 跳过 NamedTempFile 的 Drop，必须先显式 drop。
     drop(key_files);
     std::process::exit(code);
