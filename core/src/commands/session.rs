@@ -23,6 +23,12 @@ pub struct AwsSshTarget {
 }
 
 impl AwsSshTarget {
+    fn target_port(&self) -> Option<u16> {
+        self.options.port_number.or_else(|| {
+            (self.options.document_name == AwsSsmSshOptions::STANDARD_DOCUMENT).then_some(22)
+        })
+    }
+
     /// The logical host is used for known_hosts and transfer identity only;
     /// the SSM document selects the actual destination.
     fn profile(&self) -> AppResult<Profile> {
@@ -30,18 +36,14 @@ impl AwsSshTarget {
         self.options.validate()?;
         // Custom documents can choose an unknown fixed port. Keep their
         // default endpoint distinct from an explicit port on the same document.
-        let scope = if self.options.port_number.is_none()
-            && self.options.document_name != AwsSsmSshOptions::STANDARD_DOCUMENT
-        {
-            "document-default"
-        } else {
-            "port"
+        let (scope, port) = match self.target_port() {
+            Some(port) => ("port", port),
+            None => ("document-default", 22),
         };
         let host = format!(
             "{}.{}.{}.{}.{}.ssm",
             self.instance_id, self.region, self.account_id, self.options.document_name, scope
         );
-        let port = self.options.port_number.unwrap_or(22);
         Ok(Profile {
             id: format!("aws:{host}:{port}:{}", self.options.credential_id),
             name: self.instance_id.clone(),
@@ -61,6 +63,7 @@ impl AwsSshTarget {
         params: client::ConnectParams,
         operation: &crate::resource::PendingOperation,
     ) -> AppResult<(String, client::SessionHandle)> {
+        let target_port = self.target_port();
         let (stream, cleanup) = crate::aws::ssm::open_port_stream(
             params.app.state().aws_auth.clone(),
             &self.source_id,
@@ -86,10 +89,11 @@ impl AwsSshTarget {
         // future when the owner closes the session or disconnects mid-invoke.
         let (_guard, cancelled) = tokio::sync::oneshot::channel::<()>();
         let username = params.credential.username.clone();
+        let tunnel = (stream, cleanup, target_port);
         let connect = client::run_blocking_ssh(move || async move {
             tokio::select! {
                 _ = cancelled => Err(AppError::ssh("ssh_task_cancelled", json!({}))),
-                result = client::connect_with_stream(params, Some((stream, cleanup))) => result,
+                result = client::connect_with_stream(params, Some(tunnel)) => result,
             }
         });
         tokio::select! {
@@ -422,12 +426,15 @@ mod tests {
             (profile.host, profile.port)
         };
         let fixed_port = identity(&target);
+        assert_eq!(target.target_port(), None);
         target.options.port_number = Some(22);
         assert_ne!(identity(&target), fixed_port);
+        assert_eq!(target.target_port(), Some(22));
         target.options.document_name = AwsSsmSshOptions::STANDARD_DOCUMENT.into();
         let standard = identity(&target);
         target.options.port_number = None;
         assert_eq!(identity(&target), standard);
+        assert_eq!(target.target_port(), Some(22));
         target.options.port_number = Some(2222);
         assert_ne!(identity(&target), standard);
         target.options.port_number = Some(22);

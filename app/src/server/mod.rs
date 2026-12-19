@@ -3447,6 +3447,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let control = service.control.clone();
+        let host_state = state.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             handle_conn(stream, "test-launch-token".into(), state, Some(control)).await
@@ -3472,6 +3473,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(targets["targets"][0]["owner_id"], owner_id);
+        let owner =
+            SessionOwner::Headless(owner_id.strip_prefix("headless-").unwrap().parse().unwrap());
+        let pending = crate::commands::lifecycle::reserve_generated_resource(
+            &host_state,
+            SessionKind::Sftp,
+            owner.clone(),
+        )
+        .unwrap();
+        let query = ControlRequest::SessionStatus {
+            owner_id: owner_id.into(),
+        };
+        let status = request(&descriptor.endpoint, &query).await.unwrap();
+        assert_eq!(status["instance_id"], descriptor.instance_id);
+        assert_eq!(status["owner_id"], owner_id);
+        assert_eq!(status["sftp"][0]["sftp_id"], pending.id());
+        assert!(host_state.agent_bridge.endpoint(&owner).unwrap().is_none());
+        drop(pending);
         let started = request(
             &descriptor.endpoint,
             &ControlRequest::Start {
@@ -3507,6 +3525,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(targets["targets"], json!([]));
+        assert_eq!(
+            request(&descriptor.endpoint, &query).await.unwrap()["error"]["code"],
+            "mcp_owner_unavailable"
+        );
         let gone = request(
             &descriptor.endpoint,
             &ControlRequest::Start {

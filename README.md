@@ -144,6 +144,12 @@ Install: **Settings → Plugins → ⚙ → Install Plugin from Disk…**, pick 
 your OS and restart. Open the **RSSH** tool window (bottom) to start; the ✕ in its
 title bar stops the embedded server.
 
+### Check running sessions
+
+Run `rssh status` for a read-only snapshot of one desktop window or local headless/JetBrains connection. Use `rssh status --json` for scripts and local agents. MCP can stay off. Separate system `ssh` processes are outside the RSSH registry.
+
+If several frontends match, use the IDs in `candidates` with `rssh status --instance <instance_id> --owner <owner_id> --json`. Errors exit nonzero. An idle frontend returns empty `ssh`, `sftp` and `forwards` arrays. Each forwarding rule reports its `status`, `requested_port` and actual listening port in `effective_port` (`null` when unavailable).
+
 ## Development
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
