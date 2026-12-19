@@ -3,7 +3,6 @@
     import {SvelteSet} from "svelte/reactivity";
     import {Terminal, type IDisposable} from "@xterm/xterm";
     import {FitAddon} from "@xterm/addon-fit";
-    import {WebglAddon} from "@xterm/addon-webgl";
     import {SearchAddon} from "@xterm/addon-search";
     import {Unicode11Addon} from "@xterm/addon-unicode11";
     import {ImageAddon} from "@xterm/addon-image";
@@ -54,7 +53,7 @@
     import {registerAlternateScreenProvider, unregisterAlternateScreenProvider} from "../terminal/alternate-screen.ts";
     import {setupXtermIme229Workaround} from "../terminal/xterm-ime-229-workaround.ts";
     import {setupXtermNativeTouch} from "../terminal/xterm-native-touch.ts";
-    import {disposeWebglAddon} from "../terminal/webgl-addon.ts";
+    import {WebglAddon, disposeWebglAddon} from "../terminal/webgl-addon.ts";
     import {createReservedSessionAttempt} from "../terminal/reserved-session-attempt.ts";
     import {sessionCleanupScope} from "../stores/session-cleanup.svelte.ts";
     import {renderBlocksToBlob} from "../terminal/block-to-image.ts";
