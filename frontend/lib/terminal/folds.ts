@@ -96,6 +96,7 @@ const AUTO_FOLD_BATCH_LINES = 32;
 interface PrivateBuffer {
   lines: {
     length: number;
+    readonly maxLength: number;
     get(i: number): unknown;
     splice(start: number, deleteCount: number, ...items: unknown[]): void;
     push(item: unknown): void;
@@ -227,6 +228,10 @@ export function createFoldStore(
     if (!current || overflow <= 0) return;
     current.savedLines.splice(0, Math.min(overflow, current.savedLines.length));
     current.count = current.savedLines.length;
+    // The preceding row is gone. A retained wrap must not join unrelated
+    // output to the command, either while folded or after restoration.
+    const first = current.savedLines[0] as { isWrapped: boolean } | undefined;
+    if (first?.isWrapped) first.isWrapped = false;
   }
 
   function removeLines(
@@ -434,7 +439,11 @@ export function createFoldStore(
         buf.lines.length,
       );
       const lengthBeforeChunk = buf.lines.length;
-      buf.lines.splice(chunkInsertAt, 0, ...chunk);
+      // CircularList shifts in place before trimming. If the trim would
+      // reach the inserted rows, that shift wraps over unread tail rows.
+      // Omit the doomed prefix, but count it in the coordinate adjustment.
+      const skip = Math.max(0, lengthBeforeChunk + chunk.length - buf.lines.maxLength - chunkInsertAt);
+      buf.lines.splice(chunkInsertAt, 0, ...(skip ? chunk.slice(skip) : chunk));
       trimmedDuringInsert += Math.max(
         0,
         lengthBeforeChunk + chunk.length - buf.lines.length,
