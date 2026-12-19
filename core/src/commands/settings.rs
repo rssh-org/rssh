@@ -2,6 +2,7 @@ use super::run_data_dir_task;
 use crate::db::snippet;
 use crate::error::{AppError, AppResult};
 use crate::models::{HighlightRule, Snippet};
+use crate::secret::SecretStore;
 use crate::state::AppState;
 
 pub fn get_setting(state: &AppState, key: String) -> Result<Option<String>, AppError> {
@@ -62,6 +63,70 @@ pub async fn update_snippet(
         snippet::update(dir, index, previous, snippet)
     })
     .await?
+}
+
+// Commands may contain credentials. Keep them out of snippets and synced settings.
+const RECENT_COMMANDS_KEY: &str = "terminal:recent_commands";
+const RECENT_COMMANDS_LIMIT: usize = 1000;
+
+pub async fn load_recent_commands(state: &AppState) -> AppResult<Vec<String>> {
+    let store = state.secret_store.clone();
+    run_data_dir_task(state, move |_| read_recent_commands(store.as_ref())).await?
+}
+
+pub async fn record_recent_command(state: &AppState, command: String) -> AppResult<()> {
+    if !valid_recent_command(&command) {
+        return Ok(());
+    }
+    let store = state.secret_store.clone();
+    run_data_dir_task(state, move |dir| {
+        insert_recent_command(dir, store.as_ref(), command)
+    })
+    .await?
+}
+
+fn valid_recent_command(command: &str) -> bool {
+    !command.trim().is_empty()
+        && !command.contains(['\u{2028}', '\u{2029}'])
+        && !command.chars().any(char::is_control)
+}
+
+fn read_recent_commands(store: &dyn SecretStore) -> AppResult<Vec<String>> {
+    let Some(data) = store.get(RECENT_COMMANDS_KEY)? else {
+        return Ok(Vec::new());
+    };
+    // A JSON error can include the offending plaintext.
+    let invalid = || AppError::other("recent_commands_invalid", serde_json::json!({}));
+    let rows: Vec<String> = serde_json::from_str(&data).map_err(|_| invalid())?;
+    if rows.len() > RECENT_COMMANDS_LIMIT || rows.iter().any(|row| !valid_recent_command(row)) {
+        return Err(invalid());
+    }
+    Ok(rows)
+}
+
+fn insert_recent_command(
+    dir: &std::path::Path,
+    store: &dyn SecretStore,
+    command: String,
+) -> AppResult<()> {
+    // Serialize the entire read-modify-write across windows and processes.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("recent-commands.lock"))?;
+    lock.lock()?;
+    let mut rows = read_recent_commands(store)?;
+    if rows.contains(&command) {
+        return Ok(());
+    }
+    rows.insert(0, command);
+    rows.truncate(RECENT_COMMANDS_LIMIT);
+    let data = serde_json::to_string(&rows).map_err(|e| {
+        AppError::other("serde_failed", serde_json::json!({ "err": e.to_string() }))
+    })?;
+    store.set(RECENT_COMMANDS_KEY, &data)
 }
 
 pub fn reset_highlights(state: &AppState) -> Result<(), AppError> {
@@ -225,7 +290,61 @@ pub fn recording_path_for(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_safe_recording_name, safe_recording_stem};
+    use super::{
+        insert_recent_command, is_safe_recording_name, read_recent_commands, safe_recording_stem,
+        RECENT_COMMANDS_KEY,
+    };
+    use crate::db::Db;
+    use crate::secret::open_with_keyring;
+    use std::sync::Arc;
+
+    #[test]
+    fn recent_commands_survive_reopening_but_stay_out_of_backups_and_sync() {
+        use crate::sync::config::{build_payload, read_sync_prefs, ExportMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(dir.path()).unwrap());
+        let open = || {
+            open_with_keyring(db.clone(), dir.path(), None)
+                .unwrap()
+                .store
+        };
+        let store = open();
+        let rows: Vec<_> = (0..1000).map(|i| format!("echo {i}")).collect();
+        store
+            .set(RECENT_COMMANDS_KEY, &serde_json::to_string(&rows).unwrap())
+            .unwrap();
+        insert_recent_command(dir.path(), store.as_ref(), "echo private-marker".into()).unwrap();
+        drop(store);
+
+        let store = open();
+        let saved = read_recent_commands(store.as_ref()).unwrap();
+        assert_eq!(saved[0], "echo private-marker");
+        assert_eq!(saved[1..], rows[..999]);
+        for mode in [
+            ExportMode::LocalBackup,
+            ExportMode::RemotePush(read_sync_prefs(&db).unwrap()),
+        ] {
+            let payload = build_payload(&db, store.as_ref(), dir.path(), &mode).unwrap();
+            assert!(!payload.to_string().contains("private-marker"));
+        }
+    }
+
+    #[test]
+    fn invalid_recent_commands_are_neither_echoed_nor_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let store = open_with_keyring(db, dir.path(), None).unwrap().store;
+        let invalid = r#""private-marker""#;
+        store.set(RECENT_COMMANDS_KEY, invalid).unwrap();
+        let error = insert_recent_command(dir.path(), store.as_ref(), "ls".into()).unwrap_err();
+        assert_eq!(error.code(), "recent_commands_invalid");
+        assert!(!error.to_string().contains("private-marker"));
+        assert_eq!(
+            store.get(RECENT_COMMANDS_KEY).unwrap().as_deref(),
+            Some(invalid)
+        );
+    }
 
     #[test]
     fn accepts_bare_recording_filenames() {

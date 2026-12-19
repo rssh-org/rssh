@@ -1512,6 +1512,19 @@ export async function loadSnippets(): Promise<Snippet[]> {
 export function updateSnippet(snippet: Snippet | null, edit?: { index: number; previous: Snippet }): Promise<Snippet[]> {
   return invoke<Snippet[]>("update_snippet", { ...edit, snippet });
 }
+
+// Keep submissions in order across panes, including a picker opened immediately after Enter.
+let recentCommandWrites = Promise.resolve();
+export function recordRecentCommand(command: string) {
+  recentCommandWrites = recentCommandWrites
+    .then(() => invoke<void>("record_recent_command", { command }))
+    .catch(error => { toast.error(errMsg(error)); });
+}
+export async function loadRecentCommands(): Promise<string[]> {
+  await recentCommandWrites;
+  return invoke<string[]>("load_recent_commands");
+}
+
 export async function loadHighlights(): Promise<HighlightRule[]> {
   return invoke<HighlightRule[]>("list_highlights");
 }

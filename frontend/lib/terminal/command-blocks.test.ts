@@ -409,6 +409,90 @@ describe("createCommandBlockTracker — hard reset (real xterm contract)", () =>
   });
 });
 
+describe("createCommandBlockTracker — command capture", () => {
+  const write = (term: Terminal, data: string) =>
+    new Promise<void>(resolve => term.write(data, resolve));
+
+  it.each(["enter", "prompt"] as const)("records only the submitted first line after delayed echo in %s mode", async mode => {
+    const term = new Terminal({ cols: 12, rows: 5, allowProposedApi: true });
+    const commands: string[] = [];
+    const tracker = createCommandBlockTracker(term, mode, {
+      sessionId: () => "session", record: command => commands.push(command),
+    });
+    await write(term, "$ ");
+    await write(term, "echo 1234 ");
+    term.input("\r");
+    expect(commands).toEqual([]);
+    await write(term, "12345678901中文\r\n$ fake output\r\n" + "log\r\n".repeat(50));
+    expect(commands).toEqual(["echo 1234 12345678901中文"]);
+    await write(term, "PS C:\\work> ");
+    await write(term, "echo  A\\ ");
+    term.input("\r");
+    await write(term, "\r\n");
+    expect(commands).toEqual(["echo 1234 12345678901中文", "echo  A\\ "]);
+    tracker.dispose();
+    term.dispose();
+  });
+
+  it.each(["enter", "prompt"] as const)("rejects authentication and stale session echoes in %s mode", async mode => {
+    const term = new Terminal({ allowProposedApi: true });
+    const commands: string[] = [];
+    let sessionId: string | null = null;
+    const tracker = createCommandBlockTracker(term, mode, {
+      sessionId: () => sessionId, record: command => commands.push(command),
+    });
+    await write(term, "> ");
+    term.input("replace\r");
+    sessionId = "first";
+    await write(term, "replace\r\n$ ");
+    term.input("old\r");
+    sessionId = "second";
+    await write(term, "old\r\n$ ");
+    term.input("pwd\r");
+    await write(term, "pwd\r\n");
+    expect(commands).toEqual(["pwd"]);
+    tracker.dispose();
+    term.dispose();
+  });
+
+  it.each(["enter", "prompt"] as const)("captures on the next %s split if the shell moved down without a newline", async mode => {
+    const term = new Terminal({ allowProposedApi: true });
+    const commands: string[] = [];
+    const tracker = createCommandBlockTracker(term, mode, {
+      sessionId: () => "session", record: command => commands.push(command),
+    });
+    await write(term, "$ ");
+    await write(term, "pwd");
+    term.input("\r");
+    await write(term, "\r\x1b[B$ ");
+    if (mode === "enter") term.input("\r");
+    expect(commands).toEqual(["pwd"]);
+    tracker.dispose();
+    term.dispose();
+  });
+
+  it.each(["enter", "prompt"] as const)("skips non-prompts, empty prompts, resets and alternate screens in %s mode", async mode => {
+    const term = new Terminal({ allowProposedApi: true });
+    const commands: string[] = [];
+    const tracker = createCommandBlockTracker(term, mode, {
+      sessionId: () => "session", record: command => commands.push(command),
+    });
+    await write(term, "Password: ");
+    term.input("hidden\r");
+    await write(term, "\r\n$ ");
+    term.input("\r");
+    await write(term, "\r\n$ ");
+    await write(term, "old");
+    term.input("\r");
+    await write(term, "\x1bc$ unrelated\r\n\x1b[?1049h$ vim");
+    term.input("\r");
+    await write(term, "\r\n\x1b[?1049l");
+    expect(commands).toEqual([]);
+    tracker.dispose();
+    term.dispose();
+  });
+});
+
 describe("createCommandBlockTracker — prompt mode", () => {
   const writeParsedP = (term: Terminal, data: string) =>
     new Promise<void>((resolve) => {

@@ -391,6 +391,7 @@ describe("native terminal selection handle context menus", () => {
     const invoke = mocks.invoke.getMockImplementation()!;
     mocks.invoke.mockImplementation(async (command, args) => {
       if (command === "load_snippets") return [{ name: "Location", command: "pwd" }];
+      if (command === "load_recent_commands") return [];
       if (command === "ssh_connect" && args.logSessionId === other) return args.sessionId;
       return invoke(command, args);
     });

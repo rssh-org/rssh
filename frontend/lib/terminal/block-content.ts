@@ -13,7 +13,7 @@
  *  5. 空 cell 视为空格（终端右侧 padding）；逻辑行末尾 trimEnd 去掉
  *  6. ANSI 颜色/属性不进入文本输出（纯文本，shell 粘贴友好）
  */
-import type { Terminal, IBufferLine } from "@xterm/xterm";
+import type { Terminal, IBuffer, IBufferLine } from "@xterm/xterm";
 import type { CommandBlock } from "./command-blocks";
 import type { Fold, FoldStore } from "./folds";
 import { redactCommandBlockTexts, type CommandBlockRedactionSettings } from "./command-block-redaction";
@@ -22,6 +22,31 @@ type FoldInfo = Pick<Fold, "kind" | "count">;
 
 export interface FoldLookup {
   getFold(blockId: number): FoldInfo | undefined;
+}
+
+export function logicalStart(buffer: IBuffer, row: number): number {
+  while (row > 0 && buffer.getLine(row)?.isWrapped) row--;
+  return row;
+}
+
+export function logicalLine(buffer: IBuffer, cols: number, sourceRow: number) {
+  let row = logicalStart(buffer, sourceRow);
+  const start = row;
+  let line = buffer.getLine(row);
+  if (!line) return null;
+  let text = "";
+  let next = buffer.getLine(row + 1);
+  while (next?.isWrapped) {
+    // Match xterm's reflow rule: a wrapped row fills its width, except
+    // for the empty cell left when a double-width glyph could not fit.
+    const last = line.getCell(cols - 1);
+    const widePadding = last?.getWidth() === 1 && last.getChars() === "" && next.getCell(0)?.getWidth() === 2;
+    text += line.translateToString(false, 0, widePadding ? cols - 1 : cols);
+    line = next;
+    row++;
+    next = buffer.getLine(row + 1);
+  }
+  return { row: start, text: text + line.translateToString(true, 0, cols) };
 }
 
 export function formatFoldLabel(count: number): string {
