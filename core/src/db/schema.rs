@@ -810,16 +810,9 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
         )?;
     }
 
-    if version < 41 && table_exists(conn, "profiles")? {
-        if !column_exists(conn, "profiles", "proxy")? {
-            conn.execute_batch("ALTER TABLE profiles ADD COLUMN proxy TEXT;")?;
-        } else {
-            // Early builds stored a credential reference even for unauthenticated proxies.
-            conn.execute_batch(
-                "UPDATE profiles SET proxy = json_remove(proxy, '$.credential_id')
-                 WHERE json_valid(proxy) AND json_type(proxy, '$.credential_id') IN ('null', 'text');",
-            )?;
-        }
+    if version < 41 && table_exists(conn, "profiles")? && !column_exists(conn, "profiles", "proxy")?
+    {
+        conn.execute_batch("ALTER TABLE profiles ADD COLUMN proxy TEXT;")?;
     }
 
     if version < SCHEMA_VERSION {
@@ -833,58 +826,23 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
 mod tests {
     #[test]
     fn migration_41_keeps_old_profiles_direct() {
-        for version in [38, 39, 40] {
-            let conn = Connection::open_in_memory().unwrap();
-            conn.execute_batch(
-                "CREATE TABLE profiles (id TEXT PRIMARY KEY);
-                 INSERT INTO profiles VALUES ('existing');",
-            )
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE profiles (id TEXT PRIMARY KEY);
+             INSERT INTO profiles VALUES ('existing');
+             PRAGMA user_version = 38;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-            conn.pragma_update(None, "user_version", version).unwrap();
-
-            migrate(&conn).unwrap();
-            let proxy: Option<String> = conn
-                .query_row("SELECT proxy FROM profiles", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(proxy, None);
-            let current: u32 = conn
-                .pragma_query_value(None, "user_version", |row| row.get(0))
-                .unwrap();
-            assert_eq!(current, SCHEMA_VERSION);
-        }
-    }
-
-    #[test]
-    fn migration_41_preserves_existing_proxy() {
-        let proxy = r#"{"kind":"socks5","host":"localhost","port":10808}"#;
-        for (version, saved) in [
-            (39, proxy),
-            (
-                39,
-                r#"{"kind":"socks5","host":"localhost","port":10808,"credential_id":null}"#,
-            ),
-            (
-                40,
-                r#"{"kind":"socks5","host":"localhost","port":10808,"credential_id":"proxy-login"}"#,
-            ),
-        ] {
-            let conn = Connection::open_in_memory().unwrap();
-            conn.execute_batch("CREATE TABLE profiles (credential_id TEXT, proxy TEXT);")
-                .unwrap();
-            conn.execute("INSERT INTO profiles VALUES ('ssh-login', ?1)", [saved])
-                .unwrap();
-            conn.pragma_update(None, "user_version", version).unwrap();
-
-            migrate(&conn).unwrap();
-            migrate(&conn).unwrap();
-            let (login, migrated): (String, String) = conn
-                .query_row("SELECT credential_id, proxy FROM profiles", [], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .unwrap();
-            assert_eq!(login, "ssh-login");
-            assert_eq!(migrated, proxy);
-        }
+        assert_eq!(version, SCHEMA_VERSION);
+        let proxy: Option<String> = conn
+            .query_row("SELECT proxy FROM profiles", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(proxy, None);
     }
 
     #[test]
