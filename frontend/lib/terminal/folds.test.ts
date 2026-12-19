@@ -82,6 +82,7 @@ function fakeTerm(opts: { rows: number; initialLines: number; cursorY: number; y
 
   // CircularList 的子集 + xterm Buffer.addMarker 内嵌的迁移逻辑
   const lines = {
+    maxLength: maxLength ?? Infinity,
     get length() {
       return lineArray.length;
     },
