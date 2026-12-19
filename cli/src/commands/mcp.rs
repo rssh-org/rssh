@@ -1,5 +1,7 @@
 //! Local control of a running frontend and its optional MCP service.
 
+use std::io::ErrorKind;
+
 use clap::{Args, Subcommand};
 use rssh_core::error::AppError;
 use rssh_core::mcp_control::{self, ControlDescriptor, ControlRequest};
@@ -75,6 +77,7 @@ struct Failure {
     code: String,
     message: String,
     candidates: Vec<Value>,
+    stale_endpoint: bool,
 }
 
 impl Failure {
@@ -83,6 +86,7 @@ impl Failure {
             code: code.into(),
             message: message.into(),
             candidates: Vec::new(),
+            stale_endpoint: false,
         }
     }
 
@@ -104,10 +108,16 @@ impl From<AppError> for Failure {
 impl From<std::io::Error> for Failure {
     fn from(error: std::io::Error) -> Self {
         let code = match error.kind() {
-            std::io::ErrorKind::InvalidData => "mcp_control_response",
+            ErrorKind::InvalidData => "mcp_control_response",
             _ => "mcp_control_unreachable",
         };
-        Self::new(code, error.to_string())
+        Self {
+            stale_endpoint: matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ),
+            ..Self::new(code, error.to_string())
+        }
     }
 }
 
@@ -129,6 +139,7 @@ async fn request(
 
 async fn discover(
     descriptors: Vec<ControlDescriptor>,
+    report_stale: bool,
 ) -> Result<(Vec<Instance>, Vec<Value>), Failure> {
     let mut live = Vec::new();
     let mut ignored = Vec::new();
@@ -156,6 +167,9 @@ async fn discover(
                 descriptor,
                 targets,
             }),
+            // Hosts killed before shutdown can leave a descriptor and a dead
+            // socket. Only skip these during discovery, never on a selected host.
+            Err(error) if error.stale_endpoint && !report_stale => continue,
             Err(error) => ignored.push(
                 json!({"instance_id": descriptor.instance_id, "error": error.json()["error"]}),
             ),
@@ -291,7 +305,7 @@ async fn execute(action: &McpCmd, instances: &[Instance]) -> Result<Value, Failu
 
 pub fn run(action: &McpCmd) -> (Value, bool) {
     let (mut output, success, warnings) =
-        run_control(async |instances| execute(action, instances).await);
+        run_control(true, async |instances| execute(action, instances).await);
     if !warnings.is_empty() {
         output["warnings"] = json!(warnings);
     }
@@ -342,9 +356,10 @@ async fn session_status(selection: &Selection, instances: &[Instance]) -> Result
 }
 
 pub fn run_status(selection: &Selection) -> (Value, bool) {
-    let (mut output, success, warnings) =
-        run_control(async |instances| session_status(selection, instances).await);
-    // Discovery warnings may contain stale filenames or raw peer diagnostics.
+    let (mut output, success, warnings) = run_control(false, async |instances| {
+        session_status(selection, instances).await
+    });
+    // Discovery warnings may contain filenames or raw peer diagnostics.
     if !warnings.is_empty() {
         output["ignored_instances"] = json!(warnings.len());
     }
@@ -352,6 +367,7 @@ pub fn run_status(selection: &Selection) -> (Value, bool) {
 }
 
 fn run_control(
+    report_stale: bool,
     action: impl AsyncFnOnce(&[Instance]) -> Result<Value, Failure>,
 ) -> (Value, bool, Vec<Value>) {
     let mut warnings = Vec::new();
@@ -364,7 +380,7 @@ fn run_control(
             .build()
             .map_err(|error| Failure::new("mcp_control_runtime", error.to_string()))?;
         runtime.block_on(async {
-            let (instances, ignored) = discover(scan.descriptors).await?;
+            let (instances, ignored) = discover(scan.descriptors, report_stale).await?;
             warnings.extend(ignored);
             action(&instances).await
         })
@@ -491,7 +507,7 @@ mod tests {
         ]).await;
         mcp_control::publish_descriptor(directory.path(), &instance.descriptor).unwrap();
         let scan = mcp_control::read_descriptors(directory.path()).unwrap();
-        let (instances, warnings) = discover(scan.descriptors).await.unwrap();
+        let (instances, warnings) = discover(scan.descriptors, true).await.unwrap();
         assert!(warnings.is_empty());
         let started = execute(&McpCmd::Start(Selection::default()), &instances)
             .await
@@ -675,7 +691,7 @@ mod tests {
             )],
         )
         .await;
-        let (live, warnings) = discover(vec![stale.descriptor, good.descriptor])
+        let (live, warnings) = discover(vec![stale.descriptor, good.descriptor], true)
             .await
             .unwrap();
         assert_eq!(live.len(), 1);
@@ -696,7 +712,7 @@ mod tests {
             )],
         )
         .await;
-        let (live, warnings) = discover(vec![instance.descriptor]).await.unwrap();
+        let (live, warnings) = discover(vec![instance.descriptor], false).await.unwrap();
         assert!(live.is_empty());
         assert_eq!(warnings[0]["error"]["code"], "mcp_control_response");
         server.await.unwrap();
@@ -736,7 +752,7 @@ mod tests {
     #[test]
     fn transport_timeouts_remain_json_cli_errors() {
         let error = Failure::from(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
+            ErrorKind::TimedOut,
             "MCP control request timed out",
         ));
         assert_eq!(
