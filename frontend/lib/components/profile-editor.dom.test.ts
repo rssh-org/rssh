@@ -185,6 +185,7 @@ describe("SSH profile terminal encoding", () => {
     await save();
 
     expect(invokeMock).toHaveBeenCalledWith("update_profile", {
+      previous: sourceProfile,
       profile: expect.objectContaining({ id: "source", terminal_encoding: "gbk" }),
     });
   });
@@ -197,6 +198,7 @@ describe("SSH profile terminal encoding", () => {
 
     const command = mode === "edit" ? "update_profile" : "create_profile";
     expect(invokeMock).toHaveBeenCalledWith(command, {
+      ...(mode === "edit" ? { previous: profile } : {}),
       profile: expect.objectContaining({
         id: mode === "edit" ? "source" : expect.not.stringMatching(/^source$/),
         name: mode === "edit" ? "Server" : "Server_copy",
@@ -230,9 +232,11 @@ describe("SSH connection method", () => {
     expect(document.getElementById("profile-bastion")).toBeNull();
     expect(document.querySelector<HTMLInputElement>("#profile-proxy-port")?.value).toBe(defaultPort);
     expect(saveDisabled()).toBe(true);
-    for (const host of ["socks5://127.0.0.1:10808", "user:secret@proxy.example", "proxy example"]) {
+    for (const host of ["socks5://127.0.0.1:10808", "user:secret@proxy.example", "proxy example",
+      "proxy.example:1080", "127.0.0.1:80", "[::1]:80", "2001:::1", "a".repeat(256)]) {
       input("profile-proxy-host", host);
       expect(saveDisabled()).toBe(true);
+      expect(document.querySelector(".form-error")).not.toBeNull();
     }
     input("profile-proxy-host", " 127.0.0.1 ");
     for (const port of ["0", "65536", "1.5", ""]) {
@@ -242,9 +246,32 @@ describe("SSH connection method", () => {
     input("profile-proxy-port", "10808");
     await save();
     expect(invokeMock).toHaveBeenCalledWith("update_profile", {
+      previous: sourceProfile,
       profile: expect.objectContaining({
         credential_id: "credential",
         proxy: { kind, host: "127.0.0.1", port: 10808 },
+      }),
+    });
+  });
+
+  it("validates both endpoints for a proxy and keeps the original route while editing", async () => {
+    profile.proxy = { kind: "http", host: "proxy.example", port: 8080 };
+    await render({ id: "source" });
+    input("profile-host", "server.example:22");
+    expect(saveDisabled()).toBe(true);
+    input("profile-host", "2001:db8::1");
+    input("profile-proxy-host", "::ffff:192.0.2.1");
+    for (const port of ["0", "65536", "1.5", ""]) {
+      input("profile-port", port);
+      expect(saveDisabled()).toBe(true);
+    }
+    input("profile-port", "2222");
+    await save();
+    expect(invokeMock).toHaveBeenCalledWith("update_profile", {
+      previous: { ...sourceProfile, proxy: { kind: "http", host: "proxy.example", port: 8080 } },
+      profile: expect.objectContaining({
+        host: "2001:db8::1", port: 2222,
+        proxy: { kind: "http", host: "::ffff:192.0.2.1", port: 8080 },
       }),
     });
   });
@@ -273,6 +300,7 @@ describe("SSH connection method", () => {
     await select("profile-bastion", "Jump (jump.example:22)");
     await save();
     expect(invokeMock).toHaveBeenCalledWith("update_profile", {
+      previous: profile,
       profile: expect.objectContaining({ bastion_profile_id: "jump", proxy: null }),
     });
   });
@@ -286,6 +314,7 @@ describe("SSH connection method", () => {
     input("profile-proxy-host", "proxy.example");
     await save();
     expect(invokeMock).toHaveBeenCalledWith("update_profile", {
+      previous: profile,
       profile: expect.objectContaining({
         bastion_profile_id: null,
         proxy: { kind: "socks5", host: "proxy.example", port: 1080 },
@@ -301,6 +330,7 @@ describe("SSH connection method", () => {
     await choose("Direct");
     await save();
     expect(invokeMock).toHaveBeenCalledWith("update_profile", {
+      previous: profile,
       profile: expect.objectContaining({ bastion_profile_id: null, proxy: null }),
     });
   });
@@ -313,6 +343,7 @@ describe("SSH connection method", () => {
     await choose("Direct");
     await save();
     expect(invokeMock).toHaveBeenCalledWith("update_profile", {
+      previous: profile,
       profile: expect.objectContaining({ bastion_profile_id: null, proxy: null }),
     });
   });

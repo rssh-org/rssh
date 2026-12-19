@@ -85,6 +85,10 @@ pub fn list(db: &Db) -> AppResult<Vec<Profile>> {
 
 pub fn get(db: &Db, id: &str) -> AppResult<Profile> {
     let conn = db.lock()?;
+    get_tx(&conn, id)
+}
+
+fn get_tx(conn: &rusqlite::Connection, id: &str) -> AppResult<Profile> {
     conn.query_row(
         "SELECT id, name, host, port, credential_id, bastion_profile_id, init_command, group_id, algorithms, terminal_encoding, proxy FROM profiles WHERE id = ?1",
         params![id],
@@ -165,6 +169,16 @@ pub(crate) fn write_input(db: &Db, input: &mut ProfileInput, action: Write) -> A
 pub fn update(db: &Db, p: &Profile) -> AppResult<()> {
     let conn = db.lock()?;
     update_tx(&conn, p)
+}
+
+/// A stale editor must not overwrite a route changed by another window or sync.
+pub fn update_if_unchanged(db: &Db, previous: &Profile, p: &Profile) -> AppResult<()> {
+    db.with_transaction(|tx| {
+        if get_tx(tx, &p.id)? != *previous {
+            return Err(AppError::config("profile_changed", json!({})));
+        }
+        update_tx(tx, p)
+    })
 }
 
 fn update_tx(conn: &rusqlite::Connection, p: &Profile) -> AppResult<()> {

@@ -281,6 +281,7 @@ fn dispatch(
         "update_profile" => ok(crate::commands::profile::update_profile(
             state,
             arg::<ProfileInput>(&args, "profile")?,
+            arg(&args, "previous")?,
         )),
         "delete_profile" => ok(crate::db::profile::delete(
             &state.db,
@@ -2126,6 +2127,43 @@ mod tests {
             data_dir: dir.path().into(),
         };
         (Arc::new(state), dir)
+    }
+
+    #[test]
+    fn stale_profile_edit_cannot_undo_a_new_proxy() {
+        let (state, _dir) = test_state();
+        let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let run = |cmd, args| dispatch(&state, &owner, cmd, args, &tx);
+        let get = || run("get_profile", json!({"id":"p"})).unwrap();
+        run(
+            "create_profile",
+            json!({"profile":{
+                "id":"p", "name":"Server", "host":"ssh.example", "port":22, "credential_id":"ssh"
+            }}),
+        )
+        .unwrap();
+        let direct = get();
+        let mut proxied = direct.clone();
+        proxied["proxy"] = json!({"kind":"socks5","host":"proxy.example","port":1080});
+        run(
+            "update_profile",
+            json!({"previous":direct,"profile":proxied}),
+        )
+        .unwrap();
+
+        let mut stale = direct.clone();
+        stale["name"] = json!("Renamed");
+        let err = run("update_profile", json!({"previous":direct,"profile":stale})).unwrap_err();
+        assert!(err.as_str().unwrap().contains("profile_changed"));
+        assert_eq!(get(), proxied);
+
+        run(
+            "update_profile",
+            json!({"previous":proxied,"profile":direct}),
+        )
+        .unwrap();
+        assert_eq!(get(), direct);
     }
 
     #[test]

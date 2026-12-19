@@ -97,12 +97,12 @@ pub fn cmd_edit_profile(conn: &CliCtx, name: &str) -> AppResult<()> {
     }
 
     if p.bastion_profile_id.is_none()
-        || confirm("Remove bastion and configure outbound proxy?", false)
+        || confirm("Replace bastion with a direct connection or proxy?", false)
     {
+        updated.proxy = prompt_proxy(Some(p))?;
         updated.bastion_profile_id = None;
-        updated.proxy = prompt_proxy(p.proxy.as_ref())?;
     }
-    rssh_core::db::profile::update(conn, &updated)?;
+    rssh_core::db::profile::update_if_unchanged(conn, p, &updated)?;
     println!("Profile '{}' updated.", updated.name);
     Ok(())
 }

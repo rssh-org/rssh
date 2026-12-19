@@ -24,7 +24,7 @@ pub fn validate_name(name: &str) -> AppResult<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Profile {
     pub id: String,
     pub name: String,

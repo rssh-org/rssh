@@ -32,10 +32,11 @@ pub fn create_profile(
 pub fn update_profile(
     state: State<'_, Arc<AppState>>,
     profile: ProfileInput,
+    previous: Option<Profile>,
 ) -> Result<(), AppError> {
     let runtime = tauri::async_runtime::handle();
     let _guard = runtime.inner().enter();
-    rssh_core::commands::profile::update_profile(state.inner().as_ref(), profile)
+    rssh_core::commands::profile::update_profile(state.inner().as_ref(), profile, previous)
 }
 
 #[tauri::command]

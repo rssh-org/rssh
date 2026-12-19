@@ -28,6 +28,7 @@
     { id: "compression", labelKey: "profile.algorithms.compression" },
   ];
 
+  let previous: Profile | undefined;
   let name = $state(""); let host = $state(""); let port = $state(22);
   // credential_id 必填：空串 placeholder 仅用于 select 初始值，Save 按钮在
   // 未选时 disabled。后端 add/edit 入口也校验，前端的禁用只是少一次往返。
@@ -51,15 +52,21 @@
   let loadError = $state<string | null>(null);
   let saving = $state(false);
 
-  let proxyError = $derived.by(() => {
-    if (!proxy) return "";
-    const address = proxy.host.trim();
-    if (!address || /[\s/@]/.test(address)
-      || !Number.isInteger(proxy.port) || proxy.port < 1 || proxy.port > 65535) {
-      return t("error.ssh_proxy_invalid");
+  // Match ssh::proxy::validate_endpoints. Use the URL parser for bare IPv6.
+  function validProxyEndpoint(address: string, port: number) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+    if (/^[a-zA-Z0-9._-]{1,255}$/.test(address)) return true;
+    if (!/^[0-9a-fA-F:.]+$/.test(address)) return false;
+    try {
+      new URL(`http://[${address}]/`);
+      return true;
+    } catch {
+      return false;
     }
-    return "";
-  });
+  }
+
+  let proxyError = $derived(proxy && (!validProxyEndpoint(host, port)
+    || !validProxyEndpoint(proxy.host.trim(), proxy.port)) ? t("error.ssh_proxy_invalid") : "");
 
   /** 下拉选项 —— 列表动态，跟随 onMount 拉到的数据。 */
   let credentialOptions = $derived(
@@ -92,11 +99,12 @@
       const sourceId = id ?? copyFromId;
       if (sourceId) {
         const p = await invoke<Profile>("get_profile", { id: sourceId });
+        if (id) previous = p;
         name = copyFromId ? connectionCopyName(p.name) : p.name;
         host = p.host; port = p.port;
         credentialId = p.credential_id ?? ""; bastionId = p.bastion_profile_id;
         method = p.proxy?.kind ?? (bastionId == null ? "direct" : "bastion");
-        if (p.proxy) proxies[p.proxy.kind] = p.proxy;
+        if (p.proxy) proxies[p.proxy.kind] = { ...p.proxy };
         shellCommand = p.init_command ?? "";
         terminalEncoding = p.terminal_encoding ?? "utf-8";
         groupId = p.group_id ?? null;
@@ -151,7 +159,7 @@
         group_id: groupId || null,
         algorithms,
       };
-      if (id) await invoke("update_profile", { profile });
+      if (id) await invoke("update_profile", { profile, previous });
       else await invoke("create_profile", { profile });
       app.navigate("connections");
     } catch (e: any) { toast.error(`${t("toast.error.save")}: ${errMsg(e)}`); }

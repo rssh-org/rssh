@@ -45,7 +45,7 @@ async fn proxy_bridge_forwards_domains_and_propagates_denial() {
 }
 
 #[test]
-fn profile_add_edit_and_list_preserve_the_proxy_until_explicitly_disabled() {
+fn profile_add_edit_and_list_preserve_routes_until_explicitly_changed() {
     let home = tempfile::tempdir().unwrap();
     let db = Db::open(&home.path().join(".rssh")).unwrap();
     db::credential::insert(
@@ -100,4 +100,27 @@ fn profile_add_edit_and_list_preserve_the_proxy_until_explicitly_disabled() {
     assert!(list().contains("via http other.invalid:8080"));
     edit("none", true);
     assert_eq!(list().trim(), "box (alice@box.invalid:2201)");
+
+    let mut box_profile = db::profile::list(&db).unwrap().remove(0);
+    let mut gateway = box_profile.clone();
+    gateway.id = "gateway".into();
+    gateway.name = "gateway".into();
+    db::profile::insert(&db, &gateway).unwrap();
+    box_profile.bastion_profile_id = Some(gateway.id);
+    db::profile::update(&db, &box_profile).unwrap();
+    let saved = || db::profile::get(&db, &box_profile.id).unwrap();
+    edit("", true);
+    assert_eq!(saved().bastion_profile_id, box_profile.bastion_profile_id);
+    for input in ["y", "y\n", "y\nsocks5", "y\nhttp\nproxy.invalid"] {
+        edit(input, false);
+        assert_eq!(saved().bastion_profile_id, box_profile.bastion_profile_id);
+        assert!(saved().proxy.is_none());
+    }
+    edit("y\ndirect", true);
+    assert!(saved().bastion_profile_id.is_none());
+    assert!(saved().proxy.is_none());
+    db::profile::update(&db, &box_profile).unwrap();
+    edit("y\nsocks5\nproxy.invalid\n", true);
+    assert!(saved().bastion_profile_id.is_none());
+    assert_eq!(saved().proxy.unwrap().port, 1080);
 }

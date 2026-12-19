@@ -18,8 +18,18 @@ pub fn create_profile(state: &AppState, mut profile: ProfileInput) -> Result<(),
     profile::write_input(&state.db, &mut profile, Write::Upsert)
 }
 
-pub fn update_profile(state: &AppState, mut profile: ProfileInput) -> Result<(), AppError> {
-    profile::write_input(&state.db, &mut profile, Write::Update)
+pub fn update_profile(
+    state: &AppState,
+    mut input: ProfileInput,
+    previous: Option<Profile>,
+) -> Result<(), AppError> {
+    let Some(previous) = previous else {
+        return profile::write_input(&state.db, &mut input, Write::Update);
+    };
+    if input.keep_proxy {
+        input.profile.proxy.clone_from(&previous.proxy);
+    }
+    profile::update_if_unchanged(&state.db, &previous, &input.profile)
 }
 
 pub fn delete_profile(state: &AppState, id: String) -> Result<(), AppError> {

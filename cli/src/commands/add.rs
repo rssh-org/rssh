@@ -7,6 +7,7 @@ use rssh_core::models::{
 };
 
 use crate::ctx::CliCtx;
+use crate::helpers::tui::prompt_default_line;
 use crate::helpers::{
     confirm, menu_select, prompt, prompt_default, prompt_optional, read_multiline, read_password,
     upsert_cred_with_secrets,
@@ -74,18 +75,32 @@ pub fn cmd_add_profile(conn: &CliCtx) -> AppResult<()> {
     Ok(())
 }
 
-pub(crate) fn prompt_proxy(current: Option<&SshProxy>) -> AppResult<Option<SshProxy>> {
-    let default = current.map_or("none", |p| p.kind.as_str());
+pub(crate) fn prompt_proxy(profile: Option<&Profile>) -> AppResult<Option<SshProxy>> {
+    let current = profile.and_then(|p| p.proxy.as_ref());
     let invalid = || AppError::config("ssh_proxy_invalid", serde_json::json!({}));
-    let (kind, port) = match prompt_default("Outbound proxy (none/socks5/http)", default).as_str() {
-        "none" => return Ok(None),
+    let choice = if profile.is_some_and(|p| p.bastion_profile_id.is_some()) {
+        prompt("Connection (direct/socks5/http): ")
+    } else {
+        let default = current.map_or("none", |p| p.kind.as_str());
+        prompt_default("Outbound proxy (none/socks5/http)", default)
+    };
+    let (kind, port) = match choice.as_str() {
+        "none" | "direct" => return Ok(None),
         "socks5" => (SshProxyKind::Socks5, 1080),
         "http" => (SshProxyKind::Http, 8080),
         _ => return Err(invalid()),
     };
-    let host = prompt_default("Proxy host", current.map_or("127.0.0.1", |p| &p.host));
+    let Some(host) = prompt_default_line("Proxy host", current.map_or("127.0.0.1", |p| &p.host))
+    else {
+        // Older scripts end before the proxy prompts. Keep an unchanged route.
+        if current.is_some_and(|p| p.kind == kind) {
+            return Ok(current.cloned());
+        }
+        return Err(invalid());
+    };
     let port = current.filter(|p| p.kind == kind).map_or(port, |p| p.port);
-    let port = prompt_default("Proxy port", &port.to_string())
+    let port = prompt_default_line("Proxy port", &port.to_string())
+        .ok_or_else(invalid)?
         .parse()
         .map_err(|_| invalid())?;
     Ok(Some(SshProxy { kind, host, port }))
