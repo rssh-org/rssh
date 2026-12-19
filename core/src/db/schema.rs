@@ -818,9 +818,8 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
     if version < 42 {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS recent_commands (
-                id          INTEGER PRIMARY KEY,
-                fingerprint BLOB NOT NULL UNIQUE,
-                ciphertext  TEXT NOT NULL
+                id      INTEGER PRIMARY KEY,
+                command TEXT NOT NULL UNIQUE
             );",
         )?;
     }
@@ -846,8 +845,10 @@ mod tests {
         conn.execute("INSERT INTO profiles VALUES ('existing', ?1)", [proxy])
             .unwrap();
         migrate(&conn).unwrap();
-        conn.execute_batch(
-            "INSERT INTO recent_commands (fingerprint, ciphertext) VALUES (X'01', 'enc:v1:test');",
+        let command = "echo  原文 ";
+        conn.execute(
+            "INSERT INTO recent_commands (command) VALUES (?1)",
+            [command],
         )
         .unwrap();
         migrate(&conn).unwrap();
@@ -858,20 +859,20 @@ mod tests {
         assert_eq!(saved, proxy);
         let inserted = conn
             .execute(
-                "INSERT INTO recent_commands (fingerprint, ciphertext) VALUES (X'01', 'duplicate')
-                 ON CONFLICT(fingerprint) DO NOTHING",
-                [],
+                "INSERT INTO recent_commands (command) VALUES (?1)
+                 ON CONFLICT(command) DO NOTHING",
+                [command],
             )
             .unwrap();
         assert_eq!(inserted, 0);
-        let ciphertext: String = conn
+        let saved: String = conn
             .query_row(
-                "SELECT ciphertext FROM recent_commands WHERE id = 1",
+                "SELECT command FROM recent_commands WHERE id = 1",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(ciphertext, "enc:v1:test");
+        assert_eq!(saved, command);
     }
 
     #[test]

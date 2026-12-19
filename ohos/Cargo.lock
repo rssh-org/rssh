@@ -5879,7 +5879,6 @@ dependencies = [
  "futures-util",
  "getrandom 0.2.17",
  "glob",
- "hmac 0.12.1",
  "html2md",
  "keyring",
  "libc",

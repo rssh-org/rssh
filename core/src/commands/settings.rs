@@ -66,20 +66,12 @@ pub async fn update_snippet(
 
 pub async fn load_recent_commands(state: &AppState) -> AppResult<Vec<String>> {
     let db = state.db.clone();
-    let store = state.secret_store.clone();
-    run_data_dir_task(state, move |_| recent_command::list(&db, store.as_ref())).await?
+    run_data_dir_task(state, move |_| recent_command::list(&db)).await?
 }
 
 pub async fn record_recent_command(state: &AppState, command: String) -> AppResult<()> {
-    if !recent_command::valid(&command) {
-        return Ok(());
-    }
     let db = state.db.clone();
-    let store = state.secret_store.clone();
-    run_data_dir_task(state, move |_| {
-        recent_command::record(&db, store.as_ref(), &command)
-    })
-    .await?
+    run_data_dir_task(state, move |_| recent_command::record(&db, &command)).await?
 }
 
 pub fn reset_highlights(state: &AppState) -> Result<(), AppError> {
