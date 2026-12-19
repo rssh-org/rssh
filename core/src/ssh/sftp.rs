@@ -99,15 +99,27 @@ fn join_remote(dir: &str, name: &str) -> String {
 
 pub struct SftpHandle {
     sftp: russh_sftp::client::SftpSession,
-    pub(crate) direct_target: Option<(String, u16)>,
-    /// 父 SSH 会话 id；None 表示这条 SFTP 走的是独立 TCP（`SftpHandle::connect`）。
-    /// SSH 关闭时会按这个字段反向找到所有 children 并清理。
-    parent_ssh_id: Option<String>,
+    source: SftpSource,
+}
+
+enum SftpSource {
+    SharedSsh(String),
+    Direct(String, u16),
 }
 
 impl SftpHandle {
     pub fn parent_ssh_id(&self) -> Option<&str> {
-        self.parent_ssh_id.as_deref()
+        match &self.source {
+            SftpSource::SharedSsh(id) => Some(id),
+            SftpSource::Direct(..) => None,
+        }
+    }
+
+    pub(crate) fn direct_target(&self) -> Option<(&str, u16)> {
+        match &self.source {
+            SftpSource::SharedSsh(_) => None,
+            SftpSource::Direct(host, port) => Some((host, *port)),
+        }
     }
 
     /// Open SFTP subsystem on an existing SSH connection.
@@ -138,8 +150,7 @@ impl SftpHandle {
 
         Ok(Self {
             sftp,
-            direct_target: None,
-            parent_ssh_id: Some(parent_ssh_id),
+            source: SftpSource::SharedSsh(parent_ssh_id),
         })
     }
 
@@ -182,8 +193,7 @@ impl SftpHandle {
 
         Ok(Self {
             sftp,
-            direct_target: Some((host, port)),
-            parent_ssh_id: None,
+            source: SftpSource::Direct(host, port),
         })
     }
 
@@ -802,8 +812,7 @@ mod transfer_protocol_tests {
         russh_sftp::server::run(server, Denied(code)).await;
         SftpHandle {
             sftp: russh_sftp::client::SftpSession::new(client).await.unwrap(),
-            direct_target: Some(("files.example".into(), 2222)),
-            parent_ssh_id: None,
+            source: SftpSource::Direct("files.example".into(), 2222),
         }
     }
 

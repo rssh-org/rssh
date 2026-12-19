@@ -257,17 +257,28 @@ fn main() {
         .complete();
 
     let cli = Cli::try_parse().unwrap_or_else(|error| {
-        let mut args = std::env::args_os().skip(1);
-        let json = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
-            Some("mcp") => true,
-            Some("status") => args.any(|arg| arg == "--json"),
-            _ => false,
-        };
-        if json && error.use_stderr() {
-            println!("{}", serde_json::json!({"error": {"code": "invalid_arguments", "message": error.to_string()}}));
-            std::process::exit(1);
+        if !error.use_stderr() {
+            error.exit();
         }
-        error.exit();
+        let mut args = std::env::args_os().skip(1);
+        let message = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+            Some("mcp") => error.to_string(),
+            Some("status") => {
+                // clap includes the rejected value, which may contain credentials.
+                let hint = "Invalid status arguments. See 'rssh status --help'.";
+                if !args.any(|arg| arg == "--json") {
+                    eprintln!("error: {hint}");
+                    std::process::exit(2);
+                }
+                hint.to_owned()
+            }
+            _ => error.exit(),
+        };
+        println!(
+            "{}",
+            serde_json::json!({"error": {"code": "invalid_arguments", "message": message}})
+        );
+        std::process::exit(1);
     });
 
     if let Some(Cmd::Status { selection, json }) = cli.command.as_ref() {

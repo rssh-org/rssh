@@ -164,62 +164,57 @@ async fn discover(
     Ok((live, ignored))
 }
 
-fn candidate(instance: &Instance, target: &Target) -> Value {
-    json!({"instance_id": instance.descriptor.instance_id, "host": instance.descriptor.host, "owner_id": target.owner_id, "label": target.label})
-}
-
 fn select<'a>(
     instances: &'a [Instance],
     selection: &Selection,
+    mcp: bool,
 ) -> Result<(&'a Instance, &'a Target), Failure> {
-    let candidates: Vec<_> = instances
-        .iter()
-        .filter(|instance| {
-            selection
-                .instance
-                .is_none_or(|id| id.to_string() == instance.descriptor.instance_id)
-        })
-        .flat_map(|instance| {
+    let targets = || {
+        instances.iter().flat_map(|instance| {
             instance
                 .targets
                 .iter()
                 .map(move |target| (instance, target))
         })
-        .filter(|(_, target)| {
-            selection
-                .owner
+    };
+    let instance_id = selection.instance.map(|id| id.to_string());
+    let mut matches: Vec<_> = targets()
+        .filter(|(instance, target)| {
+            instance_id
                 .as_ref()
-                .is_none_or(|owner| owner == &target.owner_id)
+                .is_none_or(|id| id == &instance.descriptor.instance_id)
+                && selection
+                    .owner
+                    .as_ref()
+                    .is_none_or(|id| id == &target.owner_id)
         })
         .collect();
-    if candidates.len() == 1 {
-        return Ok(candidates[0]);
+    if let [selected] = matches.as_slice() {
+        return Ok(*selected);
     }
-    let (code, message) = if candidates.is_empty() {
-        (
-            "mcp_target_not_found",
-            format!("No matching live RSSH frontend. {NO_TARGET}"),
-        )
+    let mut error = if matches.is_empty() {
+        matches = targets().collect();
+        let message = if mcp {
+            format!("No matching live RSSH frontend. {NO_TARGET}")
+        } else {
+            "No matching RSSH frontend. Open a desktop window or connect a local headless/JetBrains frontend.".into()
+        };
+        Failure::new("mcp_target_not_found", message)
     } else {
-        ("mcp_target_ambiguous", "Multiple RSSH frontends match. Select --instance and --owner using the candidates below.".to_owned())
+        Failure::new("mcp_target_ambiguous", "Multiple RSSH frontends match. Select --instance and --owner using the candidates below.")
     };
-    let mut error = Failure::new(code, message);
-    error.candidates = if candidates.is_empty() {
-        instances
-            .iter()
-            .flat_map(|instance| {
-                instance
-                    .targets
-                    .iter()
-                    .map(move |target| candidate(instance, target))
-            })
-            .collect()
-    } else {
-        candidates
-            .iter()
-            .map(|(instance, target)| candidate(instance, target))
-            .collect()
-    };
+    for (instance, target) in matches {
+        let mut candidate = json!({
+            "instance_id": instance.descriptor.instance_id,
+            "host": instance.descriptor.host,
+            "owner_id": target.owner_id,
+        });
+        // Only MCP exposes window titles, which can contain terminal text.
+        if mcp {
+            candidate["label"] = json!(target.label);
+        }
+        error.candidates.push(candidate);
+    }
     Err(error)
 }
 
@@ -256,7 +251,7 @@ async fn execute(action: &McpCmd, instances: &[Instance]) -> Result<Value, Failu
     let selection = match action {
         McpCmd::Start(selection) | McpCmd::Status(selection) | McpCmd::Stop(selection) => selection,
     };
-    let (instance, target) = select(instances, selection)?;
+    let (instance, target) = select(instances, selection, true)?;
     let owner_id = target.owner_id.clone();
     let command = match action {
         McpCmd::Start(_) => ControlRequest::Start { owner_id },
@@ -305,39 +300,33 @@ pub fn run(action: &McpCmd) -> (Value, bool) {
 
 async fn session_status(selection: &Selection, instances: &[Instance]) -> Result<Value, Failure> {
     use rssh_core::commands::status::SessionStatus;
-    let (instance, target) = select(instances, selection).map_err(|mut error| {
-        if error.code == "mcp_target_not_found" {
-            error.message = "No matching RSSH frontend. Open a desktop window or connect a local headless/JetBrains frontend.".into();
-        }
-        // Window titles can contain terminal text. Only show selection IDs.
-        for candidate in &mut error.candidates {
-            if let Some(fields) = candidate.as_object_mut() {
-                fields.remove("label");
-            }
-        }
-        error
-    })?;
+    let (instance, target) = select(instances, selection, false)?;
     let command = ControlRequest::SessionStatus {
         owner_id: target.owner_id.clone(),
     };
-    let value = request(&instance.descriptor, &command)
-        .await
-        .map_err(|mut error| {
-            error.message = match error.code.as_str() {
-                "invalid_request" => "Update the selected RSSH host to support session status.",
-                "mcp_owner_unavailable" => "The selected RSSH frontend closed.",
-                "session_status_too_large" => "Session status exceeds the local IPC limit.",
-                _ => "Failed to read RSSH session status.",
-            }
-            .into();
-            error
-        })?;
     let invalid = || {
         Failure::new(
             "mcp_control_response",
             "Invalid RSSH session status response",
         )
     };
+    let value = request(&instance.descriptor, &command)
+        .await
+        .map_err(|error| {
+            let message = match error.code.as_str() {
+                "invalid_request" => "Update the selected RSSH host to support session status.",
+                "mcp_owner_unavailable" => "The selected RSSH frontend closed.",
+                "session_status_too_large" => "Session status exceeds the local IPC limit.",
+                "mcp_control_stopped" | "mcp_control_unreachable" => {
+                    "Cannot reach the selected RSSH host."
+                }
+                "session_registry_inconsistent" | "lock_poisoned" => {
+                    "Failed to read RSSH session status."
+                }
+                _ => return invalid(),
+            };
+            Failure::new(error.code, message)
+        })?;
     if value["instance_id"] != instance.descriptor.instance_id
         || value["owner_id"] != target.owner_id
     {
@@ -460,29 +449,30 @@ mod tests {
     #[test]
     fn selection_requires_one_matching_existing_owner() {
         let mut one = instance();
-        assert!(select(std::slice::from_ref(&one), &Selection::default()).is_ok());
+        assert!(select(std::slice::from_ref(&one), &Selection::default(), true).is_ok());
         one.targets.push(Target {
             owner_id: "window:other".into(),
             label: "Other".into(),
         });
-        let error = select(std::slice::from_ref(&one), &Selection::default())
+        let error = select(std::slice::from_ref(&one), &Selection::default(), true)
             .err()
             .unwrap();
         assert_eq!(error.code, "mcp_target_ambiguous");
         assert_eq!(error.candidates.len(), 2);
+        assert_eq!(error.candidates[1]["label"], "Other");
         let selected = Selection {
             instance: Some(uuid::Uuid::parse_str(&one.descriptor.instance_id).unwrap()),
             owner: Some("window:other".into()),
         };
         assert_eq!(
-            select(std::slice::from_ref(&one), &selected)
+            select(std::slice::from_ref(&one), &selected, true)
                 .unwrap()
                 .1
                 .owner_id,
             "window:other"
         );
         assert_eq!(
-            select(&[], &Selection::default()).err().unwrap().code,
+            select(&[], &Selection::default(), true).err().unwrap().code,
             "mcp_target_not_found"
         );
     }
@@ -566,7 +556,8 @@ mod tests {
             "instance_id":instance.descriptor.instance_id, "owner_id":owner_id,
             "connection":connection(&instance),
             "ssh":[{"session_id":"a", "phase":"ready", "host":"example", "port":22,
-                    "profile_id":"p", "connected":true, "host_key":"private", "output":"private"}],
+                    "profile_id":"p", "connected":true, "host_key":"private", "output":"private"},
+                   {"session_id":"c", "phase":"ready", "host":"instance.ssm","port":null}],
             "sftp":[{"sftp_id":"b","phase":"ready","parent_ssh_id":"a","password":"private"}],
             "forwards":[{"active_id":"f", "phase":"ready","forward_id":"test","connected":true,
                 "rules":[{"index":0,"type":"remote","target_port":8080,"target_host":"localhost",
@@ -580,8 +571,12 @@ mod tests {
             exchanges.push((query.clone(), wrong));
         }
         exchanges.push((
-            query,
+            query.clone(),
             json!({"error":{"code":"invalid_request","message":"private"}}),
+        ));
+        exchanges.push((
+            query,
+            json!({"error":{"code":"Bearer private","message":"private"}}),
         ));
         let server = serve(&instance, exchanges).await;
         let instances = &[instance];
@@ -591,6 +586,7 @@ mod tests {
         assert!(!result.to_string().contains("private"));
         assert!(!result.to_string().contains("Bearer"));
         let text = crate::commands::status::render(&result);
+        assert!(text.contains("instance.ssm\n"));
         for part in [
             "example:22",
             "parent=a",
@@ -610,6 +606,9 @@ mod tests {
         let error = session_status(&selected, instances).await.unwrap_err();
         assert_eq!(error.code, "invalid_request");
         assert!(!error.message.contains("private"));
+        let error = session_status(&selected, instances).await.unwrap_err();
+        assert_eq!(error.code, "mcp_control_response");
+        assert!(!error.json().to_string().contains("private"));
         server.await.unwrap();
     }
 
@@ -681,7 +680,7 @@ mod tests {
             .unwrap();
         assert_eq!(live.len(), 1);
         assert_eq!(warnings.len(), 1);
-        let (_, target) = select(&live, &Selection::default()).unwrap();
+        let (_, target) = select(&live, &Selection::default(), true).unwrap();
         assert_eq!(target.owner_id, "window:main");
         server.await.unwrap();
     }

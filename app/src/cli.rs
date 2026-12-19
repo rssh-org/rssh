@@ -171,7 +171,8 @@ mod tests {
     fn version_comparison_handles_old_equal_and_newer_cli() {
         assert!(version_is_older("0.9.9", CLI_VERSION));
         assert!(!version_is_older(CLI_VERSION, CLI_VERSION));
-        assert!(!version_is_older("1.1.0", CLI_VERSION));
+        assert!(version_is_older("1.1.0", CLI_VERSION));
+        assert!(!version_is_older("1.3.0", "1.2.0"));
         assert!(version_is_older("1.0.0", CLI_VERSION));
         assert!(!version_is_older("1.0", "1.0.0"));
     }

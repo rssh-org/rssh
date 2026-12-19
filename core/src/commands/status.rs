@@ -111,22 +111,25 @@ pub fn session_status(state: &AppState, owner: &SessionOwner) -> AppResult<Sessi
                 result.ssh.push(SshStatus {
                     session_id: id.clone(),
                     phase,
-                    profile_id: handle.map(|h| h.profile_id().to_owned()),
+                    // SSM uses a synthetic conversation key containing the credential ID.
+                    profile_id: handle
+                        .filter(|h| h.tunnel_cleanup.is_none())
+                        .map(|h| h.profile_id().to_owned()),
                     host: handle.map(|h| h.identity().host.clone()),
-                    port: handle.map(|h| h.identity().port),
+                    port: handle.and_then(|h| h.target_port),
                     connected: handle.map(|h| !h.output.is_closed()),
                 });
             }
             SessionKind::Sftp => {
                 let sessions = locked(&state.sftp_sessions)?;
                 let handle = ready_handle(id, phase, sessions.get(id))?;
-                let target = handle.and_then(|h| h.direct_target.as_ref());
+                let target = handle.and_then(|h| h.direct_target());
                 result.sftp.push(SftpStatus {
                     sftp_id: id.clone(),
                     phase,
                     parent_ssh_id: record.parent.clone(),
-                    host: target.map(|(host, _)| host.clone()),
-                    port: target.map(|(_, port)| *port),
+                    host: target.map(|(host, _)| host.to_owned()),
+                    port: target.map(|(_, port)| port),
                 });
             }
             SessionKind::Forward => {

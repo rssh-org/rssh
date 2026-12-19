@@ -29,10 +29,13 @@ fn connection(value: &Value) -> &'static str {
 }
 
 fn address(host: &Value, port: &Value) -> String {
-    if host.is_null() || port.is_null() {
+    if host.is_null() {
         return String::new();
     }
     let host = text(host);
+    if port.is_null() {
+        return format!(" {host}");
+    }
     if host.contains(':') {
         format!(" [{host}]:{port}")
     } else {
