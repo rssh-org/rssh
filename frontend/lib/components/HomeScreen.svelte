@@ -1065,7 +1065,7 @@
 
   .card-btn {
     display: flex; align-items: flex-start; gap: calc(12px * var(--density));
-    padding: calc(14px * var(--density)); text-align: left; width: 100%;
+    padding: calc(14px * var(--density)); text-align: left; width: 100%; height: 100%;
     border: none; cursor: pointer; font-family: inherit;
     transition: box-shadow 0.2s;
   }
@@ -1086,15 +1086,21 @@
   .card-icon.k8s { background: color-mix(in srgb, var(--purple) 15%, transparent); color: var(--purple); }
 
   .card-body { flex: 1; min-width: 0; }
-  .card-name { font-weight: 600; font-size: 14px; color: var(--text); margin-bottom: 2px; overflow: hidden; white-space: nowrap; }
-  .card-sub { font-size: 12px; color: var(--text-sub); font-family: var(--term-font); overflow: hidden; white-space: nowrap; }
-  .card-name, .card-sub { text-overflow: ellipsis; }
+  .card-name {
+    font-weight: 600; font-size: 14px; color: var(--text); margin-bottom: 2px;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+    overflow: hidden; overflow-wrap: anywhere;
+  }
+  .card-sub { font-size: 12px; color: var(--text-sub); font-family: var(--term-font); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 
   .empty-state { text-align: center; padding: 60px 24px; color: var(--text-dim); }
   .empty-state p { margin-bottom: 12px; }
   .empty-state .cta { font-size: 13px; }
   .empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 
+  @container (min-width: 1000px) {
+    .grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  }
   @container (max-width: 665px) {
     .source-picker .source-trigger { font-size: 15px; }
     .summary span { border: 0; padding-left: 0; }
