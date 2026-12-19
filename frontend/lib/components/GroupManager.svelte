@@ -237,18 +237,13 @@
   [role="alert"] { color: var(--error); overflow-wrap: anywhere; white-space: pre-wrap; }
   .pattern { font-family: var(--term-font); overflow-wrap: anywhere; white-space: pre-wrap; }
   .group-settings { margin: 0 -14px; }
-  .setting-row { display: flex; align-items: center; gap: 12px; padding: 14px; }
-  .setting-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-  .setting-title { font-size: 13px; font-weight: 600; color: var(--text); text-transform: uppercase; letter-spacing: 0.04em; }
-  .setting-title.on { color: var(--accent); }
-  .setting-desc { font-size: 11px; color: var(--text-dim); line-height: 1.5; }
+  .setting-row { padding: 14px; }
   .background-row {
     position: relative;
     overflow: hidden;
     isolation: isolate;
   }
   .background-row .setting-body, .background-row .switch { position: relative; z-index: 1; }
-  .switch input:focus-visible + .slider { outline: 2px solid var(--accent); outline-offset: 3px; }
   .card-divider { height: 1px; background: var(--divider); }
   .toolbar { display: flex; justify-content: flex-end; margin-bottom: 16px; }
   .item-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }

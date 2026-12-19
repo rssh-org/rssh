@@ -25,16 +25,25 @@
     --shadow-menu:  var(--shadow-float);
 }
 
-/* Accent button keeps its glow. */
-[data-shape="neumorphism"] .btn-accent {
-    box-shadow:
-        3px 3px 8px color-mix(in srgb, var(--accent) 30%, transparent),
-        -2px -2px 6px var(--shadow-light);
+/* Scale the dual shadows down to fit the small Appearance sample. */
+[data-preview-shape="neumorphism"] {
+    --elevation-mid: 3px 3px 6px var(--shadow-dark), -3px -3px 6px var(--shadow-light);
+    --shadow-accent:
+        2px 2px 5px color-mix(in srgb, var(--accent) 30%, transparent),
+        -1px -1px 4px var(--shadow-light);
 }
-[data-shape="neumorphism"] .btn-accent:hover {
-    box-shadow:
-        4px 4px 12px color-mix(in srgb, var(--accent) 40%, transparent),
-        -3px -3px 8px var(--shadow-light);
+
+/* Match the shadow layers so the raised button can animate into the inset field. */
+:root[data-shape="neumorphism"] .home-search .search-input {
+    border: none;
+    background: var(--bg);
+    box-shadow: 1.5px 1.5px 3px var(--shadow-dark),
+      -1.5px -1.5px 3px color-mix(in srgb, var(--shadow-light) 25%, transparent),
+      inset 0 0 0 var(--shadow-dark), inset 0 0 0 var(--shadow-light);
+}
+:root[data-shape="neumorphism"] .home-search.expanded .search-input {
+    box-shadow: 0 0 0 var(--shadow-dark), 0 0 0 color-mix(in srgb, var(--shadow-light) 25%, transparent),
+      inset 1.5px 1.5px 3px var(--shadow-dark), inset -1.5px -1.5px 3px var(--shadow-light);
 }
 
 /* 选中 tab：陷入感（pressed inset）。idle/hover 由组件 scoped CSS 接管，不动。
@@ -55,11 +64,7 @@
     background: var(--surface);
     border-radius: 12px;
     overflow: hidden;
-    box-shadow:
-        -6px -3px 6px var(--shadow-light),
-        6px 3px 9px var(--shadow-dark),
-        3px 2px 3px var(--shadow-dark) inset,
-        -3px -2px 3px var(--shadow-light) inset;
+    box-shadow: var(--elevation-low), var(--elevation-pressed);
 }
 :root[data-shape="neumorphism"] .switch .slider::before {
     /* 重写圆球 thumb → 200% 宽 indicator */
@@ -69,9 +74,7 @@
     top: 0;
     background: var(--surface);
     border-radius: 12px;
-    box-shadow:
-        -6px -3px 6px var(--shadow-light),
-        6px 3px 9px var(--shadow-dark);
+    box-shadow: var(--elevation-low);
     transform: translate3d(-75%, 0, 0);
     transition: transform 0.4s cubic-bezier(0.85, 0.05, 0.18, 1.35),
                 background 0.4s;
@@ -85,17 +88,16 @@
     background: color-mix(in srgb, var(--accent) 22%, var(--surface));
 }
 
-/* Checkbox / radio —— 复刻 ShellSettings 的 uiverse neu radio 视觉到全局：
+/* Checkbox / radio
    三层阴影（外圈 raised + 内圈 reversed well + 凸起盖板 ::after），
-   :checked 时盖板缩小+下移+淡出露出底下的"井"。
-   覆盖 global.css 默认的"实色 accent 块 + 白勾"。 */
+   :checked 时盖板缩小+下移+淡出露出底下的"井"。 */
 :root[data-shape="neumorphism"] input[type="checkbox"],
 :root[data-shape="neumorphism"] input[type="radio"] {
     background: var(--surface);
     box-shadow:
         -5px -3px 5px 0px var(--shadow-light),
         5px 3px 8px 0px var(--shadow-dark);
-    border-color: transparent;
+    transition: all 0.15s;
     overflow: hidden;
 }
 :root[data-shape="neumorphism"] input[type="checkbox"]::before,
@@ -109,9 +111,6 @@
     height: 80%;
     width: 80%;
     border-radius: inherit;
-    /* 清掉 global.css 默认 ::after 的 checkmark / dot 样式 */
-    border: none;
-    transform: none;
 }
 :root[data-shape="neumorphism"] input[type="checkbox"]::before,
 :root[data-shape="neumorphism"] input[type="radio"]::before {
@@ -131,9 +130,6 @@
 :root[data-shape="neumorphism"] input[type="checkbox"]:checked,
 :root[data-shape="neumorphism"] input[type="radio"]:checked {
     background: var(--accent);
-    box-shadow:
-        -5px -3px 5px 0px var(--shadow-light),
-        5px 3px 8px 0px var(--shadow-dark);
     border-color: transparent;
 }
 :root[data-shape="neumorphism"] input[type="checkbox"]:checked::after,
@@ -142,41 +138,8 @@
     opacity: 0;
 }
 
-/* Custom radio indicator (.shell-radio-indicator) —— neu variant: three
-   circular shadow layers (outer raised + inner reversed well + raised lid
-   ::after); :checked shrinks+sinks+fades the lid to reveal the well.
-   Checked state hooks the sibling label so any hidden radio + label pair
-   picks it up. */
-:root[data-shape="neumorphism"] .shell-radio-indicator {
-    box-shadow:
-        -5px -3px 5px 0px var(--shadow-light),
-        5px 3px 8px 0px var(--shadow-dark);
+/* The larger picker radio reveals the recessed surface under its lid. */
+:root[data-shape="neumorphism"] .radio-option input[type="radio"] {
+    border: none;
+    background: transparent;
 }
-:root[data-shape="neumorphism"] .shell-radio-indicator::before,
-:root[data-shape="neumorphism"] .shell-radio-indicator::after {
-    content: "";
-    position: absolute;
-    top: 10%;
-    left: 10%;
-    height: 80%;
-    width: 80%;
-    border-radius: 50%;
-}
-:root[data-shape="neumorphism"] .shell-radio-indicator::before {
-    box-shadow:
-        -3px -1.5px 3px 0px var(--shadow-dark),
-        3px 1.5px 5px 0px var(--shadow-light);
-}
-:root[data-shape="neumorphism"] .shell-radio-indicator::after {
-    background-color: var(--surface);
-    box-shadow:
-        -3px -1.5px 3px 0px var(--shadow-light),
-        3px 1.5px 5px 0px var(--shadow-dark);
-    transform: scale3d(1, 1, 1);
-    transition: opacity 0.25s ease-in-out, transform 0.25s ease-in-out;
-}
-:root[data-shape="neumorphism"] input[type="radio"]:checked ~ label .shell-radio-indicator::after {
-    transform: scale3d(0.975, 0.975, 1) translate3d(0, 10%, 0);
-    opacity: 0;
-}
-

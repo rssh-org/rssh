@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
+  import SettingSwitch from "./SettingSwitch.svelte";
   import * as app from "../stores/app.svelte.ts";
   import { errMsg, t } from "../i18n/index.svelte.ts";
   import { toast } from "../stores/toast.svelte.ts";
@@ -215,55 +216,44 @@
        跟 .danger-card 同款"主开关 + 分隔 + 子内容"结构。色带渲染被侧栏开关罩着，
        关掉侧栏就没有块也没有染色，所以子项天然嵌在开启分支里。 -->
   <div class="card surface-raised cmd-block-card">
-    <div class="cmd-block-head">
-      <div class="cmd-block-head-body">
-        <div class="cmd-block-title"
-             class:on={commandBlockBar} class:off={!commandBlockBar}>
-          {t("settings.shell.command_block_bar")}
-        </div>
-        <div class="cmd-block-desc">{t("settings.shell.command_block_bar_desc")}</div>
-      </div>
-      <label class="switch">
-        <input type="checkbox" bind:checked={commandBlockBar} onchange={saveCommandBlockBar} />
-        <span class="slider"></span>
-      </label>
-    </div>
+    <SettingSwitch id="command-block-bar"
+      title={t("settings.shell.command_block_bar")}
+      description={t("settings.shell.command_block_bar_desc")}
+      bind:checked={commandBlockBar} onchange={saveCommandBlockBar} />
 
     {#if commandBlockBar}
-      <div class="card-divider"></div>
+      <div class="setting-divider"></div>
       <fieldset class="split-mode-group" aria-describedby="command-block-split-desc command-block-split-note">
-        <legend class="cmd-block-title">{t("settings.shell.command_block_split")}</legend>
-        <div id="command-block-split-desc" class="cmd-block-desc">
+        <legend class="setting-title">{t("settings.shell.command_block_split")}</legend>
+        <div id="command-block-split-desc" class="setting-desc">
           {t("settings.shell.command_block_split_desc")}
         </div>
-        <div id="command-block-split-note" class="cmd-block-desc">
+        <div id="command-block-split-note" class="setting-desc">
           {t("settings.shell.command_block_split_new_sessions")}
         </div>
         <div class="split-mode-options">
           <button
             type="button"
-            class="split-mode-option"
-            class:active={splitMode === "enter"}
+            class="choice-card"
             aria-pressed={splitMode === "enter"}
             disabled={!splitModeReady || splitModeSaving}
             onclick={() => selectSplitMode("enter")}
           >
-            <span>
-              <strong>{t("settings.shell.command_block_split_enter")}</strong>
-              <small>{t("settings.shell.command_block_split_enter_desc")}</small>
+            <span class="choice-copy">
+              <strong class="choice-title">{t("settings.shell.command_block_split_enter")}</strong>
+              <small class="choice-sub">{t("settings.shell.command_block_split_enter_desc")}</small>
             </span>
           </button>
           <button
             type="button"
-            class="split-mode-option"
-            class:active={splitMode === "prompt"}
+            class="choice-card"
             aria-pressed={splitMode === "prompt"}
             disabled={!splitModeReady || splitModeSaving}
             onclick={() => selectSplitMode("prompt")}
           >
-            <span>
-              <strong>{t("settings.shell.command_block_split_prompt")}</strong>
-              <small>{t("settings.shell.command_block_split_prompt_desc")}</small>
+            <span class="choice-copy">
+              <strong class="choice-title">{t("settings.shell.command_block_split_prompt")}</strong>
+              <small class="choice-sub">{t("settings.shell.command_block_split_prompt_desc")}</small>
             </span>
           </button>
         </div>
@@ -272,20 +262,20 @@
         {/if}
       </fieldset>
 
-      <div class="card-divider"></div>
-      <div class="cmd-block-head">
-        <div class="cmd-block-head-body">
-          <label class="cmd-block-title" for="command-block-max-lines">
+      <div class="setting-divider"></div>
+      <div class="setting-row">
+        <div class="setting-body">
+          <label class="setting-title" for="command-block-max-lines">
             {t("settings.shell.command_block_max_lines")}
           </label>
-          <div id="command-block-max-lines-desc" class="cmd-block-desc">
+          <div id="command-block-max-lines-desc" class="setting-desc">
             {t("settings.shell.command_block_max_lines_desc", {
               min: COMMAND_BLOCK_MAX_LINES_MIN,
               max: COMMAND_BLOCK_MAX_LINES_MAX,
               scrollback: TERMINAL_SCROLLBACK_LINES,
             })}
           </div>
-          <div class="cmd-block-desc">{t("settings.shell.command_block_max_lines_new_sessions")}</div>
+          <div class="setting-desc">{t("settings.shell.command_block_max_lines_new_sessions")}</div>
           {#if maxLinesNote}
             <div class="inline-error" role="alert">{maxLinesNote}</div>
           {/if}
@@ -306,21 +296,13 @@
         />
       </div>
 
-      <div class="card-divider"></div>
-      <div class="cmd-block-head">
-        <div class="cmd-block-head-body">
-          <div class="cmd-block-title" class:on={autoColorBlocks} class:off={!autoColorBlocks}>
-            {t("settings.shell.command_block_auto_color")}
-          </div>
-          <div class="cmd-block-desc">{t("settings.shell.command_block_auto_color_desc")}</div>
-        </div>
-        <label class="switch">
-          <input type="checkbox" bind:checked={autoColorBlocks} onchange={saveAutoColorBlocks} />
-          <span class="slider"></span>
-        </label>
-      </div>
+      <div class="setting-divider"></div>
+      <SettingSwitch id="command-block-auto-color"
+        title={t("settings.shell.command_block_auto_color")}
+        description={t("settings.shell.command_block_auto_color_desc")}
+        bind:checked={autoColorBlocks} onchange={saveAutoColorBlocks} />
 
-      <div class="card-divider"></div>
+      <div class="setting-divider"></div>
       <div class="tips-group">
         <div class="tips-title">{t("settings.shell.command_block_tips_title")}</div>
         <ul class="tips-list">
@@ -336,30 +318,13 @@
 
   <div class="section-label">{t("settings.shell.command_block_copy_redaction")}</div>
   <div class="card surface-raised cmd-block-card">
-    <div class="cmd-block-head">
-      <div class="cmd-block-head-body">
-        <div id="prompt-redact-title" class="cmd-block-title" class:on={promptEnabled}>
-          {t("settings.shell.command_block_prompt_redact")}
-        </div>
-        <div id="prompt-redact-desc" class="cmd-block-desc">
-          {t("settings.shell.command_block_prompt_redact_desc")}
-        </div>
-      </div>
-      <label class="switch">
-        <input
-          type="checkbox"
-          bind:checked={promptEnabled}
-          disabled={!redactionReady || savingPrompt}
-          onchange={savePromptEnabled}
-          aria-labelledby="prompt-redact-title"
-          aria-describedby="prompt-redact-desc"
-        />
-        <span class="slider"></span>
-      </label>
-    </div>
+    <SettingSwitch id="prompt-redact"
+      title={t("settings.shell.command_block_prompt_redact")}
+      description={t("settings.shell.command_block_prompt_redact_desc")}
+      bind:checked={promptEnabled} onchange={savePromptEnabled} disabled={!redactionReady || savingPrompt} />
 
     {#if promptEnabled}
-      <div class="card-divider"></div>
+      <div class="setting-divider"></div>
       <div class="prompt-replacement-row">
         <div class="row prompt-replacement-field">
           <label for="prompt-replacement">
@@ -483,103 +448,24 @@
     gap: 14px;
   }
 
-  /* 主开关行（title/desc + switch）。 */
-  .cmd-block-head {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
-  .cmd-block-head-body {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .cmd-block-title {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
-  .cmd-block-title.on { color: var(--accent); }
-  .cmd-block-desc {
-    font-size: 11px;
-    color: var(--text-dim);
-    line-height: 1.5;
-  }
-
   .split-mode-group {
     min-width: 0;
     margin: 0;
     padding: 0;
     border: 0;
   }
-  .split-mode-group > .cmd-block-desc { margin-top: 4px; }
+  .split-mode-group > .setting-desc { margin-top: 4px; }
   .split-mode-options {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
     margin: 10px 0 8px;
   }
-  .split-mode-option {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-    padding: 10px;
-    border: 1px solid var(--divider);
-    border-radius: var(--radius-sm);
-    background: var(--bg);
-    color: var(--text);
-    font-family: inherit;
-    text-align: left;
-    text-transform: none;
-    cursor: pointer;
-    transition: border-color 0.15s, background 0.15s, color 0.15s;
-  }
-  .split-mode-option:hover:not(:disabled) { background: var(--surface); }
-  .split-mode-option.active {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, var(--bg));
-    color: var(--accent);
-  }
-  .split-mode-option:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .split-mode-option:disabled { cursor: default; opacity: 0.45; }
-  .split-mode-option.active:disabled { opacity: 1; }
-  .split-mode-option span {
-    display: flex;
-    min-width: 0;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .split-mode-option strong {
-    overflow: hidden;
-    color: inherit;
-    font-size: 13px;
-    font-weight: 650;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .split-mode-option small {
-    overflow: hidden;
-    color: var(--text-sub);
-    font-size: 11px;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
   .inline-error { margin-top: 8px; color: var(--error); font-size: 11px; line-height: 1.5; }
   .max-lines-input {
     width: 88px;
     flex: 0 0 auto;
     font-variant-numeric: tabular-nums;
-  }
-
-  /* 卡片内分隔线：负边距贯穿到卡片左右边缘。 */
-  .card-divider {
-    height: 1px;
-    background: var(--divider);
-    margin: 2px -18px;
   }
 
   /* Tips 列表 —— 嵌在卡片内，不再有自己的 bg/border。 */

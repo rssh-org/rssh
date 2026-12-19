@@ -215,8 +215,7 @@
     {#each protocolCards as card (card.protocol)}
       <button
         type="button"
-        class="protocol-card"
-        class:active={formProtocol === card.protocol}
+        class="protocol-card choice-card"
         class:p-ds={card.protocol === "deepseek-thinking"}
         class:p-oai={card.protocol === "openai-completions" || card.protocol === "openai-responses"}
         class:p-ant={card.protocol === "anthropic-messages"}
@@ -224,10 +223,10 @@
         onclick={() => selectProtocol(card.protocol)}
         disabled={saving || codex.busy()}
       >
-        <span class="protocol-icon"><AppIcon name="ai" size={17} /></span>
-        <span class="protocol-text">
-          <span class="protocol-title">{card.label}</span>
-          <span class="protocol-sub">{t(card.subKey)}</span>
+        <span class="choice-icon"><AppIcon name="ai" size={17} /></span>
+        <span class="choice-copy">
+          <span class="protocol-title choice-title">{card.label}</span>
+          <span class="choice-sub">{t(card.subKey)}</span>
         </span>
       </button>
     {/each}
@@ -342,84 +341,15 @@
     flex-wrap: wrap;
     gap: 10px;
   }
-  .protocol-card {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex: 0 0 auto;
-    width: max-content;
-    max-width: 100%;
-    padding: 10px;
-    border: 1px solid var(--divider);
-    border-radius: var(--radius-sm);
-    background: var(--bg);
-    color: var(--text);
-    font-family: inherit;
-    text-align: left;
-    cursor: pointer;
-    transition: border-color 0.15s, background 0.15s, color 0.15s;
-  }
-  .protocol-card:hover:not(.active) {
-    background: var(--surface);
-  }
-  .protocol-card.active {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, var(--bg));
-    color: var(--accent);
-  }
-  .protocol-card.p-ds.active {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, var(--bg));
-    color: var(--accent);
-  }
-  .protocol-card.p-oai.active {
-    border-color: var(--success);
-    background: color-mix(in srgb, var(--success) 12%, var(--bg));
-    color: var(--success);
-  }
-  .protocol-card.p-ant.active {
-    border-color: var(--purple);
-    background: color-mix(in srgb, var(--purple) 12%, var(--bg));
-    color: var(--purple);
-  }
-  .protocol-icon {
-    width: 28px;
-    height: 28px;
-    border-radius: 6px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
+  .protocol-card.p-oai { --choice-color: var(--success); }
+  .protocol-card.p-ant { --choice-color: var(--purple); }
+  .protocol-card .choice-icon {
     color: var(--text-sub);
     background: var(--surface);
   }
-  .protocol-card.p-ds .protocol-icon {
-    color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
-  }
-  .protocol-card.p-oai .protocol-icon {
-    color: var(--success);
-    background: color-mix(in srgb, var(--success) 12%, transparent);
-  }
-  .protocol-card.p-ant .protocol-icon {
-    color: var(--purple);
-    background: color-mix(in srgb, var(--purple) 12%, transparent);
-  }
-  .protocol-text {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .protocol-title {
-    font-size: 13px;
-    font-weight: 650;
-    white-space: nowrap;
-  }
-  .protocol-sub {
-    font-size: 11px;
-    color: var(--text-sub);
-    white-space: nowrap;
+  .protocol-card:is(.p-ds, .p-oai, .p-ant) .choice-icon {
+    color: var(--choice-color);
+    background: color-mix(in srgb, currentColor 12%, transparent);
   }
   .field {
     display: flex;

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
+  import SettingSwitch from "./SettingSwitch.svelte";
   import * as app from "../stores/app.svelte.ts";
   import * as startup from "../stores/startup.svelte.ts";
   import type { StartupAction } from "../stores/startup.svelte.ts";
@@ -214,12 +215,11 @@
         {#each shells as sh, i}
           {@const id = `shell-r-${i}`}
           {@const basename = (sh.split("/").pop() || sh).toUpperCase()}
-          <div class="radio-wrapper">
+          <div class="radio-option">
             <input type="radio" id={id} name="local-shell" class="radio-state"
                    value={sh} checked={!customMode && (selectedShell === sh || (!selectedShell && shells[0] === sh))}
                    onchange={() => pickShell(sh)} />
             <label for={id} class="radio-label">
-              <span class="shell-radio-indicator" aria-hidden="true"></span>
               <span class="info">
                 <span class="name">{basename}</span>
                 <span class="path">({sh})</span>
@@ -227,12 +227,11 @@
             </label>
           </div>
         {/each}
-        <div class="radio-wrapper">
+        <div class="radio-option">
           <input type="radio" id="shell-r-custom" name="local-shell" class="radio-state"
                  checked={customMode}
                  onchange={pickCustom} />
           <label for="shell-r-custom" class="radio-label">
-            <span class="shell-radio-indicator" aria-hidden="true"></span>
             <span class="info">
               <span class="name">{t("settings.shell.custom")}</span>
               <input class="custom-input" type="text"
@@ -244,13 +243,13 @@
           </label>
         </div>
       </div>
-      <div class="card-divider"></div>
+      <div class="setting-divider"></div>
     {/if}
-    <div class="cmd-block-head action-row">
-      <div class="cmd-block-head-body">
-        <label for="startup-action" class="cmd-block-title">{t("settings.shell.startup_action")}</label>
+    <div class="setting-row action-row">
+      <div class="setting-body">
+        <label for="startup-action" class="setting-title">{t("settings.shell.startup_action")}</label>
         {#if startupAction === "restore"}
-          <div class="cmd-block-desc">{t("settings.shell.startup_restore_desc")}</div>
+          <div class="setting-desc">{t("settings.shell.startup_restore_desc")}</div>
         {/if}
       </div>
       <div class="action-select">
@@ -264,22 +263,22 @@
 
   <div class="section-label">{t("settings.shell.connection_settings")}</div>
   <div class="card surface-raised connection-card">
-    <div class="cmd-block-head">
-      <div class="cmd-block-head-body">
-        <label for="connect-timeout" class="cmd-block-title">{t("settings.shell.timeout_label")}</label>
-        <div id="connect-timeout-hint" class="cmd-block-desc">{t("settings.shell.timeout_hint")}</div>
+    <div class="setting-row">
+      <div class="setting-body">
+        <label for="connect-timeout" class="setting-title">{t("settings.shell.timeout_label")}</label>
+        <div id="connect-timeout-hint" class="setting-desc">{t("settings.shell.timeout_hint")}</div>
       </div>
       <input id="connect-timeout" type="number" bind:value={connectTimeout} min="1" max="300"
         aria-describedby="connect-timeout-hint" onblur={saveTimeout}
         onkeydown={(e) => { if (e.key === "Enter") saveTimeout(); }} />
     </div>
 
-    <div class="card-divider"></div>
+    <div class="setting-divider"></div>
 
-    <div class="cmd-block-head">
-      <div class="cmd-block-head-body">
-        <label for="sftp-concurrent" class="cmd-block-title">{t("settings.shell.sftp_concurrent_label")}</label>
-        <div id="sftp-concurrent-hint" class="cmd-block-desc">{t("settings.shell.sftp_concurrent_hint", {
+    <div class="setting-row">
+      <div class="setting-body">
+        <label for="sftp-concurrent" class="setting-title">{t("settings.shell.sftp_concurrent_label")}</label>
+        <div id="sftp-concurrent-hint" class="setting-desc">{t("settings.shell.sftp_concurrent_hint", {
           min: sftpBounds.min, max: sftpBounds.max, def: sftpBounds.def,
         })}</div>
       </div>
@@ -289,55 +288,36 @@
         onkeydown={(e) => { if (e.key === "Enter") saveSftpMaxConcurrent(); }} />
     </div>
 
-    <div class="card-divider"></div>
+    <div class="setting-divider"></div>
 
-    <div class="cmd-block-head">
-      <div class="cmd-block-head-body">
-        <label for="ssh-connection-log" class="cmd-block-title" class:on={verboseLog} class:off={!verboseLog}>{t("settings.shell.verbose_log")}</label>
-        <div id="ssh-connection-log-hint" class="cmd-block-desc">{t("settings.shell.verbose_log_desc")}</div>
-      </div>
-      <label class="switch">
-        <input id="ssh-connection-log" type="checkbox" bind:checked={verboseLog}
-          aria-describedby="ssh-connection-log-hint" onchange={saveVerbose} />
-        <span class="slider"></span>
-      </label>
-    </div>
+    <SettingSwitch id="ssh-connection-log"
+      title={t("settings.shell.verbose_log")}
+      description={t("settings.shell.verbose_log_desc")}
+      bind:checked={verboseLog} onchange={saveVerbose} />
   </div>
 
   <div class="section-label">{t("settings.shell.interaction")}</div>
   <!-- 终端交互：选中即复制、关闭标签确认、分屏首页与右键动作合在一张卡片，
        "行 + 分隔线 + 行"结构，跟命令块卡片同款，避免控件割裂。 -->
   <div class="card surface-raised mouse-card">
-    <div class="cmd-block-head">
-      <div class="cmd-block-head-body">
-        <div class="cmd-block-title" class:on={copyOnSelect} class:off={!copyOnSelect}>{t("settings.shell.copy_on_select")}</div>
-        <div class="cmd-block-desc">{t("settings.shell.copy_on_select_desc")}</div>
-      </div>
-      <label class="switch">
-        <input type="checkbox" bind:checked={copyOnSelect} onchange={saveCopyOnSelect} />
-        <span class="slider"></span>
-      </label>
-    </div>
+    <SettingSwitch id="copy-on-select"
+      title={t("settings.shell.copy_on_select")}
+      description={t("settings.shell.copy_on_select_desc")}
+      bind:checked={copyOnSelect} onchange={saveCopyOnSelect} />
 
-    <div class="card-divider"></div>
+    <div class="setting-divider"></div>
 
-    <div class="cmd-block-head">
-      <div class="cmd-block-head-body">
-        <div class="cmd-block-title" class:on={confirmCloseTab} class:off={!confirmCloseTab}>{t("settings.shell.confirm_close_tab")}</div>
-        <div class="cmd-block-desc">{t("settings.shell.confirm_close_tab_desc")}</div>
-      </div>
-      <label class="switch">
-        <input type="checkbox" bind:checked={confirmCloseTab} onchange={saveConfirmCloseTab} />
-        <span class="slider"></span>
-      </label>
-    </div>
+    <SettingSwitch id="confirm-close-tab"
+      title={t("settings.shell.confirm_close_tab")}
+      description={t("settings.shell.confirm_close_tab_desc")}
+      bind:checked={confirmCloseTab} onchange={saveConfirmCloseTab} />
 
-    <div class="card-divider"></div>
+    <div class="setting-divider"></div>
 
-    <div class="cmd-block-head">
-      <div class="cmd-block-head-body">
-        <label for="split-opens-home" class="cmd-block-title" class:on={app.splitOpensHome()} class:off={!app.splitOpensHome()}>{t("settings.shell.split_opens_home")}</label>
-        <div id="split-opens-home-hint" class="cmd-block-desc">{t("settings.shell.split_opens_home_desc")}</div>
+    <div class="setting-row">
+      <div class="setting-body">
+        <label for="split-opens-home" class="setting-title" class:on={app.splitOpensHome()} class:off={!app.splitOpensHome()}>{t("settings.shell.split_opens_home")}</label>
+        <div id="split-opens-home-hint" class="setting-desc">{t("settings.shell.split_opens_home_desc")}</div>
       </div>
       <label class="switch">
         <input id="split-opens-home" type="checkbox" checked={app.splitOpensHome()}
@@ -346,12 +326,12 @@
       </label>
     </div>
 
-    <div class="card-divider"></div>
+    <div class="setting-divider"></div>
 
-    <div class="cmd-block-head action-row">
-      <div class="cmd-block-head-body">
-        <label for="rca-select" class="cmd-block-title">{t("settings.shell.right_click")}</label>
-        <div class="cmd-block-desc">{t("settings.shell.right_click_desc")}</div>
+    <div class="setting-row action-row">
+      <div class="setting-body">
+        <label for="rca-select" class="setting-title">{t("settings.shell.right_click")}</label>
+        <div class="setting-desc">{t("settings.shell.right_click_desc")}</div>
       </div>
       <div class="action-select">
         <Select id="rca-select" bind:value={rightClickAction}
@@ -370,19 +350,10 @@
       <h3 id="rca-confirm-title" class="dialog-title">{t("settings.shell.right_click_confirm_title")}</h3>
       <div id="rca-confirm-body" class="dialog-body">{t("settings.shell.right_click_confirm_body", { action: actionLabel })}</div>
       <div class="dialog-hint">{t("settings.shell.right_click_confirm_hint")}</div>
-      <div class="cmd-block-head">
-        <div class="cmd-block-head-body">
-          <div class="cmd-block-title"
-               class:on={ctrlRightClickMenu} class:off={!ctrlRightClickMenu}>
-            {t("settings.shell.ctrl_right_click_menu", { mod: modKey })}
-          </div>
-          <div class="cmd-block-desc">{t("settings.shell.ctrl_right_click_menu_desc", { mod: modKey })}</div>
-        </div>
-        <label class="switch">
-          <input type="checkbox" bind:checked={ctrlRightClickMenu} onchange={saveCtrlRightClickMenu} />
-          <span class="slider"></span>
-        </label>
-      </div>
+      <SettingSwitch id="ctrl-right-click-menu"
+        title={t("settings.shell.ctrl_right_click_menu", { mod: modKey })}
+        description={t("settings.shell.ctrl_right_click_menu_desc", { mod: modKey })}
+        bind:checked={ctrlRightClickMenu} onchange={saveCtrlRightClickMenu} />
       <div class="modal-actions">
         <button class="btn btn-sm" onclick={cancelRightClick}>{t("common.cancel")}</button>
         <button class="btn btn-sm btn-primary" onclick={confirmRightClick}>{t("settings.shell.right_click_confirm_ok")}</button>
@@ -413,46 +384,13 @@
     line-height: 1.5;
   }
 
-  /* Radio group —— 复刻 uiverse neu radio：三层圆形阴影（外圈 raised + 内圈 reversed well +
-     凸起盖板）。选中时盖板缩小+下移+淡出，露出底下的"井"。
-     颜色 token 化：#ecf0f3 → var(--surface)、#d1d9e6 → var(--shadow-dark)、#fff → var(--shadow-light)。
-     尺寸：indicator 从参考的 30px 缩到 20px（rssh 字体 13-14px，30 太大），阴影 offset/blur 按比例缩。 */
   .radio-group {
     display: flex;
     flex-direction: column;
     gap: 10px;
   }
 
-  .radio-wrapper {
-    position: relative;
-  }
-
-  /* 真 input：照搬参考。pointer-events:none → 鼠标穿透到 label，label[for] 转发让 input
-     获取 focus；focus 状态触发 `:focus ~ .radio-label .info` 右移 8px。
-     注意不能照参考留默认 width/height —— 全局 input 给了 0/0 之外的尺寸会盖住后面 sibling。 */
-  .radio-state {
-    position: absolute;
-    top: 0;
-    right: 0;
-    width: 1px;
-    height: 1px;
-    opacity: 1e-5;
-    pointer-events: none;
-    margin: 0;
-    padding: 0;
-    box-shadow: none;
-  }
-
-  .radio-label {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    cursor: pointer;
-    min-height: 20px;
-  }
-
-  /* indicator 视觉（.shell-radio-indicator）已提升为全局样式：基座在
-     styles/global.css，neu / flat / material 三主题都在 styles/shapes/*.css。 */
+  .radio-label { flex: 1; min-width: 0; }
 
   /* 文字：name + path 单行 inline 排列。
      opacity 1 不衰减 —— 之前 0.6→1 的微交互是参考里 `:focus ~` 那套的辅助效果，
@@ -504,43 +442,8 @@
 
   /* 动作下拉框：定宽靠右，窄窗口换行并限制在卡片内。 */
   .action-row { flex-wrap: wrap; }
-  .action-row .cmd-block-head-body { flex-basis: 180px; }
+  .action-row .setting-body { flex-basis: 180px; }
   .action-select { width: 260px; max-width: 100%; flex-shrink: 0; margin-left: auto; }
-
-  /* 交互卡片的行布局（title/desc + 控件），分隔线分隔多行。
-     类名沿用 .cmd-block-* —— 命令块卡片已迁到 CommandBlockSettings，这里复用同款行结构。 */
-  .cmd-block-head {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
-  .cmd-block-head-body {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .cmd-block-title {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
-  .cmd-block-title.on { color: var(--accent); }
-  .cmd-block-desc {
-    font-size: 11px;
-    color: var(--text-dim);
-    line-height: 1.5;
-  }
-
-  /* 卡片内分隔线：负边距贯穿到卡片左右边缘。 */
-  .card-divider {
-    height: 1px;
-    background: var(--divider);
-    margin: 2px -18px;
-  }
 
   /* Right-click confirm dialog — shell (scrim + card) comes from Modal.svelte,
      title/body typography from global .dialog-title/.dialog-body. */

@@ -216,17 +216,16 @@
         {@const available = cliAvailable(cli.platform)}
         <button
           type="button"
-          class="cli-card"
-          class:active={formPlatform === cli.platform}
+          class="cli-card choice-card"
           class:k8s={cli.platform === "k8s"}
           disabled={!available}
           aria-pressed={formPlatform === cli.platform}
           onclick={() => choosePlatform(cli.platform)}
         >
-          <span class="cli-icon"><AppIcon name={dynamicPlatformIconName(cli.platform)} size={17} /></span>
-          <span class="cli-text">
-            <span class="cli-title">{cli.label}</span>
-            <span class="cli-sub">{cli.command}{#if cli.platform !== "aws_native"} · {cliStatus(cli.platform)}{/if}</span>
+          <span class="choice-icon"><AppIcon name={dynamicPlatformIconName(cli.platform)} size={17} /></span>
+          <span class="choice-copy">
+            <span class="choice-title">{cli.label}</span>
+            <span class="choice-sub">{cli.command}{#if cli.platform !== "aws_native"} · {cliStatus(cli.platform)}{/if}</span>
           </span>
         </button>
       {/each}
@@ -333,75 +332,13 @@
     max-width: 100%;
     min-width: 0;
   }
-  .cli-card {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex: 0 0 auto;
-    width: max-content;
-    max-width: 100%;
-    padding: 10px;
-    border: 1px solid var(--divider);
-    border-radius: var(--radius-sm);
-    background: var(--bg);
-    color: var(--text);
-    font-family: inherit;
-    text-align: left;
-    cursor: pointer;
-    transition: border-color 0.15s, background 0.15s, color 0.15s;
-  }
-  .cli-card:hover:not(:disabled):not(.active) {
-    background: var(--surface);
-  }
-  .cli-card.active {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, var(--bg));
-    color: var(--accent);
-  }
-  .cli-card.k8s.active {
-    border-color: var(--purple);
-    background: color-mix(in srgb, var(--purple) 12%, var(--bg));
-    color: var(--purple);
-  }
+  .cli-card.k8s { --choice-color: var(--purple); }
   .cli-card:disabled {
     cursor: not-allowed;
     opacity: 0.45;
   }
-  .cli-icon {
-    width: 28px;
-    height: 28px;
-    border-radius: 6px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    color: var(--accent);
-    background: var(--accent-soft);
-  }
-  .cli-card.k8s .cli-icon {
-    color: var(--purple);
-    background: color-mix(in srgb, var(--purple) 15%, transparent);
-  }
-  .cli-text {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .cli-title {
-    font-size: 13px;
-    font-weight: 650;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .cli-sub {
-    font-size: 11px;
-    color: var(--text-sub);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+  .choice-icon { color: var(--choice-color); }
+  .cli-card.k8s .choice-icon { background: color-mix(in srgb, currentColor 15%, transparent); }
   .field { display: flex; flex-direction: column; gap: 4px; }
   .label-text { font-size: 12px; color: var(--text-sub); }
   .filter-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }

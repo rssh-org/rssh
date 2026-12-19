@@ -1,0 +1,137 @@
+/* Keep status borders at the same specificity as the flat surface outline. */
+.ai-confirm-card.surface-flat {
+    --confirm-accent: var(--purple);
+    border: 1px solid var(--divider);
+    border-radius: 10px;
+    padding: calc(10px * var(--density)) calc(12px * var(--density));
+    margin: calc(2px * var(--density)) 0;
+    background: var(--bg);
+}
+.ai-confirm-card.cmd-card { --confirm-accent: var(--warning); }
+.ai-confirm-card.surface-flat.pending {
+    border-color: color-mix(in srgb, var(--confirm-accent) 30%, var(--divider));
+    border-left: 3px solid var(--confirm-accent);
+    background: color-mix(in srgb, var(--confirm-accent) 7%, var(--bg));
+}
+.ai-confirm-card.surface-flat.done {
+    border-color: color-mix(in srgb, var(--success) 25%, var(--divider));
+    border-left: 3px solid var(--success);
+    background: color-mix(in srgb, var(--success) 4%, var(--bg));
+}
+.ai-confirm-card.surface-flat.rejected {
+    border-color: color-mix(in srgb, var(--text-dim) 30%, var(--divider));
+    border-left: 3px solid var(--text-dim);
+    opacity: 0.6;
+}
+
+.ai-confirm-card .head { display: flex; gap: 8px; align-items: center; }
+.ai-confirm-card .tag {
+    flex: none;
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    background: color-mix(in srgb, var(--confirm-accent) 15%, transparent);
+    color: var(--confirm-accent);
+    border: 1px solid color-mix(in srgb, var(--confirm-accent) 38%, transparent);
+    padding: 2px 7px;
+    border-radius: 5px;
+}
+.ai-confirm-card .cmd,
+.ai-confirm-card .target {
+    font-family: var(--term-font);
+    font-size: 12px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--black) 22%, var(--bg));
+}
+.ai-confirm-card .cmd,
+.ai-confirm-card .target,
+.ai-confirm-card .val,
+.ai-confirm-card .result-summary .output {
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ai-confirm-card .command-meta { font-size: 12px; margin-top: 6px; color: var(--text-dim); }
+.ai-confirm-card .command-meta > div { display: flex; gap: 8px; }
+.ai-confirm-card .command-meta .label { flex: none; min-width: 60px; color: var(--text-dim); }
+.ai-confirm-card.cmd-card .label { min-width: 50px; }
+.ai-confirm-card .val.mono { font-family: var(--term-font); font-size: 11.5px; }
+
+.ai-confirm-card .actions { margin-top: 10px; display: flex; gap: 8px; }
+.ai-confirm-card .btn { padding: 4px 12px; border-radius: 6px; cursor: pointer; }
+.ai-confirm-card:not(.cmd-card) .btn { font-size: 12px; }
+/* Keep global button shadows from showing through the tinted controls. */
+.ai-confirm-card .btn-approve,
+.ai-confirm-card .btn-submit { color: var(--success); }
+.ai-confirm-card .btn-terminate { color: var(--warning); }
+.ai-confirm-card :is(.btn-approve, .btn-submit, .btn-terminate) {
+    background: color-mix(in srgb, currentColor 15%, transparent);
+    border: 1px solid color-mix(in srgb, currentColor 45%, transparent);
+    font-weight: 600;
+    box-shadow: none;
+}
+.ai-confirm-card :is(.btn-approve, .btn-submit, .btn-terminate):hover:not(:disabled) {
+    background: color-mix(in srgb, currentColor 24%, transparent);
+    box-shadow: none;
+}
+.ai-confirm-card:not(.cmd-card) .btn-approve:disabled,
+.ai-confirm-card .btn-submit:disabled,
+.ai-confirm-card .btn-terminate:disabled { opacity: 0.6; cursor: default; }
+.ai-confirm-card .btn-reject,
+.ai-confirm-card .btn-ghost {
+    background: transparent;
+    border: 1px solid var(--divider);
+    color: var(--text);
+    box-shadow: none;
+}
+.ai-confirm-card .btn-reject { border-color: var(--text-dim); }
+
+.ai-confirm-card .reject-form { margin-top: 10px; display: flex; gap: 6px; }
+.ai-confirm-card .reject-form input {
+    flex: 1;
+    padding: 5px 9px;
+    border: 1px solid var(--divider);
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--black) 18%, var(--bg));
+    color: var(--text);
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+.ai-confirm-card .reject-form input:focus {
+    outline: none;
+    border-color: color-mix(in srgb, var(--purple) 55%, transparent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--purple) 18%, transparent);
+}
+.ai-confirm-card .rejected-note { font-size: 12px; margin-top: 6px; color: var(--text-dim); }
+.ai-confirm-card .hint { font-size: 11px; color: var(--text-dim); margin-top: 4px; font-style: italic; }
+
+.ai-confirm-card .result { margin-top: 8px; }
+.ai-confirm-card .result-summary,
+.ai-confirm-card .result-meta {
+    display: flex;
+    gap: 8px;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+}
+.ai-confirm-card .result-summary { align-items: baseline; font-size: 11.5px; }
+.ai-confirm-card .result-summary .output { color: var(--text); }
+.ai-confirm-card .result-summary .warn { color: var(--error); }
+.ai-confirm-card .result-meta { font-family: var(--term-font); font-size: 11px; }
+.ai-confirm-card .result-meta .warn { color: var(--warning); }
+.ai-confirm-card pre.output {
+    margin-top: 6px;
+    padding: 8px 10px;
+    background: color-mix(in srgb, var(--black) 25%, var(--bg));
+    border-radius: 6px;
+    font-family: var(--term-font);
+    font-size: 12px;
+    line-height: 1.4;
+    max-height: 240px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+}

@@ -4,7 +4,14 @@
    Inspired by Material Design elevation, simplified.
    ═══════════════════════════════════════════════════════ */
 /* :root[data-shape="..."] beats plain :root in specificity. See neumorphism.css. */
-:root[data-shape="material"] {
+:root[data-shape="material"],
+[data-preview-shape="material"] {
+    --check-bg: transparent;
+    --check-border: 2px solid var(--text-dim);
+    --check-transition: 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+    --shadow-accent:
+        0 2px 4px color-mix(in srgb, var(--accent) 35%, transparent),
+        0 4px 12px color-mix(in srgb, var(--accent) 25%, transparent);
     --elevation-low:
         0 1px 2px color-mix(in srgb, var(--shadow-dark) 50%, transparent),
         0 2px 4px color-mix(in srgb, var(--shadow-dark) 30%, transparent);
@@ -33,11 +40,6 @@
 }
 
 /* Accent button: lifted, with colored shadow. */
-[data-shape="material"] .btn-accent {
-    box-shadow:
-        0 2px 4px color-mix(in srgb, var(--accent) 35%, transparent),
-        0 4px 12px color-mix(in srgb, var(--accent) 25%, transparent);
-}
 [data-shape="material"] .btn-accent:hover {
     box-shadow:
         0 4px 8px color-mix(in srgb, var(--accent) 40%, transparent),
@@ -52,68 +54,8 @@
     box-shadow: var(--elevation-low);
 }
 
-/* ShellSettings 自定义 radio + 全局 checkbox/radio —— Material Design 风格：
-   2px 边框 + 中心实心圆点 with elastic scale。未选中 = text-dim 边框；
-   选中 = accent 边框 + 中心 accent dot 弹入。 */
-:root[data-shape="material"] .shell-radio-indicator {
-    border: 2px solid var(--text-dim);
-    background: transparent;
-    box-sizing: border-box;
-    transition: border-color 0.15s;
-}
-:root[data-shape="material"] .shell-radio-indicator::after {
-    content: "";
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    background: var(--accent);
-    transform: translate(-50%, -50%) scale(0);
-    transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-}
-:root[data-shape="material"] input[type="radio"]:checked ~ label .shell-radio-indicator {
-    border-color: var(--accent);
-}
-:root[data-shape="material"] input[type="radio"]:checked ~ label .shell-radio-indicator::after {
-    transform: translate(-50%, -50%) scale(1);
-}
-
-/* 同款规则推广到全局 native checkbox / radio —— 覆盖 global.css 的实色 accent 块 + 白勾，
-   统一三主题视觉规则。 */
-:root[data-shape="material"] input[type="checkbox"],
-:root[data-shape="material"] input[type="radio"] {
-    background: transparent;
-    box-shadow: none;
-    border: 2px solid var(--text-dim);
-    box-sizing: border-box;
-    transition: border-color 0.15s;
-}
-:root[data-shape="material"] input[type="checkbox"]::after,
-:root[data-shape="material"] input[type="radio"]::after {
-    content: "";
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--accent);
-    border: none;
-    transform: translate(-50%, -50%) scale(0);
-    transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-}
-:root[data-shape="material"] input[type="checkbox"]:checked,
-:root[data-shape="material"] input[type="radio"]:checked {
-    background: transparent;
-    box-shadow: none;
-    border-color: var(--accent);
-}
-:root[data-shape="material"] input[type="checkbox"]:checked::after,
-:root[data-shape="material"] input[type="radio"]:checked::after {
-    transform: translate(-50%, -50%) scale(1);
-}
+[data-preview-shape="material"] { --preview-radius: 12px; }
+:root[data-shape="material"] .radio-option { --check-dot-size: 10px; }
 
 /* 选中 tab：3px accent underline（Material Tabs 规范）。idle/hover 由组件 scoped CSS 接管。 */
 :root[data-shape="material"] .sb-item.active {

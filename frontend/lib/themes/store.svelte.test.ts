@@ -36,6 +36,20 @@ async function loadStore() {
   return import("./store.svelte.ts");
 }
 
+describe("surface style", () => {
+  it("restores every registered style and falls back to the default for unknown values", async () => {
+    const { listShapes } = await loadStore();
+    for (const value of [...listShapes().map(shape => shape.id), "unknown"]) {
+      invokeMock.mockImplementation(async (cmd, args: any) =>
+        cmd === "get_setting" && args?.key === "theme.shape" ? value : null);
+      const theme = await loadStore();
+      await theme.init();
+      expect(theme.shapeId()).toBe(value === "unknown" ? "neumorphism" : value);
+      expect(document.documentElement.dataset.shape).toBe(theme.shapeId());
+    }
+  });
+});
+
 describe("term font CSS variable", () => {
   /** Re-stub document with a recording setProperty; returns the writes. */
   function recordRootWrites(): [string, string][] {

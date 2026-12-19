@@ -56,6 +56,22 @@ afterEach(async () => {
   document.body.innerHTML = "";
 });
 
+describe("shell setting switches", () => {
+  it("links the copy-on-select label and hint and persists the new checked state", async () => {
+    const { target } = await renderSettings();
+    const label = [...target.querySelectorAll("label")]
+      .find(item => item.textContent === t("settings.shell.copy_on_select"))!;
+    const toggle = target.querySelector<HTMLInputElement>(`#${label.htmlFor}`)!;
+    expect(target.querySelector(`#${toggle.getAttribute("aria-describedby")}`)?.textContent)
+      .toBe(t("settings.shell.copy_on_select_desc"));
+    const next = !toggle.checked;
+    label.click();
+    await settle();
+    expect(toggle.checked).toBe(next);
+    expect(invokeMock).toHaveBeenCalledWith("set_setting", { key: "copy_on_select", value: String(next) });
+  });
+});
+
 describe("split Home setting", () => {
   it("saves the clicked value and reflects the committed store state", async () => {
     const { target, toggle } = await renderSettings();

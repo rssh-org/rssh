@@ -955,23 +955,19 @@
     appearance: none;
     width: 100%;
     height: 100%;
-    padding: 0 0 0 var(--search-size);
-    border: none;
+    padding: 0;
     border-radius: inherit;
     font-size: 15px;
-    background: var(--bg);
-    box-shadow: 1.5px 1.5px 3px var(--shadow-dark),
-      -1.5px -1.5px 3px color-mix(in srgb, var(--shadow-light) 25%, transparent),
-      inset 0 0 0 var(--shadow-dark), inset 0 0 0 var(--shadow-light);
+    box-shadow: var(--raised-sm);
     transition: padding-right 0.3s ease, box-shadow 0.3s ease;
     cursor: pointer;
   }
   :global([data-mode="dark"]) .search-input { color-scheme: dark; }
+  .home-search:not(.expanded) .search-input::placeholder { color: transparent; }
   .expanded .search-input {
-    padding-right: 12px;
+    padding: 0 12px 0 var(--search-size);
     cursor: text;
-    box-shadow: 0 0 0 var(--shadow-dark), 0 0 0 color-mix(in srgb, var(--shadow-light) 25%, transparent),
-      inset 1.5px 1.5px 3px var(--shadow-dark), inset -1.5px -1.5px 3px var(--shadow-light);
+    box-shadow: var(--pressed);
   }
   .search-icon {
     position: absolute;

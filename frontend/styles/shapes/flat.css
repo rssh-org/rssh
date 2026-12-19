@@ -10,7 +10,9 @@
    later in source order wins, so the component's `border: none` overrides
    us. Adding :root pushes shape rules to 0,3,0 and we win cleanly.
    ═══════════════════════════════════════════════════════ */
-:root[data-shape="flat"] {
+:root[data-shape="flat"],
+[data-preview-shape="flat"] {
+    --shadow-accent: none;
     --elevation-low:     none;
     --elevation-mid:     none;
     --elevation-pressed: none;
@@ -99,70 +101,12 @@
     background: var(--flat-border-color);
 }
 
-/* Checkbox / radio —— flat 风格：border + 中心 accent dot，跟 .shell-radio-indicator 同源。
-   覆盖 global.css 默认的"实色 accent 块 + 白勾"，统一三主题视觉。 */
-:root[data-shape="flat"] input[type="checkbox"],
-:root[data-shape="flat"] input[type="radio"] {
-    border: var(--flat-border);
-    background: var(--surface);
-    box-shadow: none;
-    box-sizing: border-box;
-}
-:root[data-shape="flat"] input[type="checkbox"]::after,
-:root[data-shape="flat"] input[type="radio"]::after {
-    content: "";
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--accent);
-    border: none;
-    transform: translate(-50%, -50%) scale(0);
-    transition: transform 0.15s ease-out;
-}
-:root[data-shape="flat"] input[type="checkbox"]:checked,
-:root[data-shape="flat"] input[type="radio"]:checked {
-    background: var(--surface);
-    box-shadow: none;
-    border-color: var(--accent);
-}
-:root[data-shape="flat"] input[type="checkbox"]:checked::after,
-:root[data-shape="flat"] input[type="radio"]:checked::after {
-    transform: translate(-50%, -50%) scale(1);
-}
+[data-preview-shape="flat"] .shape-card { border: 1px solid var(--divider); }
+[data-preview-shape="flat"] .shape-btn { border: 1px solid var(--accent); }
 
 /* Switch slider: thin border instead of inset. */
 :root[data-shape="flat"] .switch .slider {
     border: var(--flat-border);
-}
-
-/* ShellSettings 自定义 radio —— flat 实现：边框风格，无阴影。
-   未选中 = 空心圆 + 普通 border；选中 = accent border + 中心 accent 实心圆点（scale 动画）。 */
-:root[data-shape="flat"] .shell-radio-indicator {
-    border: var(--flat-border);
-    background: var(--surface);
-    box-sizing: border-box;
-    transition: border-color 0.15s;
-}
-:root[data-shape="flat"] .shell-radio-indicator::after {
-    content: "";
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--accent);
-    transform: translate(-50%, -50%) scale(0);
-    transition: transform 0.15s ease-out;
-}
-:root[data-shape="flat"] input[type="radio"]:checked ~ label .shell-radio-indicator {
-    border-color: var(--accent);
-}
-:root[data-shape="flat"] input[type="radio"]:checked ~ label .shell-radio-indicator::after {
-    transform: translate(-50%, -50%) scale(1);
 }
 
 /* 选中 tab：accent 整块反白填充。idle/hover 由组件 scoped CSS 接管。 */
