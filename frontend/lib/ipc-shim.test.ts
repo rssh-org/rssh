@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { listen, once } from "@tauri-apps/api/event";
 import { installTauriShim, onRuntimeCapabilitiesChanged } from "./ipc-shim.ts";
 
 // The shim targets the browser; vitest runs in `node`, so we stub the handful of
@@ -75,6 +76,7 @@ function installWithServer() {
         internals: fakeWindow.__TAURI_INTERNALS__ as {
             invoke: (cmd: string, args?: any) => Promise<unknown>;
             transformCallback: (cb: (p: unknown) => void, once?: boolean) => number;
+            unregisterCallback: (id: number) => void;
         },
         ws: FakeWS.last(),
     };
@@ -281,6 +283,47 @@ describe("event protocol (listen / push / unlisten)", () => {
         await internals.invoke("plugin:event|unlisten", { eventId });
         ws.deliver({ type: "event", event: "pty:data:abc", payload: [9] });
         expect(spy).toHaveBeenCalledTimes(1); // no further delivery
+    });
+
+    it("releases callback and event records on both unlisten paths and one-shot delivery", async () => {
+        // Observe the shim's own maps without relying on garbage collection timing.
+        const maps: Map<unknown, unknown>[] = [];
+        const NativeMap = Map;
+        vi.stubGlobal("Map", class extends NativeMap {
+            constructor() { super(); maps.push(this); }
+        });
+        const { internals, ws } = installWithServer();
+        vi.stubGlobal("Map", NativeMap);
+        const event = "ssh:data:test";
+        const register = (once = false) => internals.invoke("plugin:event|listen", {
+            event, handler: internals.transformCallback(vi.fn(), once),
+        });
+        const first = await register();
+        const second = await register();
+        await register(true);
+        expect(maps.some(map => map.has(event))).toBe(true);
+
+        await internals.invoke("plugin:event|unlisten", { eventId: first });
+        fakeWindow.__TAURI_EVENT_PLUGIN_INTERNALS__.unregisterListener("wrong-event", second);
+        ws.deliver({ type: "event", event, payload: "data" });
+        expect(maps.every(map => map.size === 0)).toBe(true);
+    });
+
+    it("unregisters once by listener id without removing a sibling listener", async () => {
+        const { internals, ws } = installWithServer();
+        // A non-event callback can make callback ids differ from listener ids.
+        internals.unregisterCallback(internals.transformCallback(vi.fn()));
+        const event = "ssh:data:test";
+        const single = vi.fn();
+        const repeated = vi.fn();
+        await once(event, single);
+        const stop = await listen(event, repeated);
+        ws.deliver({ type: "event", event, payload: "first" });
+        ws.deliver({ type: "event", event, payload: "second" });
+        await stop();
+        ws.deliver({ type: "event", event, payload: "third" });
+        expect(single).toHaveBeenCalledTimes(1);
+        expect(repeated).toHaveBeenCalledTimes(2);
     });
 });
 

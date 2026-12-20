@@ -442,7 +442,13 @@ async fn ssh_port_authenticates_with_key_and_exchanges_shell_data() {
         let (sshd, proxy) = tokio::io::duplex(65_536);
         let ssh_server = test_support::serve_echo_ssh(sshd, &known_hosts, host, port);
         let aws_server = tokio::spawn(async move {
-            bridge_ssh_port(accept(&listener, "start-token").await, proxy, port).await;
+            // A custom document may use a different port than the known_hosts identity.
+            bridge_ssh_port(
+                accept(&listener, "start-token").await,
+                proxy,
+                parameter.unwrap_or(2022),
+            )
+            .await;
         });
         let (app, mut events) = test_support::headless_host();
         let state = app.state();
@@ -456,12 +462,12 @@ async fn ssh_port_authenticates_with_key_and_exchanges_shell_data() {
         let params = client::ConnectParams {
             session_id: id.clone(),
             profile: Profile {
-                id: target.into(),
+                id: format!("aws:{host}:{port}:{}", credential.id),
                 name: target.into(),
                 host: host.into(),
                 port,
                 credential_id: credential.id.clone(),
-                bastion_profile_id: None,
+                route: crate::models::SshRoute::Direct {},
                 init_command: None,
                 group_id: None,
                 algorithms: Default::default(),
@@ -483,10 +489,12 @@ async fn ssh_port_authenticates_with_key_and_exchanges_shell_data() {
             open_port_with_service(service.clone(), target, document, parameter, &operation)
                 .await
                 .unwrap();
-        let connected =
-            client::connect_with_stream(params, Some((stream, CleanupHandle::new(control))))
-                .await
-                .unwrap();
+        let connected = client::connect_with_stream(
+            params,
+            Some((stream, CleanupHandle::new(control), parameter)),
+        )
+        .await
+        .unwrap();
         operation
             .finish_open(Ok((id.clone(), connected.handle)))
             .await
@@ -511,6 +519,18 @@ async fn ssh_port_authenticates_with_key_and_exchanges_shell_data() {
         })
         .await
         .unwrap();
+        let status = crate::commands::status::session_status(state, &owner).unwrap();
+        assert_eq!(
+            json!(status.ssh),
+            json!([{
+                "session_id": id, "phase": "ready", "host": host, "port": parameter,
+                "connected": true, "profile_id": null,
+            }])
+        );
+        let (child, _) = lifecycle::reserve_sftp_child(state, &id, &owner).unwrap();
+        let status = crate::commands::status::session_status(state, &owner).unwrap();
+        assert_eq!(status.sftp[0].parent_ssh_id.as_ref(), Some(&id));
+        drop(child);
         session::ssh_write(&owner, state, id.clone(), b"exit\n".to_vec())
             .await
             .unwrap();

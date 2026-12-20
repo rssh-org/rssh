@@ -22,4 +22,4 @@ pub mod telnet_profile;
 pub mod terminal;
 
 pub use ssh::bastion;
-pub const CLI_VERSION: &str = "1.1.0";
+pub const CLI_VERSION: &str = "1.2.0";

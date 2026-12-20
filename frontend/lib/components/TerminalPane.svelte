@@ -3,8 +3,8 @@
     import {SvelteSet} from "svelte/reactivity";
     import {Terminal, type IDisposable} from "@xterm/xterm";
     import {FitAddon} from "@xterm/addon-fit";
-    import {WebglAddon} from "@xterm/addon-webgl";
-    import {SearchAddon} from "@xterm/addon-search";
+    import TerminalSearch from "./TerminalSearch.svelte";
+    import type {SearchSource} from "../terminal/search.ts";
     import {Unicode11Addon} from "@xterm/addon-unicode11";
     import {ImageAddon} from "@xterm/addon-image";
     import {invoke} from "@tauri-apps/api/core";
@@ -54,7 +54,7 @@
     import {registerAlternateScreenProvider, unregisterAlternateScreenProvider} from "../terminal/alternate-screen.ts";
     import {setupXtermIme229Workaround} from "../terminal/xterm-ime-229-workaround.ts";
     import {setupXtermNativeTouch} from "../terminal/xterm-native-touch.ts";
-    import {disposeWebglAddon} from "../terminal/webgl-addon.ts";
+    import {WebglAddon, disposeWebglAddon} from "../terminal/webgl-addon.ts";
     import {createReservedSessionAttempt} from "../terminal/reserved-session-attempt.ts";
     import {sessionCleanupScope} from "../stores/session-cleanup.svelte.ts";
     import {renderBlocksToBlob} from "../terminal/block-to-image.ts";
@@ -123,7 +123,9 @@
 
     let containerEl: HTMLDivElement;
     let paneEl: HTMLDivElement; // the .term-outer root — soft-keyboard inset target
-    let searchInputEl: HTMLInputElement;
+    let searchPanel = $state<ReturnType<typeof TerminalSearch>>();
+    let terminalFrame = $state<HTMLDivElement>();
+    let searchSource = $state.raw<SearchSource>();
 
     type AuthPromptData = { name?: string; instructions?: string; prompts: { prompt: string; echo: boolean }[] };
     const promptDescriptionId = $props.id();
@@ -245,7 +247,6 @@
 
     let terminal: Terminal;
     let fitAddon: FitAddon;
-    let searchAddon: SearchAddon;
     let sessionId = $state<string | null>(null);
     let reportCapture: ReturnType<typeof trackReportExcerpts> | undefined;
     // `connectAndWire` crosses several awaits. The generation guards the whole
@@ -1029,7 +1030,10 @@
         if (destroyed) return;
         showSearch = true;
         requestAnimationFrame(() => {
-            if (!destroyed) searchInputEl?.focus();
+            if (!destroyed && showSearch && app.activePaneId() === tabId
+                && !app.settingsActive() && !app.snippetPickerOpen()) {
+                searchPanel?.focus();
+            }
         });
     }
 
@@ -1042,10 +1046,10 @@
         }
     });
 
-    function closeSearch() { showSearch = false; searchAddon?.clearDecorations(); terminal?.focus(); }
-    function doSearch() { if (searchQuery) searchAddon?.findNext(searchQuery); }
-    function searchNext() { searchAddon?.findNext(searchQuery); }
-    function searchPrev() { searchAddon?.findPrevious(searchQuery); }
+    function closeSearch() {
+        showSearch = false;
+        terminal?.focus();
+    }
 
     // ─── Shared connect/wire helpers ───
 
@@ -1517,9 +1521,7 @@
             baseTermTheme = t;
         });
         fitAddon = new FitAddon();
-        searchAddon = new SearchAddon();
         terminal.loadAddon(fitAddon);
-        terminal.loadAddon(searchAddon);
         terminal.loadAddon(new Unicode11Addon());
         // The host owns image budgets; changing layout never changes limits.
         terminal.loadAddon(new ImageAddon({
@@ -1750,6 +1752,7 @@
             // enforceAutoFold (resize/reflow) still restores existing folds.
             shouldFoldNewOutput: () => !autoFoldDisabled,
         });
+        searchSource = {term: terminal, tracker: blockTracker, folds: foldStore};
         paintScheduler = createPaintScheduler({
             shouldPaint: () => app.commandBlockBar() && !isAltBuffer,
             paint: () => { paintTick++; },
@@ -1847,7 +1850,7 @@
     $effect(() => {
         if (app.activeTabId() === tabId && !app.settingsActive()) {
             requestAnimationFrame(() => requestAnimationFrame(fitTerminal));
-            terminal?.focus();
+            if (!paneEl?.querySelector(".search-bar")?.contains(document.activeElement)) terminal?.focus();
         }
     });
 
@@ -1919,92 +1922,82 @@
 </script>
 
 <div class="term-outer" bind:this={paneEl} style="--term-bg: {baseTermTheme.background}">
-    {#if showSearch}
-        <div class="search-bar">
-            <input
-                    bind:this={searchInputEl}
-                    type="text"
-                    bind:value={searchQuery}
-                    placeholder="Search..."
-                    oninput={doSearch}
-                    onkeydown={(e) => {
-          if (e.key === "Enter") { e.shiftKey ? searchPrev() : searchNext(); }
-          if (e.key === "Escape") closeSearch();
-        }}
-            />
-            <button class="search-btn" onclick={searchPrev} title="Previous">&#x25B2;</button>
-            <button class="search-btn" onclick={searchNext} title="Next">&#x25BC;</button>
-            <button class="search-btn" onclick={closeSearch} title="Close">&times;</button>
-        </div>
-    {/if}
-    <div class="term-wrap" class:hide-composition={softKeyboardRequested || hideAnswer}
-         class:no-block-bar={!app.commandBlockBar()}>
-        {#if waveColor}<EnvironmentWave color={waveColor} />{/if}
-        <div class="xterm-host" class:hidden-answer={hideAnswer}
-             data-terminal-session={pasteTarget} bind:this={containerEl}></div>
-        {#if isSsh}
-            <div id={promptDescriptionId} class="prompt-description" role="status" aria-live="polite" aria-atomic="true">
-                {#if promptUi && app.activePaneId() === tabId && !app.settingsActive()}
-                    {#key promptUi.pasteId}<span>{promptUi.description}</span>{/key}
-                {/if}
-            </div>
-        {/if}
-        {#if backlogBytes > BACKLOG_INDICATOR_BYTES}
-            <div class="backlog-badge">
-                <span>{formatBacklogBytes(backlogBytes)}</span>
-                <span class="backlog-hint">{t("terminal.backlog.skip_hint")}</span>
-            </div>
-        {/if}
-        {#if app.commandBlockBar()}
-            <!-- 染色层：整行宽的半透明色块，用块自身的色条颜色。pointer-events:none
-                 让点击/选中穿透到 xterm 与 .block-hit。坐标同 fold-label：block-bar
-                 SVG 有 top:4px 偏移，这个 div 是 .term-wrap 子节点，要把那 4px 加回来。
-                 排在 SVG 之前 → 色条画在染色之上，主条保持清晰。 -->
-            {#each blockRects as r (r.id)}
-                {#if coloredBlockIds.has(r.id)}
-                    <div class="block-tint"
-                         style="top: calc({r.y}px + 4px); height: {r.h}px; background: {r.color};"></div>
-                {/if}
-            {/each}
-            <svg class="block-bar" aria-hidden="true">
-                {#if isAltBuffer}
-                    <rect x="5" y="0" width="3" height="100%" rx="1.5" style="fill: var(--text-dim)" opacity="0.5" />
-                {:else}
-                    {#each blockRects as r (r.id)}
-                        {#if selectedBlockIds.has(r.id)}
-                            <!-- Halo：选中时画在主条之下，加宽加高、半透明。
-                                 实体矩形——视觉信号不依赖 filter 是否生效，
-                                 在 WKWebView/Tauri 等对 SVG filter 支持差的
-                                 环境也能稳定显示。blur 是锦上添花，没了也行。 -->
-                            <rect class="block-halo"
-                                  x="2" y={r.y - 2} width="9" height={r.h + 4} rx="3"
-                                  fill={r.color} opacity="0.45" />
+    <div class="term-area" class:searching={showSearch}>
+        <div class="term-frame" bind:this={terminalFrame}>
+            <div class="term-wrap" class:hide-composition={softKeyboardRequested || hideAnswer}
+                 class:no-block-bar={!app.commandBlockBar()}>
+                {#if waveColor}<EnvironmentWave color={waveColor} />{/if}
+                <div class="xterm-host" class:hidden-answer={hideAnswer}
+                     data-terminal-session={pasteTarget} bind:this={containerEl}></div>
+                {#if isSsh}
+                    <div id={promptDescriptionId} class="prompt-description" role="status" aria-live="polite" aria-atomic="true">
+                        {#if promptUi && app.activePaneId() === tabId && !app.settingsActive()}
+                            {#key promptUi.pasteId}<span>{promptUi.description}</span>{/key}
                         {/if}
-                        {#if r.folded}
-                            <!-- 虚线 stroke 表示折叠态；fill 透明让背景透出 -->
-                            <rect x="5" y={r.y} width="3" height={r.h} rx="1.5"
-                                  fill="none" stroke={r.color} stroke-width="1"
-                                  stroke-dasharray="2,2" />
-                        {:else}
-                            <rect x="5" y={r.y} width="3" height={r.h} rx="1.5" fill={r.color} />
-                        {/if}
-                        <rect class="block-hit" x="0" y={r.y} width="12" height={r.h}
-                              fill="transparent"
-                              onclick={(e) => handleBlockClick(r, e)}
-                              oncontextmenu={(e) => openBlockMenu(r, e)} />
-                    {/each}
-                {/if}
-            </svg>
-            <!-- 折叠后的行数角标。pointer-events 关掉，不挡选中。
-                 r.y 是 SVG 坐标系；SVG 自身有 top: 4px 的偏移，这个 div 是
-                 .term-wrap 子节点，要把那 4px 加回来才能跟主条对齐。 -->
-            {#each blockRects as r (r.id)}
-                {#if r.folded}
-                    <div class="fold-label" style="top: calc({r.y}px + 4px);">
-                        {formatFoldLabel(r.foldCount)}
                     </div>
                 {/if}
-            {/each}
+                {#if backlogBytes > BACKLOG_INDICATOR_BYTES}
+                    <div class="backlog-badge">
+                        <span>{formatBacklogBytes(backlogBytes)}</span>
+                        <span class="backlog-hint">{t("terminal.backlog.skip_hint")}</span>
+                    </div>
+                {/if}
+                {#if app.commandBlockBar()}
+                    <!-- 染色层：整行宽的半透明色块，用块自身的色条颜色。pointer-events:none
+                         让点击/选中穿透到 xterm 与 .block-hit。坐标同 fold-label：block-bar
+                         SVG 有 top:4px 偏移，这个 div 是 .term-wrap 子节点，要把那 4px 加回来。
+                         排在 SVG 之前 → 色条画在染色之上，主条保持清晰。 -->
+                    {#each blockRects as r (r.id)}
+                        {#if coloredBlockIds.has(r.id)}
+                            <div class="block-tint"
+                                 style="top: calc({r.y}px + 4px); height: {r.h}px; background: {r.color};"></div>
+                        {/if}
+                    {/each}
+                    <svg class="block-bar" aria-hidden="true">
+                        {#if isAltBuffer}
+                            <rect x="5" y="0" width="3" height="100%" rx="1.5" style="fill: var(--text-dim)" opacity="0.5" />
+                        {:else}
+                            {#each blockRects as r (r.id)}
+                                {#if selectedBlockIds.has(r.id)}
+                                    <!-- Halo：选中时画在主条之下，加宽加高、半透明。
+                                         实体矩形——视觉信号不依赖 filter 是否生效，
+                                         在 WKWebView/Tauri 等对 SVG filter 支持差的
+                                         环境也能稳定显示。blur 是锦上添花，没了也行。 -->
+                                    <rect class="block-halo"
+                                          x="2" y={r.y - 2} width="9" height={r.h + 4} rx="3"
+                                          fill={r.color} opacity="0.45" />
+                                {/if}
+                                {#if r.folded}
+                                    <!-- 虚线 stroke 表示折叠态；fill 透明让背景透出 -->
+                                    <rect x="5" y={r.y} width="3" height={r.h} rx="1.5"
+                                          fill="none" stroke={r.color} stroke-width="1"
+                                          stroke-dasharray="2,2" />
+                                {:else}
+                                    <rect x="5" y={r.y} width="3" height={r.h} rx="1.5" fill={r.color} />
+                                {/if}
+                                <rect class="block-hit" x="0" y={r.y} width="12" height={r.h}
+                                      fill="transparent"
+                                      onclick={(e) => handleBlockClick(r, e)}
+                                      oncontextmenu={(e) => openBlockMenu(r, e)} />
+                            {/each}
+                        {/if}
+                    </svg>
+                    <!-- 折叠后的行数角标。pointer-events 关掉，不挡选中。
+                         r.y 是 SVG 坐标系；SVG 自身有 top: 4px 的偏移，这个 div 是
+                         .term-wrap 子节点，要把那 4px 加回来才能跟主条对齐。 -->
+                    {#each blockRects as r (r.id)}
+                        {#if r.folded}
+                            <div class="fold-label" style="top: calc({r.y}px + 4px);">
+                                {formatFoldLabel(r.foldCount)}
+                            </div>
+                        {/if}
+                    {/each}
+                {/if}
+            </div>
+        </div>
+        {#if showSearch && terminalFrame}
+            <TerminalSearch bind:this={searchPanel} bind:query={searchQuery} source={searchSource}
+                            {tabId} frame={terminalFrame} onClose={closeSearch} />
         {/if}
     </div>
     {#if ctxMenu}
@@ -2032,11 +2025,31 @@
         height: 100%;
     }
 
-    .term-wrap {
-        background: var(--term-bg);
+    .term-area {
+        display: grid;
+        grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) auto;
         flex: 1;
         min-height: 0;
+    }
+    .term-frame {
+        grid-area: 2 / 1;
+        min-width: 0;
+        min-height: 0;
+    }
+    .term-wrap {
+        background: var(--term-bg);
+        width: 100%;
+        height: 100%;
         position: relative;
+    }
+    /* Opening search must not trigger fitTerminal's unfoldAll/reflow. Keep
+       the original grid and pan the frame to reveal the selected cells. */
+    .searching { container-type: size; }
+    .searching .term-frame { overflow: auto; scrollbar-width: thin; }
+    .searching .term-wrap {
+        width: 100cqw;
+        height: 100cqh;
+        overflow: clip;
     }
 
     /* The opaque wrapper preserves the terminal palette. Transparent xterm
@@ -2166,38 +2179,5 @@
         pointer-events: none;
         opacity: 0.15;
         border-radius: 2px;
-    }
-
-    .search-bar {
-        display: flex;
-        align-items: center;
-        gap: 4px;
-        padding: 4px 8px;
-        background: var(--surface);
-        border-bottom: 1px solid var(--divider);
-        flex-shrink: 0;
-    }
-
-    .search-bar input {
-        flex: 1;
-        padding: 4px 8px;
-        font-size: 12px;
-        border-radius: 4px;
-        min-width: 0;
-    }
-
-    .search-btn {
-        background: none;
-        border: none;
-        color: var(--text-sub);
-        font-size: 12px;
-        cursor: pointer;
-        padding: 2px 6px;
-        border-radius: 4px;
-    }
-
-    .search-btn:hover {
-        background: var(--divider);
-        color: var(--text);
     }
 </style>

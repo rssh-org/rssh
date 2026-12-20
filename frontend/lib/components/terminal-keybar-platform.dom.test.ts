@@ -18,7 +18,6 @@ vi.mock("../terminal/environment-wave.ts", async (importOriginal) => ({
 vi.mock("@xterm/xterm", () => ({ Terminal: vi.fn() }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: vi.fn() }));
 vi.mock("@xterm/addon-webgl", () => ({ WebglAddon: vi.fn() }));
-vi.mock("@xterm/addon-search", () => ({ SearchAddon: vi.fn() }));
 vi.mock("@xterm/addon-unicode11", () => ({ Unicode11Addon: vi.fn() }));
 vi.mock("@xterm/addon-image", () => ({ ImageAddon: vi.fn() }));
 
@@ -103,6 +102,15 @@ describe("terminal keybar platform capability", () => {
 
     target.querySelector<HTMLButtonElement>('[aria-label="More keys"]')!.click();
     await settle();
+    expect(target.querySelector(".ext-panel")).toBeNull();
+  });
+
+  it("opens the active pane's search from the extension panel", async () => {
+    const target = await render(true);
+    target.querySelector<HTMLButtonElement>('[aria-label="More keys"]')!.click();
+    await settle();
+    target.querySelector<HTMLButtonElement>('.ext-panel [aria-label="Search"]')!.click();
+    await vi.waitFor(() => expect(document.activeElement).toBe(target.querySelector(".search-bar input")));
     expect(target.querySelector(".ext-panel")).toBeNull();
   });
 

@@ -810,9 +810,18 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
         )?;
     }
 
-    if version < 41 && table_exists(conn, "profiles")? && !column_exists(conn, "profiles", "proxy")?
+    if version < 41 && table_exists(conn, "profiles")? && !column_exists(conn, "profiles", "route")?
     {
-        conn.execute_batch("ALTER TABLE profiles ADD COLUMN proxy TEXT;")?;
+        conn.execute_batch(
+            r#"ALTER TABLE profiles ADD COLUMN route TEXT NOT NULL DEFAULT '{"kind":"direct"}';"#,
+        )?;
+        if column_exists(conn, "profiles", "bastion_profile_id")? {
+            conn.execute_batch(
+                "UPDATE profiles SET route = json_object('kind', 'bastion', 'profile_id', bastion_profile_id)
+                 WHERE bastion_profile_id IS NOT NULL;
+                 ALTER TABLE profiles DROP COLUMN bastion_profile_id;",
+            )?;
+        }
     }
 
     if version < 42 {
@@ -834,15 +843,15 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn migration_42_preserves_existing_proxy_and_recent_commands() {
+    fn migration_42_preserves_existing_route_and_recent_commands() {
         let conn = Connection::open_in_memory().unwrap();
-        let proxy = r#"{"kind":"socks5","host":"localhost","port":1080}"#;
+        let route = r#"{"kind":"socks5","host":"localhost","port":1080}"#;
         conn.execute_batch(
-            "CREATE TABLE profiles (id TEXT PRIMARY KEY, proxy TEXT);
+            "CREATE TABLE profiles (id TEXT PRIMARY KEY, route TEXT NOT NULL);
              PRAGMA user_version = 41;",
         )
         .unwrap();
-        conn.execute("INSERT INTO profiles VALUES ('existing', ?1)", [proxy])
+        conn.execute("INSERT INTO profiles VALUES ('existing', ?1)", [route])
             .unwrap();
         migrate(&conn).unwrap();
         let command = "echo  原文 ";
@@ -854,9 +863,9 @@ mod tests {
         migrate(&conn).unwrap();
 
         let saved: String = conn
-            .query_row("SELECT proxy FROM profiles", [], |row| row.get(0))
+            .query_row("SELECT route FROM profiles", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(saved, proxy);
+        assert_eq!(saved, route);
         let inserted = conn
             .execute(
                 "INSERT INTO recent_commands (command) VALUES (?1)
@@ -876,24 +885,40 @@ mod tests {
     }
 
     #[test]
-    fn migration_41_keeps_old_profiles_direct() {
+    fn migration_41_preserves_routes_from_v38() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE profiles (id TEXT PRIMARY KEY);
-             INSERT INTO profiles VALUES ('existing');
+            "CREATE TABLE profiles (id TEXT PRIMARY KEY, bastion_profile_id TEXT);
+             INSERT INTO profiles VALUES ('a', NULL), ('b', 'a'), ('c', 'b');
              PRAGMA user_version = 38;",
         )
         .unwrap();
         migrate(&conn).unwrap();
         migrate(&conn).unwrap();
-        let version: u32 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        let proxy: Option<String> = conn
-            .query_row("SELECT proxy FROM profiles", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(proxy, None);
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        assert!(!column_exists(&conn, "profiles", "bastion_profile_id").unwrap());
+        assert!(!column_exists(&conn, "profiles", "proxy").unwrap());
+        let route = |id| {
+            let raw: String = conn
+                .query_row("SELECT route FROM profiles WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()
+        };
+        assert_eq!(route("a"), serde_json::json!({"kind":"direct"}));
+        assert_eq!(
+            route("b"),
+            serde_json::json!({"kind":"bastion","profile_id":"a"})
+        );
+        assert_eq!(
+            route("c"),
+            serde_json::json!({"kind":"bastion","profile_id":"b"})
+        );
     }
 
     #[test]

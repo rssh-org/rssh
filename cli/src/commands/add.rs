@@ -2,10 +2,12 @@
 
 use rssh_core::error::{AppError, AppResult};
 use rssh_core::models::{
-    Credential, CredentialType, Forward, ForwardRule, ForwardType, Profile, TerminalEncoding,
+    Credential, CredentialType, Forward, ForwardRule, ForwardType, Profile, SshRoute,
+    TerminalEncoding,
 };
 
 use crate::ctx::CliCtx;
+use crate::helpers::tui::prompt_default_line;
 use crate::helpers::{
     confirm, menu_select, prompt, prompt_default, prompt_optional, read_multiline, read_password,
     upsert_cred_with_secrets,
@@ -37,10 +39,9 @@ pub fn cmd_add_profile(conn: &CliCtx) -> AppResult<()> {
     })?;
 
     let profiles = rssh_core::db::profile::list(conn)?;
-    let bastion_profile_id = menu_select("Bastion (optional):", "Bastion", &profiles, "", |p| {
+    let bastion = menu_select("Bastion (optional):", "Bastion", &profiles, "", |p| {
         format!("{} ({})", p.name, p.host)
-    })
-    .map(|p| p.id.clone());
+    });
 
     let init_command = prompt_optional("Init command (optional): ");
     let terminal_encoding = prompt_terminal_encoding(TerminalEncoding::default())?;
@@ -56,8 +57,13 @@ pub fn cmd_add_profile(conn: &CliCtx) -> AppResult<()> {
         name,
         host,
         port,
+        route: match bastion {
+            Some(p) => SshRoute::Bastion {
+                profile_id: p.id.clone(),
+            },
+            None => prompt_route(&SshRoute::Direct {})?,
+        },
         credential_id,
-        bastion_profile_id,
         init_command,
         terminal_encoding,
         group_id,
@@ -66,6 +72,42 @@ pub fn cmd_add_profile(conn: &CliCtx) -> AppResult<()> {
     rssh_core::db::profile::insert(conn, &p)?;
     println!("Profile '{}' created.", p.name);
     Ok(())
+}
+
+pub(crate) fn prompt_route(current: &SshRoute) -> AppResult<SshRoute> {
+    let proxy = current.proxy();
+    let invalid = || AppError::config("ssh_proxy_invalid", serde_json::json!({}));
+    let choice = if matches!(current, SshRoute::Bastion { .. }) {
+        if !confirm("Replace bastion with a direct connection or proxy?", false) {
+            return Ok(current.clone());
+        }
+        prompt("Connection (direct/socks5/http): ")
+    } else {
+        let default = proxy.map_or("none", |(kind, _, _)| kind);
+        prompt_default("Outbound proxy (none/socks5/http)", default)
+    };
+    let default_port = match choice.as_str() {
+        "none" | "direct" => return Ok(SshRoute::Direct {}),
+        "socks5" => 1080,
+        "http" => 8080,
+        _ => return Err(invalid()),
+    };
+    let same_kind = proxy.filter(|(kind, _, _)| *kind == choice);
+    let host = proxy.map_or("127.0.0.1", |(_, host, _)| host);
+    let Some(host) = prompt_default_line("Proxy host", host) else {
+        // Older scripts end before the proxy prompts. Keep an unchanged route.
+        return same_kind.map(|_| current.clone()).ok_or_else(invalid);
+    };
+    let port = same_kind.map_or(default_port, |(_, _, port)| port);
+    let port = prompt_default_line("Proxy port", &port.to_string())
+        .ok_or_else(invalid)?
+        .parse()
+        .map_err(|_| invalid())?;
+    Ok(if choice == "socks5" {
+        SshRoute::Socks5 { host, port }
+    } else {
+        SshRoute::Http { host, port }
+    })
 }
 
 pub(crate) fn prompt_terminal_encoding(current: TerminalEncoding) -> AppResult<TerminalEncoding> {

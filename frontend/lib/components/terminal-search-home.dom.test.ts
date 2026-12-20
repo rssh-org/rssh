@@ -16,7 +16,6 @@ vi.mock("../terminal/environment-wave.ts", async (importOriginal) => ({
 vi.mock("@xterm/xterm", () => ({ Terminal: vi.fn() }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: vi.fn() }));
 vi.mock("@xterm/addon-webgl", () => ({ WebglAddon: vi.fn() }));
-vi.mock("@xterm/addon-search", () => ({ SearchAddon: vi.fn() }));
 vi.mock("@xterm/addon-unicode11", () => ({ Unicode11Addon: vi.fn() }));
 vi.mock("@xterm/addon-image", () => ({ ImageAddon: vi.fn() }));
 
@@ -140,6 +139,21 @@ describe("terminal search beside Home", () => {
     await settle();
     expect(space.defaultPrevented).toBe(true);
     expect(app.activeTab()?.type).toBe("home");
+  });
+
+  it("does not steal focus after a fast pane switch and reactivates on input focus", async () => {
+    const input = target.querySelector<HTMLInputElement>(".search-bar input")!;
+    const home = target.querySelector<HTMLElement>(".home")!.closest<HTMLElement>(".pane")!;
+    app.requestSearch(rootId);
+    await settle();
+    app.setActivePane(homeId);
+    home.focus();
+    await new Promise(requestAnimationFrame);
+    expect(document.activeElement).toBe(home);
+    input.focus();
+    await settle();
+    expect(app.activePaneId()).toBe(rootId);
+    expect(document.activeElement).toBe(input);
   });
 
   it("preserves search until its terminal is focused and then lets Back close it", async () => {

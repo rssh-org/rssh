@@ -6,11 +6,14 @@ mod encoding;
 pub mod forward;
 pub mod known_hosts;
 pub mod prompt;
+pub mod proxy;
 pub mod sftp;
 pub mod transfer;
 
 #[cfg(test)]
 mod auth_tests;
+#[cfg(test)]
+mod proxy_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -123,7 +126,7 @@ pub(crate) mod test_support {
             ),
             secret_store,
             db,
-            lifecycle_sessions: Mutex::new(HashMap::new()),
+            lifecycle_sessions: Default::default(),
             sessions: Mutex::new(HashMap::new()),
             #[cfg(any(windows, macos, linux, ohos))]
             pty_sessions: Mutex::new(HashMap::new()),

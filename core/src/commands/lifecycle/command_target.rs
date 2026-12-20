@@ -41,13 +41,7 @@ fn resolve(
 ) -> AppResult<(uuid::Uuid, SessionKind, OutputTap, Writer)> {
     let registry = locked(&state.lifecycle_sessions)?;
     let missing = || AppError::not_found("session_not_found", json!({"id": id}));
-    let record = registry.get(id).ok_or_else(missing)?;
-    if &record.owner != owner {
-        return Err(AppError::config(
-            "session_owner_mismatch",
-            json!({"id": id}),
-        ));
-    }
+    let record = registry.owned(id, owner)?.ok_or_else(missing)?;
     if record.phase() != SessionPhase::Ready || nonce.is_some_and(|nonce| record.nonce != nonce) {
         return Err(missing());
     }

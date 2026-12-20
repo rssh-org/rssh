@@ -40,6 +40,20 @@ struct Cli {
 enum Cmd {
     /// Print the CLI version
     Version,
+    /// OpenSSH bridge. Stdout is the raw SSH transport.
+    #[command(hide = true)]
+    SshProxy,
+    /// Show SSH, SFTP and port forwards in one running RSSH frontend
+    #[command(
+        after_help = "Read-only. MCP can stay off. Separate system ssh processes are not registered with RSSH."
+    )]
+    Status {
+        #[command(flatten)]
+        selection: commands::mcp::Selection,
+        /// Print a single JSON object, including on failure
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage native AWS discovery sources and browser sign-in (no AWS CLI)
     Aws {
         #[command(subcommand)]
@@ -246,14 +260,36 @@ fn main() {
         .complete();
 
     let cli = Cli::try_parse().unwrap_or_else(|error| {
-        if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("mcp"))
-            && error.use_stderr()
-        {
-            println!("{}", serde_json::json!({"error": {"code": "invalid_arguments", "message": error.to_string()}}));
+        if !error.use_stderr() {
+            error.exit();
+        }
+        let mut args = std::env::args_os().skip(1);
+        let message = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+            Some("mcp") => error.to_string(),
+            Some("status") => {
+                // clap includes the rejected value, which may contain credentials.
+                let hint = "Invalid status arguments. See 'rssh status --help'.";
+                if !args.any(|arg| arg == "--json") {
+                    eprintln!("error: {hint}");
+                    std::process::exit(2);
+                }
+                hint.to_owned()
+            }
+            _ => error.exit(),
+        };
+        println!(
+            "{}",
+            serde_json::json!({"error": {"code": "invalid_arguments", "message": message}})
+        );
+        std::process::exit(1);
+    });
+
+    if let Some(Cmd::Status { selection, json }) = cli.command.as_ref() {
+        if !commands::status::run(selection, *json) {
             std::process::exit(1);
         }
-        error.exit();
-    });
+        return;
+    }
 
     if let Some(Cmd::Mcp { action }) = cli.command.as_ref() {
         let (output, success) = commands::mcp::run(action);
@@ -280,6 +316,10 @@ fn main() {
         println!("{}", rssh_core::CLI_VERSION);
         return;
     }
+    if matches!(cli.command, Some(Cmd::SshProxy)) {
+        helpers::ssh_builder::run_proxy().unwrap_or_else(|e| helpers::die(format_lib_error(&e)));
+        return;
+    }
 
     let data_dir = rssh_core::db::data_dir().unwrap_or_else(|e| {
         eprintln!("error: {}", format_lib_error(&e));
@@ -297,7 +337,9 @@ fn main() {
 
     let result = match cli.command {
         None => commands::ls::cmd_list_profiles(&conn, None),
-        Some(Cmd::Version) => unreachable!("handled before database initialization"),
+        Some(Cmd::Version | Cmd::SshProxy) => {
+            unreachable!("handled before database initialization")
+        }
         Some(Cmd::Aws { action }) => commands::aws::run(&conn, action),
         Some(Cmd::Profile { action }) => match action {
             ProfileCmd::List { query } => commands::ls::cmd_list_profiles(&conn, query.as_deref()),
@@ -326,7 +368,9 @@ fn main() {
             GroupCmd::Rm { name } => commands::group::cmd_rm_group(&conn, &name),
         },
         Some(Cmd::Config { action }) => commands::config::cmd_config(&conn, action),
-        Some(Cmd::Mcp { .. }) => unreachable!("handled before database initialization"),
+        Some(Cmd::Mcp { .. } | Cmd::Status { .. }) => {
+            unreachable!("handled before database initialization")
+        }
         Some(Cmd::Completions { .. }) => unreachable!("handled before database initialization"),
     };
 

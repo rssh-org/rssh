@@ -3,6 +3,7 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import { Terminal } from "@xterm/xterm";
 import TerminalPane from "./TerminalPane.svelte";
 import * as app from "../stores/app.svelte.ts";
+import * as keymap from "../stores/keymap.svelte.ts";
 import * as theme from "../themes/store.svelte.ts";
 import * as runtime from "../stores/runtime.svelte.ts";
 import { setLocale } from "../i18n/index.svelte.ts";
@@ -163,4 +164,68 @@ it("keeps a fully folded block reachable through its unfold menu", async () => {
   await menuAction("Unfold");
   expect(target.querySelector(".fold-label")).toBeNull();
   expect(terminal.buffer.active.getLine(1)?.translateToString(true)).toBe("hello");
+});
+
+it("uses the current search binding with the block bar off and leaves Ctrl+R to xterm", async () => {
+  await app.setCommandBlockBar(false);
+  await settle();
+  const input = terminal.textarea!;
+  const data: string[] = [];
+  const listener = terminal.onData(chunk => data.push(chunk));
+  const press = (key: string, keyCode: number) => input.dispatchEvent(new KeyboardEvent("keydown", {
+    key, code: "Key" + key.toUpperCase(), keyCode, ctrlKey: true, bubbles: true, cancelable: true,
+  }));
+  keymap.setOverride("term.search", { key: "g", ctrl: true });
+  try {
+    press("r", 82);
+    terminal.select(2, 0, 4);
+    press("g", 71);
+    await vi.waitFor(() => expect(document.activeElement).toBe(target.querySelector(".search-bar input")));
+    const field = target.querySelector<HTMLInputElement>(".search-bar input")!;
+    field.value = "hello";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    const results = target.querySelectorAll<HTMLButtonElement>(".search-bar .result");
+    expect(results).toHaveLength(2);
+    results[1].click();
+    await settle();
+    expect(target.querySelector(".xterm-screen .search-halo")).not.toBeNull();
+    expect(terminal.getSelection()).toBe("echo");
+    expect(terminal.getSelectionPosition()?.start).toEqual({ x: 2, y: 0 });
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle();
+    expect(document.activeElement).toBe(input);
+    expect(data).toEqual(["\x12"]);
+    expect(terminal.getSelection()).toBe("echo");
+    expect(target.querySelector(".search-marks")).toBeNull();
+  } finally {
+    listener.dispose();
+    keymap.reset("term.search");
+  }
+});
+
+it.each(["across", "below"])("locates a folded hit with a selection %s the fold", async (position) => {
+  await menuAction("Fold");
+  if (position === "across") terminal.select(2, 0, terminal.cols - 1);
+  else terminal.select(0, 1, 1);
+  app.requestSearch(tabId);
+  await settle();
+  const input = target.querySelector<HTMLInputElement>(".search-bar input")!;
+  input.value = "hello";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  target.querySelectorAll<HTMLButtonElement>(".search-bar .result")[1].click();
+  await settle();
+  expect(target.querySelector(".fold-label")).toBeNull();
+  expect(target.querySelector(".search-halo")).not.toBeNull();
+  if (position === "below") {
+    expect(terminal.getSelection()).toBe("$");
+    expect(terminal.getSelectionPosition()?.start).toEqual({ x: 0, y: 2 });
+  }
+  terminal.select(2, 0, 4);
+  await settle();
+  expect(target.querySelector(".search-halo")).not.toBeNull();
+  input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await settle();
+  expect(terminal.getSelection()).toBe("echo");
 });

@@ -94,6 +94,84 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn session_status_is_read_only_and_scoped_to_one_live_window() {
+    use rssh_core::commands::lifecycle::reserve_generated_resource;
+    use rssh_core::state::SessionKind;
+    let fixture = Fixture::new().await;
+    let control = &fixture.service.control;
+    let query = json!({"method":"session_status","params":{"owner_id":"window-main"}});
+    let empty = json!({
+        "instance_id":control.instance_id, "owner_id":"window-main",
+        "ssh":[], "sftp":[], "forwards":[]
+    });
+    assert_eq!(fixture.raw(&query).await, empty);
+    let reserve = |kind, owner| reserve_generated_resource(&control.state, kind, owner).unwrap();
+    let other = SessionOwner::Window("other".into());
+    control
+        .register(other.clone(), "Other".into(), Arc::new(|_, _| true))
+        .unwrap();
+    let _foreign = reserve(SessionKind::Ssh, other);
+    let _telnet = reserve(SessionKind::Telnet, fixture.owner.clone());
+    let ssh = reserve(SessionKind::Ssh, fixture.owner.clone());
+    let sftp = reserve(SessionKind::Sftp, fixture.owner.clone());
+    let forward = reserve(SessionKind::Forward, fixture.owner.clone());
+    let status = fixture.raw(&query).await;
+    for (kind, field, id) in [
+        ("ssh", "session_id", ssh.id()),
+        ("sftp", "sftp_id", sftp.id()),
+        ("forwards", "active_id", forward.id()),
+    ] {
+        assert_eq!(status[kind].as_array().unwrap().len(), 1);
+        assert_eq!(status[kind][0][field], id);
+        assert_eq!(status[kind][0]["phase"], "pending");
+    }
+    drop((ssh, sftp, forward));
+    assert_eq!(fixture.raw(&query).await, empty);
+    assert!(fixture.events.lock().unwrap().is_empty());
+    assert!(control
+        .state
+        .agent_bridge
+        .endpoint(&fixture.owner)
+        .unwrap()
+        .is_none());
+    let connection = fixture.start(&fixture.owner).await;
+    assert_eq!(fixture.raw(&query).await, empty);
+    assert_eq!(
+        fixture
+            .call(ControlRequest::Status {
+                owner_id: "window-main".into()
+            })
+            .await["connection"],
+        connection
+    );
+    control.unregister(&fixture.owner);
+    assert_eq!(
+        fixture.raw(&query).await["error"]["code"],
+        "mcp_owner_unavailable"
+    );
+}
+
+#[tokio::test]
+async fn oversized_session_status_returns_an_error_instead_of_partial_results() {
+    use rssh_core::commands::lifecycle::reserve_generated_resource;
+    use rssh_core::state::SessionKind;
+    let fixture = Fixture::new().await;
+    let state = &fixture.service.control.state;
+    let _pending: Vec<_> = (0..1200)
+        .map(|_| {
+            reserve_generated_resource(state, SessionKind::Ssh, fixture.owner.clone()).unwrap()
+        })
+        .collect();
+    let result = fixture
+        .call(ControlRequest::SessionStatus {
+            owner_id: "window-main".into(),
+        })
+        .await;
+    assert_eq!(result["error"]["code"], "session_status_too_large");
+    assert!(result.get("ssh").is_none());
+}
+
+#[tokio::test]
 async fn discovers_empty_windows_and_bootstraps_the_existing_mcp_endpoint() {
     let fixture = Fixture::new().await;
     let control = &fixture.service.control;
@@ -515,4 +593,71 @@ async fn control_lifecycle_does_not_access_an_unavailable_secret_store() {
             .descriptors
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn startup_only_removes_abandoned_control_endpoints() {
+    let first = Fixture::new().await;
+    let state = first.service.control.state.clone();
+    let directory = mcp_control::descriptor_dir(&state.data_dir);
+    let dead_pid = {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        child.id()
+    };
+    let publish = |pid| {
+        let instance_id = uuid::Uuid::new_v4().to_string();
+        let endpoint = native_transport().endpoint(&instance_id).unwrap();
+        let descriptor = ControlDescriptor {
+            version: CONTROL_VERSION,
+            instance_id,
+            pid,
+            endpoint,
+            host: "headless".into(),
+        };
+        mcp_control::publish_descriptor(&state.data_dir, &descriptor).unwrap();
+        descriptor
+    };
+    let missing = publish(dead_pid);
+    let alive = publish(std::process::id());
+    let replaced = publish(dead_pid);
+    let _listener = native_transport().bind(&replaced.endpoint).await.unwrap();
+    let damaged = directory.join("broken.json");
+    std::fs::write(&damaged, b"{").unwrap();
+
+    #[cfg(any(macos, linux))]
+    let refused = {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        let descriptor = publish(dead_pid);
+        drop(UnixListener::bind(&descriptor.endpoint).unwrap());
+        std::fs::set_permissions(&descriptor.endpoint, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        descriptor
+    };
+
+    let second = ControlService::start(state.clone(), "headless")
+        .await
+        .unwrap();
+    let registered = |id: &str| directory.join(format!("{id}.json")).exists();
+    #[cfg(any(macos, linux))]
+    {
+        let socket = std::path::Path::new(&refused.endpoint);
+        let leftover = socket.exists();
+        if leftover {
+            std::fs::remove_file(socket).unwrap();
+        }
+        assert!(!leftover);
+        assert!(!registered(&refused.instance_id));
+    }
+    assert!(!registered(&missing.instance_id));
+    assert!(registered(&first.service.control.instance_id));
+    assert!(registered(&second.control.instance_id));
+    assert!(registered(&alive.instance_id));
+    assert!(registered(&replaced.instance_id));
+    assert!(damaged.exists());
+    assert!(first.call(ControlRequest::Targets).await["targets"].is_array());
 }

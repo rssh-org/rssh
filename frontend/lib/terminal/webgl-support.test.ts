@@ -15,10 +15,10 @@ const { terminal, addon, disposeAddon, host, context } = vi.hoisted(() => ({
 vi.mock("@xterm/xterm", () => ({
   Terminal: vi.fn(function () { return terminal; }),
 }));
-vi.mock("@xterm/addon-webgl", () => ({
+vi.mock("./webgl-addon", () => ({
+  disposeWebglAddon: disposeAddon,
   WebglAddon: vi.fn(function () { return addon; }),
 }));
-vi.mock("./webgl-addon", () => ({ disposeWebglAddon: disposeAddon }));
 
 describe("assertWebglAvailable", () => {
   const listeners = new Map<string, EventListener>();

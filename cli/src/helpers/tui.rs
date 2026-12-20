@@ -17,16 +17,19 @@ pub fn prompt(label: &str) -> String {
 }
 
 pub fn prompt_default(label: &str, default: &str) -> String {
+    prompt_default_line(label, default).unwrap_or_else(|| default.to_string())
+}
+
+/// Enter accepts the default; EOF means the input was interrupted.
+pub fn prompt_default_line(label: &str, default: &str) -> Option<String> {
     eprint!("{} [{}]: ", label, default);
     io::stderr().flush().unwrap();
     let mut buf = String::new();
-    io::stdin().read_line(&mut buf).unwrap();
-    let val = buf.trim();
-    if val.is_empty() {
-        default.to_string()
-    } else {
-        val.to_string()
+    if io::stdin().read_line(&mut buf).unwrap() == 0 {
+        return None;
     }
+    let val = buf.trim();
+    Some(if val.is_empty() { default } else { val }.to_string())
 }
 
 pub fn prompt_optional(label: &str) -> Option<String> {

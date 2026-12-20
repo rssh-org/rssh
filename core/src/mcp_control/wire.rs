@@ -24,6 +24,7 @@ pub enum ControlRequest {
     Start { owner_id: String },
     Stop { owner_id: String },
     Status { owner_id: String },
+    SessionStatus { owner_id: String },
 }
 
 /// Read exactly one u32 big-endian length-prefixed JSON frame. The bound is

@@ -38,7 +38,7 @@ use crate::db::{
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    Credential, Forward, ForwardRule, Group, HighlightRule, Profile, SerialProfile, Snippet,
+    Credential, Forward, ForwardRule, Group, HighlightRule, ProfileInput, SerialProfile, Snippet,
     TelnetProfile,
 };
 use crate::secret::{cred_secret_key, telnet_login_script_key, SecretStore};
@@ -166,12 +166,12 @@ pub fn merge_import(db: &Db, ss: &dyn SecretStore, data_dir: &Path, data: &Value
     }
     if let Some(arr) = data["profiles"].as_array() {
         for item in arr {
-            match serde_json::from_value::<Profile>(item.clone()) {
-                Ok(p) => {
-                    if let Err(e) = profile::insert(db, &p) {
+            match serde_json::from_value::<ProfileInput>(item.clone()) {
+                Ok(mut input) => {
+                    if let Err(e) = profile::write_input(db, &mut input, profile::Write::Upsert) {
                         errors.push(ImportError {
                             kind: "profile",
-                            name: Some(p.name),
+                            name: Some(input.profile.name),
                             code: e.code().to_string(),
                         });
                     }
@@ -783,7 +783,7 @@ fn build_payload_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::CredentialType;
+    use crate::models::{CredentialType, Profile};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -836,7 +836,7 @@ mod tests {
             host: "h.example".into(),
             port: 22,
             credential_id: cred_id.into(),
-            bastion_profile_id: None,
+            route: crate::models::SshRoute::Direct {},
             init_command: None,
             group_id: None,
             terminal_encoding: Default::default(),
@@ -990,6 +990,75 @@ mod tests {
                 exported["profiles"]
             );
         }
+    }
+
+    #[test]
+    fn route_sync_reads_legacy_profiles_and_exports_only_route() {
+        let (db, ss, dir) = fixture();
+        let import = |p: &Value| merge_import(&db, &ss, dir.path(), &json!({ "profiles": [p] }));
+        let mut p =
+            json!({"id":"p", "name":"P", "host":"h.example", "port":22, "credential_id":"c"});
+        let mut legacy = p.clone();
+        let route =
+            || serde_json::to_value(profile::get(&db, "p").unwrap()).unwrap()["route"].clone();
+        import(&legacy).unwrap();
+        assert_eq!(route(), json!({"kind":"direct"}));
+        legacy["bastion_profile_id"] = json!("jump");
+        import(&legacy).unwrap();
+        assert_eq!(route(), json!({"kind":"bastion","profile_id":"jump"}));
+        legacy["bastion_profile_id"] = Value::Null;
+        import(&legacy).unwrap();
+        assert_eq!(route(), json!({"kind":"direct"}));
+
+        let proxy = json!({"kind":"socks5","host":"proxy","port":10808});
+        p["route"] = proxy.clone();
+        import(&p).unwrap();
+        for mut preview in [legacy.clone(), p.clone()] {
+            preview["proxy"] = proxy.clone();
+            assert!(import(&preview).is_err());
+        }
+        legacy["name"] = json!("renamed");
+        import(&legacy).unwrap();
+        for mode in [
+            ExportMode::LocalBackup,
+            ExportMode::RemotePush(read_sync_prefs(&db).unwrap()),
+        ] {
+            let output = build_payload(&db, &ss, dir.path(), &mode).unwrap();
+            let row = &output["profiles"][0];
+            assert_eq!(row["name"], "renamed");
+            assert_eq!(row["route"], proxy);
+            assert!(row.get("proxy").is_none() && row.get("bastion_profile_id").is_none());
+        }
+        legacy["route"] = json!({"kind":"direct"});
+        assert!(import(&legacy).is_err());
+        for invalid in [
+            Value::Null,
+            json!({"kind":"bogus"}),
+            json!({"kind":"direct","profile_id":"jump"}),
+            json!({"kind":"http","host":"proxy","port":8080,"unknown":true}),
+            json!({"kind":"bastion","profile_id":"jump","host":"proxy"}),
+        ] {
+            p["route"] = invalid;
+            assert!(import(&p).is_err());
+        }
+        assert!(import(&json!([
+            "p",
+            "P",
+            "h.example",
+            22,
+            "c",
+            null,
+            proxy,
+            null,
+            "utf-8",
+            null,
+            {}
+        ]))
+        .is_err());
+        assert_eq!(route(), proxy);
+        p["route"] = json!({"kind":"direct"});
+        import(&p).unwrap();
+        assert_eq!(route(), p["route"]);
     }
 
     #[test]

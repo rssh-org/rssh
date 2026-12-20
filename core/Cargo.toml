@@ -24,6 +24,8 @@ encoding_rs = { workspace = true }
 # resolve against stable pkcs5/pkcs8/ed25519 now — the 0.60-era local
 # exact-pins are gone with it.
 russh = "0.62.7"
+tokio-socks = "0.5.3"
+httparse = "1"
 tokio = { workspace = true, features = ["sync", "macros", "net", "io-util", "rt", "process", "time", "fs", "rt-multi-thread"] }
 async-trait = { workspace = true }
 
@@ -105,3 +107,7 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 [dev-dependencies]
 mockito = "1.7.2"
+# The 0.62.7 server clears partial_success for password and signed public keys.
+# Exercise the production client against a server that sends the flag intact.
+russh-server = { package = "russh", version = "0.65.1", default-features = false, features = ["aws-lc-rs"] }
+tokio = { workspace = true, features = ["test-util"] }

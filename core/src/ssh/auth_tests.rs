@@ -1,16 +1,21 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use russh::keys::ssh_key::{private::Ed25519Keypair, Cipher, Kdf, LineEnding};
 use russh::keys::PrivateKey;
+use russh_server::{server, MethodKind, MethodSet};
 use serde_json::{json, Value};
 
 use crate::commands::lifecycle::reserve_resource;
+use crate::commands::session::{ssh_auth_cancel, ssh_auth_respond};
 use crate::error::AppResult;
+use crate::models::{Credential, CredentialType};
 use crate::state::{AppState, SessionKind, SessionOwner};
 
-use super::auth::decode_key_with_prompt;
+use super::auth::{authenticate, decode_key_with_prompt};
+use super::client::{default_client_config, null_logger, ssh_connect_stream, DialCtx, SshHandler};
 use super::prompt::AuthCtx;
 use super::test_support::headless_host;
 
@@ -19,7 +24,7 @@ const CACHE_KEY: &str = "cred:test-encrypted-key";
 const PROMPT: &str = "Enter passphrase for test key: ";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-fn test_key() -> PrivateKey {
+pub(super) fn test_key() -> PrivateKey {
     Ed25519Keypair::from_seed(&[7; 32]).into()
 }
 
@@ -274,4 +279,278 @@ async fn malformed_encrypted_block_is_not_mistaken_for_an_incorrect_passphrase()
     assert!(run.cache_at_prompts.is_empty());
     assert!(run.feedback.is_empty());
     assert_eq!(run.cache_after, None);
+}
+
+struct MfaServer {
+    next: MethodSet,
+    first_accepted: bool,
+}
+
+impl MfaServer {
+    fn factor(&mut self, accepted: bool) -> server::Auth {
+        if accepted && (self.next.is_empty() || self.first_accepted) {
+            return server::Auth::Accept;
+        }
+        self.first_accepted = accepted;
+        server::Auth::Reject {
+            proceed_with_methods: Some(self.next.clone()),
+            partial_success: accepted,
+        }
+    }
+}
+
+impl server::Handler for MfaServer {
+    type Error = russh_server::Error;
+
+    async fn auth_password(&mut self, user: &str, pw: &str) -> Result<server::Auth, Self::Error> {
+        Ok(self.factor(user == "alice" && pw == "test password"))
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: server::VerifiedPublicKey<'_>,
+    ) -> Result<server::Auth, Self::Error> {
+        let valid = key.public_key == test_key().public_key()
+            || key.public_key == second_key().public_key();
+        Ok(self.factor(user == "alice" && valid))
+    }
+
+    async fn auth_keyboard_interactive(
+        &mut self,
+        user: &str,
+        _: &str,
+        response: Option<server::Response<'_>>,
+    ) -> Result<server::Auth, Self::Error> {
+        // An unexpected request must be distinguishable from an ordinary rejection.
+        let offered = self.first_accepted && self.next.contains(&MethodKind::KeyboardInteractive);
+        if user != "interactive" && !(user == "alice" && offered) {
+            return Err(russh_server::Error::Inconsistent);
+        }
+        let Some(mut answers) = response else {
+            return Ok(server::Auth::Partial {
+                name: "Login".into(),
+                instructions: "Verify account".into(),
+                prompts: vec![].into(),
+            });
+        };
+        let Some(device) = answers.next() else {
+            return Ok(server::Auth::Partial {
+                name: "OTP".into(),
+                instructions: "".into(),
+                prompts: vec![("Device: ".into(), true), ("Code: ".into(), false)].into(),
+            });
+        };
+        Ok(if device == "phone" && answers.eq(["123456"]) {
+            server::Auth::Accept
+        } else {
+            server::Auth::reject()
+        })
+    }
+}
+
+pub(super) fn second_key() -> PrivateKey {
+    Ed25519Keypair::from_seed(&[8; 32]).into()
+}
+
+pub(super) async fn mfa_client(next: &[MethodKind]) -> russh::client::Handle<SshHandler> {
+    let dir = tempfile::tempdir().unwrap();
+    let known_hosts_path = dir.path().join("known_hosts");
+    let key: PrivateKey = Ed25519Keypair::from_seed(&[22; 32]).into();
+    russh::keys::known_hosts::learn_known_hosts_path(
+        "mfa.test",
+        22,
+        key.public_key(),
+        &known_hosts_path,
+    )
+    .unwrap();
+    let (client, sshd) = tokio::io::duplex(65_536);
+    let handler = MfaServer {
+        next: MethodSet::from(next),
+        first_accepted: false,
+    };
+    tokio::spawn(async move {
+        let config = server::Config {
+            keys: vec![key],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        };
+        let running = server::run_stream(Arc::new(config), sshd, handler)
+            .await
+            .unwrap();
+        let _ = running.await;
+    });
+    let dial = DialCtx {
+        config: default_client_config(),
+        known_hosts_path,
+        timeout_secs: TIMEOUT.as_secs(),
+        log: null_logger(),
+        prompt_ctx: None,
+        verified_key: None,
+    };
+    ssh_connect_stream(dial, client, "mfa.test".into(), 22)
+        .await
+        .unwrap()
+        .0
+}
+
+fn password_credential() -> Credential {
+    Credential {
+        id: "test".into(),
+        name: "test".into(),
+        username: "alice".into(),
+        credential_type: CredentialType::Password,
+        secret: Some("test password".into()),
+        save_to_remote: false,
+    }
+}
+
+fn key_credential() -> Credential {
+    Credential {
+        credential_type: CredentialType::Key,
+        secret: Some(test_key().to_openssh(LineEnding::LF).unwrap().to_string()),
+        ..password_credential()
+    }
+}
+
+enum OtpReply {
+    Code(&'static str),
+    Cancel,
+    Timeout,
+}
+
+async fn terminal_login(
+    credential: Credential,
+    next: &[MethodKind],
+    reply: Option<OtpReply>,
+) -> AppResult<()> {
+    let mut client = mfa_client(next).await;
+    let (app, mut events) = headless_host();
+    let state = app.state();
+    let id = uuid::Uuid::new_v4().to_string();
+    let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
+    let _reservation = reserve_resource(state, &id, SessionKind::Ssh, owner.clone()).unwrap();
+    let ctx = AuthCtx {
+        app: app.clone(),
+        resource_id: id.clone(),
+        prompt_id: id.clone(),
+        owner: owner.clone(),
+    };
+    let login = authenticate(&mut client, credential, Some(&ctx));
+    let Some(reply) = reply else {
+        let result = tokio::time::timeout(TIMEOUT, login).await.unwrap();
+        assert!(events.try_recv().is_err());
+        return result;
+    };
+    tokio::pin!(login);
+    let mut nonces = HashSet::new();
+    for expected in [
+        json!({"name":"Login", "instructions":"Verify account", "prompts":[]}),
+        json!({"name":"OTP", "instructions":"", "prompts":[
+            {"prompt":"Device: ", "echo":true}, {"prompt":"Code: ", "echo":false}
+        ]}),
+    ] {
+        let (event, payload) = tokio::select! {
+            result = &mut login => panic!("authentication ended before challenge: {result:?}"),
+            event = tokio::time::timeout(TIMEOUT, events.recv()) => event.unwrap().unwrap(),
+        };
+        assert_eq!(event, format!("ssh:auth_prompt:{id}"));
+        assert_eq!(payload, expected);
+        assert!(nonces.insert(state.auth_waiters.lock().unwrap()[&id].nonce));
+        if expected["prompts"] == json!([]) {
+            ssh_auth_respond(owner.clone(), state, id.clone(), vec![])
+                .await
+                .unwrap();
+        }
+    }
+    match reply {
+        OtpReply::Code(code) => {
+            ssh_auth_respond(owner, state, id, vec!["phone".into(), code.into()])
+                .await
+                .unwrap();
+        }
+        OtpReply::Cancel => ssh_auth_cancel(owner, state, id).await.unwrap(),
+        OtpReply::Timeout => {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(121)).await;
+        }
+    }
+    let result = tokio::time::timeout(TIMEOUT, login).await.unwrap();
+    assert!(state.auth_waiters.lock().unwrap().is_empty());
+    assert!(state.passphrase_cache.lock().unwrap().is_empty());
+    assert!(events.try_recv().is_err());
+    result
+}
+
+#[tokio::test]
+async fn single_factor_logins_succeed_without_a_prompt() {
+    for credential in [key_credential(), password_credential()] {
+        terminal_login(credential, &[], None).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn key_password_and_explicit_interactive_support_multiple_rounds() {
+    let interactive = Credential {
+        username: "interactive".into(),
+        credential_type: CredentialType::Interactive,
+        secret: None,
+        ..password_credential()
+    };
+    for credential in [key_credential(), password_credential(), interactive] {
+        terminal_login(
+            credential,
+            &[MethodKind::KeyboardInteractive],
+            Some(OtpReply::Code("123456")),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn rejection_or_missing_keyboard_interactive_does_not_start_a_challenge() {
+    let mut wrong = password_credential();
+    wrong.secret = Some("wrong".into());
+    let mut wrong_key = key_credential();
+    wrong_key.secret = super::test_support::echo_ssh_credential().secret;
+    for (credential, next) in [
+        (wrong, MethodKind::KeyboardInteractive),
+        (wrong_key, MethodKind::KeyboardInteractive),
+        (key_credential(), MethodKind::Password),
+    ] {
+        let err = terminal_login(credential, &[next], None).await.unwrap_err();
+        assert_eq!(err.code(), "ssh_auth_rejected");
+    }
+}
+
+#[tokio::test]
+async fn partial_success_without_a_terminal_fails_immediately() {
+    let mut client = mfa_client(&[MethodKind::KeyboardInteractive]).await;
+    let err = tokio::time::timeout(TIMEOUT, authenticate(&mut client, key_credential(), None))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code(), "ssh_interactive_requires_terminal");
+}
+
+#[tokio::test]
+async fn otp_rejection_cancellation_and_timeout_end_the_attempt() {
+    for (reply, code) in [
+        (OtpReply::Code("wrong"), "ssh_auth_rejected"),
+        (OtpReply::Cancel, "ssh_user_cancelled_auth"),
+        (OtpReply::Timeout, "ssh_kbi_timeout"),
+    ] {
+        assert_eq!(
+            terminal_login(
+                password_credential(),
+                &[MethodKind::KeyboardInteractive],
+                Some(reply)
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            code
+        );
+    }
 }

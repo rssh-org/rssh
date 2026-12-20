@@ -21,6 +21,7 @@ pub mod session;
 pub mod settings;
 pub mod sftp;
 pub mod sftp_transfer;
+pub mod status;
 pub mod sync;
 pub mod telnet;
 pub mod update;

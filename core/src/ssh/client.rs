@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration};
 
 use crate::error::{locked, AppError, AppResult};
-use crate::models::{Credential, Profile, TerminalEncoding};
+use crate::models::{Credential, Profile, SshRoute, TerminalEncoding};
 use crate::terminal::capture::OutputTap;
 use crate::terminal::recorder::Recorder;
 
@@ -601,7 +601,26 @@ where
     Ok((handle, fwd))
 }
 
-/// 通过堡垒机链建立到 target 的 SSH 连接。链空则直连 target。
+/// Only the first SSH hop opens a local socket. Always verify the SSH
+/// server's host and port, even when the socket is connected to a proxy.
+async fn connect_entry(
+    ctx: DialCtx,
+    entry: &Profile,
+) -> AppResult<(client::Handle<SshHandler>, ForwardedChannelRouter)> {
+    if matches!(entry.route, SshRoute::Direct {}) {
+        return ssh_connect_with_forward(ctx, entry.host.clone(), entry.port).await;
+    }
+    let Some((kind, host, port)) = entry.route.proxy() else {
+        // A resolved entry cannot depend on another bastion.
+        return Err(AppError::config("ssh_route_invalid", json!({})));
+    };
+    (ctx.log)(format!("Using {kind} proxy {host}:{port} ..."));
+    let stream =
+        super::proxy::connect(&entry.route, &entry.host, entry.port, ctx.timeout_secs).await?;
+    ssh_connect_stream(ctx, stream, entry.host.clone(), entry.port).await
+}
+
+/// 通过堡垒机链建立到 target 的 SSH 连接。链空则 target 为首跳。
 /// 链中每一跳直接 authenticate；target 的 authenticate 由调用方负责。
 /// 返回 `(target_handle, target_fwd_sender)` —— remote 转发用 fwd_sender，其余可丢弃。
 ///
@@ -620,19 +639,16 @@ pub async fn establish_via_chain(
     verified_key: Option<Arc<StdMutex<Option<String>>>>,
 ) -> AppResult<(client::Handle<SshHandler>, ForwardedChannelRouter)> {
     if bastion_chain.is_empty() {
-        let target_host = target_profile.host.clone();
-        let target_port = target_profile.port;
         log(format!(
             "TCP connecting to {}:{} ...",
-            target_host, target_port
+            target_profile.host, target_profile.port
         ));
-        let (h, fwd) = ssh_connect_with_forward(
+        let (h, fwd) = connect_entry(
             DialCtx {
                 verified_key: verified_key.clone(),
                 ..dial_ctx_for_profile(&target_profile, &known_hosts_path, timeout_secs, &log, ctx)
             },
-            target_host,
-            target_port,
+            &target_profile,
         )
         .await?;
         log("TCP connected. SSH handshake OK.".to_owned());
@@ -642,16 +658,13 @@ pub async fn establish_via_chain(
     let mut hops = bastion_chain.into_iter();
     let (first_p, first_c) = hops.next().unwrap();
     let first_name = first_p.name.clone();
-    let first_host = first_p.host.clone();
-    let first_port = first_p.port;
     log(format!(
         "Connecting to bastion {} ({}:{}) ...",
-        first_name, first_host, first_port
+        first_name, first_p.host, first_p.port
     ));
-    let mut hop = ssh_connect(
+    let (mut hop, _) = connect_entry(
         dial_ctx_for_profile(&first_p, &known_hosts_path, timeout_secs, &log, ctx),
-        first_host,
-        first_port,
+        &first_p,
     )
     .await?;
     log(format!(
@@ -809,7 +822,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port,
                 credential_id: "credential".into(),
-                bastion_profile_id: None,
+                route: SshRoute::Direct {},
                 init_command: None,
                 terminal_encoding: crate::models::TerminalEncoding::Gbk,
                 group_id: None,
@@ -908,7 +921,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 0,
                 credential_id: "credential".into(),
-                bastion_profile_id: None,
+                route: SshRoute::Direct {},
                 init_command: Some("echo 😀".into()),
                 terminal_encoding: TerminalEncoding::Gbk,
                 group_id: None,
@@ -980,6 +993,8 @@ pub struct VerifiedSshIdentity {
 pub struct SessionHandle {
     pub(crate) output: OutputTap,
     pub(crate) tunnel_cleanup: Option<crate::resource::CleanupHandle>,
+    /// A document-defined SSM port can be unknown even though known_hosts needs a port.
+    pub(crate) target_port: Option<u16>,
     tx: mpsc::UnboundedSender<SessionCmd>,
     ssh_handle: SshHandle,
     terminal_encoding: TerminalEncoding,
@@ -1139,7 +1154,11 @@ pub async fn connect(params: ConnectParams) -> AppResult<ConnectResult> {
 
 pub(crate) async fn connect_with_stream(
     params: ConnectParams,
-    tunnel: Option<(tokio::io::DuplexStream, crate::resource::CleanupHandle)>,
+    tunnel: Option<(
+        tokio::io::DuplexStream,
+        crate::resource::CleanupHandle,
+        Option<u16>,
+    )>,
 ) -> AppResult<ConnectResult> {
     // Both GUI and headless adapters send the init command after connect but
     // before lifecycle activation. Reject it here before opening any shell.
@@ -1184,8 +1203,8 @@ pub(crate) async fn connect_with_stream(
 
     let verified_key = Arc::new(StdMutex::new(None));
     let username = credential.username.clone();
-    let (mut handle, tunnel_cleanup) = match tunnel {
-        Some((stream, cleanup)) => {
+    let (mut handle, tunnel_cleanup, target_port) = match tunnel {
+        Some((stream, cleanup, port)) => {
             log(format!("SSH handshake over SSM with {} ...", profile.name));
             let mut dial = dial_ctx_for_profile(
                 &profile,
@@ -1197,7 +1216,7 @@ pub(crate) async fn connect_with_stream(
             dial.verified_key = Some(verified_key.clone());
             let (handle, _) =
                 ssh_connect_stream(dial, stream, profile.host.clone(), profile.port).await?;
-            (handle, Some(cleanup))
+            (handle, Some(cleanup), port)
         }
         None => {
             let (handle, _) = establish_via_chain(
@@ -1210,7 +1229,7 @@ pub(crate) async fn connect_with_stream(
                 Some(verified_key.clone()),
             )
             .await?;
-            (handle, None)
+            (handle, None, Some(profile.port))
         }
     };
 
@@ -1294,6 +1313,7 @@ pub(crate) async fn connect_with_stream(
         handle: SessionHandle {
             output,
             tunnel_cleanup,
+            target_port,
             tx,
             ssh_handle,
             terminal_encoding,

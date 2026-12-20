@@ -34,7 +34,8 @@ pub enum SessionOwner {
     Headless(uuid::Uuid),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SessionPhase {
     Pending,
     Ready,
@@ -114,7 +115,7 @@ pub struct AppState {
     pub aws_auth: Arc<crate::aws::auth::AwsAuth>,
     /// Single source of truth for connection identity, ownership and lifecycle.
     /// Typed handle maps below contain Ready handles only.
-    pub lifecycle_sessions: Mutex<HashMap<String, SessionRecord>>,
+    pub lifecycle_sessions: Mutex<crate::commands::lifecycle::SessionRegistry>,
     pub sessions: Mutex<HashMap<String, SessionHandle>>,
     /// Native AWS Session Manager transport has no local PTY dependency.
     pub ssm_sessions: Mutex<HashMap<String, crate::aws::ssm::SsmHandle>>,
@@ -187,7 +188,7 @@ impl AppState {
             )?),
             db,
             secret_store: secrets.store,
-            lifecycle_sessions: Mutex::new(HashMap::new()),
+            lifecycle_sessions: Default::default(),
             sessions: Mutex::new(HashMap::new()),
             ssm_sessions: Mutex::new(HashMap::new()),
             #[cfg(any(windows, macos, linux, ohos))]

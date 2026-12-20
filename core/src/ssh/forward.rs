@@ -29,6 +29,7 @@ pub struct ConnTarget {
 }
 
 pub struct ForwardHandle {
+    pub(crate) forward_id: String,
     runtime: tokio::runtime::Handle,
     /// Present while this value owns the detached task. `stop()` transfers
     /// cancellation to the grace-period timer; an ordinary drop aborts now.
@@ -46,6 +47,7 @@ pub struct ForwardHandle {
 
 impl ForwardHandle {
     fn from_task(
+        forward_id: String,
         task: tokio::task::JoinHandle<()>,
         disconnect: Arc<Notify>,
         rules: Vec<Arc<RuleControl>>,
@@ -53,6 +55,7 @@ impl ForwardHandle {
         connected: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         Self {
+            forward_id,
             runtime: tokio::runtime::Handle::current(),
             abort: Some(task.abort_handle()),
             disconnect,
@@ -95,7 +98,7 @@ pub struct ForwardStats {
     pub rules: Vec<ForwardRuleStats>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ForwardRuleStatus {
     Starting,
@@ -951,7 +954,7 @@ pub async fn start(forward: Forward, target: ConnTarget) -> AppResult<ForwardHan
     });
 
     Ok(ForwardHandle::from_task(
-        task, disconnect, controls, commands, connected,
+        forward.id, task, disconnect, controls, commands, connected,
     ))
 }
 
@@ -974,12 +977,66 @@ mod tests {
     fn test_handle(task: tokio::task::JoinHandle<()>, disconnect: Arc<Notify>) -> ForwardHandle {
         let (commands, _commands_rx) = tokio::sync::mpsc::unbounded_channel();
         ForwardHandle::from_task(
+            "test-forward".into(),
             task,
             disconnect,
             Vec::new(),
             commands,
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
         )
+    }
+
+    #[tokio::test]
+    async fn session_status_reports_bound_ports_and_omits_raw_rule_errors() {
+        use crate::commands::lifecycle::{reserve_generated_resource, ReadySession};
+        use crate::state::{SessionKind, SessionOwner};
+        let (app, _) = crate::ssh::test_support::headless_host();
+        let owner = SessionOwner::Window("main".into());
+        let reservation =
+            reserve_generated_resource(app.state(), SessionKind::Forward, owner.clone()).unwrap();
+        let id = reservation.id().to_owned();
+        let mut handle = test_handle(
+            tokio::spawn(std::future::pending()),
+            Arc::new(Notify::new()),
+        );
+        for (kind, status, port) in [
+            (ForwardType::Local, ForwardRuleStatus::Active, Some(49152)),
+            (ForwardType::Remote, ForwardRuleStatus::Active, Some(49153)),
+            (ForwardType::Dynamic, ForwardRuleStatus::Stopped, None),
+            (ForwardType::Local, ForwardRuleStatus::Error, None),
+        ] {
+            let rule = Arc::new(RuleControl::new(ForwardRule {
+                forward_type: kind,
+                local_port: if kind == ForwardType::Remote { 8080 } else { 0 },
+                remote_host: if status == ForwardRuleStatus::Active {
+                    "db".into()
+                } else {
+                    "user:password@db".into()
+                },
+                remote_port: if kind == ForwardType::Local { 5432 } else { 0 },
+            }));
+            rule.set_state(status, port, Some("private diagnostic".into()));
+            handle.rules.push(rule);
+        }
+        reservation.activate(ReadySession::Forward(handle)).unwrap();
+        let snapshot = crate::commands::status::session_status(app.state(), &owner).unwrap();
+        let forward = &json!(snapshot.forwards)[0];
+        assert_eq!(forward["active_id"], id);
+        assert_eq!(forward["forward_id"], "test-forward");
+        assert_eq!(forward["connected"], true);
+        let rules = &forward["rules"];
+        assert_eq!(rules[0]["effective_port"], 49152);
+        assert_eq!(rules[0]["target_port"], 5432);
+        assert_eq!(rules[0]["requested_port"], 0);
+        assert_eq!(rules[1]["effective_port"], 49153);
+        assert_eq!(rules[1]["target_port"], 8080);
+        assert_eq!(rules[1]["requested_port"], 0);
+        assert_eq!(rules[1]["type"], "remote");
+        assert_eq!(rules[2]["status"], "stopped");
+        assert_eq!(rules[2]["effective_port"], serde_json::Value::Null);
+        assert_eq!(rules[3]["status"], "error");
+        assert!(!forward.to_string().contains("private diagnostic"));
+        assert!(!forward.to_string().contains("password"));
     }
 
     #[tokio::test]
@@ -1005,6 +1062,7 @@ mod tests {
         let task = tokio::spawn(std::future::pending::<()>());
         let (commands, _commands_rx) = tokio::sync::mpsc::unbounded_channel();
         let handle = ForwardHandle::from_task(
+            "test-forward".into(),
             task,
             Arc::new(Notify::new()),
             vec![first, second],
