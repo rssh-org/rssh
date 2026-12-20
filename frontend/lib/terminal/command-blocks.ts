@@ -9,10 +9,10 @@
  * Rules:
  *   1. Enter mode: Enter in normal buffer closes the previous block and opens
  *      a new one. This remains the deterministic default.
- *   2. Prompt mode: after startup or a submitted Enter, inspect only the
+ *   2. Prompt mode: after startup, Enter or Ctrl+C, inspect only the
  *      current logical cursor line after xterm parses output. The candidate
  *      must be a new line containing only a recognized prompt; detection then
- *      stays latched off until another Enter.
+ *      stays latched off until the next submission or interrupt.
  *   3. On switching to alternate buffer (vim/top/less/tmux) → close current
  *      and ignore alternate-buffer writes. Prompt mode can finish an existing
  *      wait when the normal buffer returns.
@@ -128,14 +128,21 @@ export function createCommandBlockTracker(
     const line = logicalLine(term.buffer.active, term.cols, start.line);
     if (!line) return;
     const prompt = detectPrompt(line.text);
-    const command = prompt && line.text.slice(prompt.end).trimStart();
+    // Bash and zsh continuation prompts can precede arbitrary text, as can
+    // a bare ">" in an interactive program. Keep those replies out of history.
+    if (!prompt || /^(?:heredoc|quote|dquote|bquote|cmdsubst)?>$/.test(line.text.slice(0, prompt.end))) return;
+    const command = line.text.slice(prompt.end).trimStart();
     if (command) history.record(command);
   };
   if (history) disposables.push(term.onLineFeed(recordPendingCommand));
 
   const splitAt = (startOffset = 0) => {
-    // Some shells position the cursor directly instead of sending LF.
-    recordPendingCommand();
+    // Some shells move down without LF. A second Enter on the same logical
+    // line can arrive before the first command has finished echoing.
+    const buf = term.buffer.active;
+    if (pendingCommand && logicalStart(buf, buf.baseY + buf.cursorY) > pendingCommand.start.line) {
+      recordPendingCommand();
+    }
     closeCurrent(startOffset - 1);
     openNew(startOffset);
   };
@@ -177,6 +184,7 @@ export function createCommandBlockTracker(
   disposables.push(
     term.onData((data: string) => {
       if (term.buffer.active.type === "alternate") return;
+      if (splitMode === "prompt" && data === "\x03") waitForReturnedPrompt();
       for (const ch of data) if (ch === "\r") submit();
     }),
   );

@@ -244,7 +244,7 @@
     font: 12px/1.5 var(--term-font); color: var(--text-sub);
   }
   .recent-heading { padding: 8px 12px 4px; color: var(--text-sub); font-size: 12px; }
-  .picker-cmd.recent { color: var(--text); white-space: pre; }
+  .picker-cmd.recent { color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
   .marked { text-decoration: underline var(--text-dim); text-underline-offset: 3px; }
   .picker-empty { padding: 16px; text-align: center; color: var(--text-sub); }
   header, footer { flex-shrink: 0; display: flex; align-items: center; gap: 12px; padding: 12px 16px; }

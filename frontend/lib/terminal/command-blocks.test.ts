@@ -413,12 +413,59 @@ describe("createCommandBlockTracker — command capture", () => {
   const write = (term: Terminal, data: string) =>
     new Promise<void>(resolve => term.write(data, resolve));
 
-  it.each(["enter", "prompt"] as const)("records only the submitted first line after delayed echo in %s mode", async mode => {
-    const term = new Terminal({ cols: 12, rows: 5, allowProposedApi: true });
+  function capture(mode: "enter" | "prompt", term = new Terminal({ allowProposedApi: true })) {
     const commands: string[] = [];
     const tracker = createCommandBlockTracker(term, mode, {
       sessionId: () => "session", record: command => commands.push(command),
     });
+    return { term, commands, tracker };
+  }
+
+  it.each(["enter", "prompt"] as const)("ignores continuation prompts and interactive replies in %s mode", async mode => {
+    const { term, commands, tracker } = capture(mode);
+    await write(term, "$ ");
+    for (const [input, nextPrompt] of [
+      ["cat <<EOF", "> "], ["first line", "> "], ["EOF", "$ "],
+      ["cat <<END", "heredoc> "], ["second line", "heredoc> "], ["END", "$ "],
+      ["read -p '> ' line", "> "], ["reply", "$ "], ["pwd", "$ "],
+    ]) {
+      await write(term, input);
+      term.input("\r");
+      await write(term, "\r\n" + nextPrompt);
+    }
+    expect(commands).toEqual(["cat <<EOF", "cat <<END", "read -p '> ' line", "pwd"]);
+    tracker.dispose();
+    term.dispose();
+  });
+
+  it.each(["enter", "prompt"] as const)("waits for the full echo after two rapid Enters in %s mode", async mode => {
+    const { term, commands, tracker } = capture(mode);
+    await write(term, "$ ");
+    await write(term, "ec");
+    term.input("\r");
+    term.input("\r");
+    await write(term, "ho test\r\ntest\r\n$ \r\n$ ");
+    expect(commands).toEqual(["echo test"]);
+    tracker.dispose();
+    term.dispose();
+  });
+
+  it.each(["enter", "prompt"] as const)("captures the next command after Ctrl+C in %s mode", async mode => {
+    const { term, commands, tracker } = capture(mode);
+    await write(term, "$ ");
+    await write(term, "ls");
+    term.input("\x03");
+    await write(term, "^C\r\n$ ");
+    await write(term, "pwd");
+    term.input("\r");
+    await write(term, "\r\n");
+    expect(commands).toEqual(["pwd"]);
+    tracker.dispose();
+    term.dispose();
+  });
+
+  it.each(["enter", "prompt"] as const)("records only the submitted first line after delayed echo in %s mode", async mode => {
+    const { term, commands, tracker } = capture(mode, new Terminal({ cols: 12, rows: 5, allowProposedApi: true }));
     await write(term, "$ ");
     await write(term, "echo 1234 ");
     term.input("\r");
@@ -456,11 +503,7 @@ describe("createCommandBlockTracker — command capture", () => {
   });
 
   it.each(["enter", "prompt"] as const)("captures on the next %s split if the shell moved down without a newline", async mode => {
-    const term = new Terminal({ allowProposedApi: true });
-    const commands: string[] = [];
-    const tracker = createCommandBlockTracker(term, mode, {
-      sessionId: () => "session", record: command => commands.push(command),
-    });
+    const { term, commands, tracker } = capture(mode);
     await write(term, "$ ");
     await write(term, "pwd");
     term.input("\r");
@@ -472,11 +515,7 @@ describe("createCommandBlockTracker — command capture", () => {
   });
 
   it.each(["enter", "prompt"] as const)("skips non-prompts, empty prompts, resets and alternate screens in %s mode", async mode => {
-    const term = new Terminal({ allowProposedApi: true });
-    const commands: string[] = [];
-    const tracker = createCommandBlockTracker(term, mode, {
-      sessionId: () => "session", record: command => commands.push(command),
-    });
+    const { term, commands, tracker } = capture(mode);
     await write(term, "Password: ");
     term.input("hidden\r");
     await write(term, "\r\n$ ");
