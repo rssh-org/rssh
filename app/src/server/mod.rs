@@ -2172,40 +2172,33 @@ mod tests {
         let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
         let (tx, _rx) = mpsc::unbounded_channel();
         let run = |cmd, args| dispatch(&state, &owner, cmd, args, &tx);
-        let mut profile = json!({"id":"p", "name":"Server", "host":"ssh.example", "port":22,
-            "credential_id":"ssh", "proxy":{"kind":"http","host":"proxy","port":8080}});
+        let mut legacy = json!({"id":"p", "name":"Server", "host":"ssh.example", "port":22,
+            "credential_id":"ssh"});
+        let mut profile = legacy.clone();
+        profile["route"] = json!({"kind":"http","host":"proxy","port":8080});
         run("create_profile", json!({"profile":profile})).unwrap();
-        let proxy = profile.as_object_mut().unwrap().remove("proxy").unwrap();
         for cmd in ["update_profile", "create_profile"] {
-            run(cmd, json!({"profile":profile})).unwrap();
+            run(cmd, json!({"profile":legacy})).unwrap();
             assert_eq!(
                 run("get_profile", json!({"id":"p"})).unwrap()["route"],
-                proxy
+                profile["route"]
             );
         }
-        profile["bastion_profile_id"] = json!("jump");
-        assert!(run("update_profile", json!({"profile":profile})).is_err());
-        profile["proxy"] = Value::Null;
+        legacy["bastion_profile_id"] = json!("jump");
+        assert!(run("update_profile", json!({"profile":legacy})).is_err());
+        legacy["proxy"] = Value::Null;
+        assert!(run("update_profile", json!({"profile":legacy})).is_err());
+        profile["route"] = json!({"kind":"bastion","profile_id":"jump"});
         run("update_profile", json!({"profile":profile})).unwrap();
-        assert_eq!(
-            run("list_profiles", json!({})).unwrap()[0]["route"],
-            json!({"kind":"bastion","profile_id":"jump"})
-        );
 
         // Editors that do not understand route send an empty selection on rename.
-        profile["name"] = json!("Renamed");
-        profile["bastion_profile_id"] = Value::Null;
-        let mut v38 = profile.clone();
-        v38.as_object_mut().unwrap().remove("proxy");
-        for legacy in [v38, profile] {
-            run("update_profile", json!({"profile":legacy})).unwrap();
-            let saved = run("get_profile", json!({"id":"p"})).unwrap();
-            assert_eq!(saved["name"], "Renamed");
-            assert_eq!(
-                saved["route"],
-                json!({"kind":"bastion","profile_id":"jump"})
-            );
-        }
+        legacy.as_object_mut().unwrap().remove("proxy");
+        legacy["name"] = json!("Renamed");
+        legacy["bastion_profile_id"] = Value::Null;
+        run("update_profile", json!({"profile":legacy})).unwrap();
+        let saved = run("get_profile", json!({"id":"p"})).unwrap();
+        assert_eq!(saved["name"], "Renamed");
+        assert_eq!(saved["route"], profile["route"]);
     }
 
     #[tokio::test(flavor = "current_thread")]

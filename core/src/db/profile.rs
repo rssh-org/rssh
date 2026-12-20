@@ -137,18 +137,16 @@ pub(crate) enum Write<'a> {
 pub(crate) fn write_input(db: &Db, input: &mut ProfileInput, action: Write<'_>) -> AppResult<()> {
     let p = &mut input.profile;
     db.with_transaction(|tx| {
-        // Old editors cannot read route. A blank selection on edit must not
-        // clear a saved jump or proxy. Imports can still restore a direct route.
-        let keep_route = input.legacy
-            && matches!(action, Write::Update(_))
-            && matches!(p.route, SshRoute::Direct {});
-        if keep_route || input.keep_proxy {
+        if input.legacy {
+            // v38 cannot express proxies. A blank edit also preserves a saved jump.
+            let blank_edit =
+                matches!(action, Write::Update(_)) && matches!(p.route, SshRoute::Direct {});
             let existing = tx
                 .query_row("SELECT route FROM profiles WHERE id = ?1", [&p.id], |row| {
                     read_route(row, 0)
                 })
                 .optional()?;
-            if let Some(route) = existing.filter(|r| keep_route || r.proxy().is_some()) {
+            if let Some(route) = existing.filter(|r| blank_edit || r.proxy().is_some()) {
                 if matches!(p.route, SshRoute::Bastion { .. }) {
                     return Err(AppError::config("ssh_route_invalid", json!({})));
                 }

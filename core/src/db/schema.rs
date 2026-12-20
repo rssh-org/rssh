@@ -847,7 +847,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            41
+            SCHEMA_VERSION
         );
         assert!(!column_exists(&conn, "profiles", "bastion_profile_id").unwrap());
         assert!(!column_exists(&conn, "profiles", "proxy").unwrap());

@@ -998,26 +998,27 @@ mod tests {
         let import = |p: &Value| merge_import(&db, &ss, dir.path(), &json!({ "profiles": [p] }));
         let mut p =
             json!({"id":"p", "name":"P", "host":"h.example", "port":22, "credential_id":"c"});
+        let mut legacy = p.clone();
         let route =
             || serde_json::to_value(profile::get(&db, "p").unwrap()).unwrap()["route"].clone();
-        import(&p).unwrap();
+        import(&legacy).unwrap();
         assert_eq!(route(), json!({"kind":"direct"}));
-        p["bastion_profile_id"] = json!("jump");
-        import(&p).unwrap();
+        legacy["bastion_profile_id"] = json!("jump");
+        import(&legacy).unwrap();
         assert_eq!(route(), json!({"kind":"bastion","profile_id":"jump"}));
-        p["bastion_profile_id"] = Value::Null;
-        import(&p).unwrap();
+        legacy["bastion_profile_id"] = Value::Null;
+        import(&legacy).unwrap();
         assert_eq!(route(), json!({"kind":"direct"}));
 
         let proxy = json!({"kind":"socks5","host":"proxy","port":10808});
-        p["bastion_profile_id"] = json!("jump");
-        p["proxy"] = proxy.clone();
-        assert!(import(&p).is_err());
-        p["bastion_profile_id"] = Value::Null;
+        p["route"] = proxy.clone();
         import(&p).unwrap();
-        p.as_object_mut().unwrap().remove("proxy");
-        p["name"] = json!("renamed");
-        import(&p).unwrap();
+        for mut preview in [legacy.clone(), p.clone()] {
+            preview["proxy"] = proxy.clone();
+            assert!(import(&preview).is_err());
+        }
+        legacy["name"] = json!("renamed");
+        import(&legacy).unwrap();
         for mode in [
             ExportMode::LocalBackup,
             ExportMode::RemotePush(read_sync_prefs(&db).unwrap()),
@@ -1028,9 +1029,8 @@ mod tests {
             assert_eq!(row["route"], proxy);
             assert!(row.get("proxy").is_none() && row.get("bastion_profile_id").is_none());
         }
-        p["route"] = json!({"kind":"direct"});
-        assert!(import(&p).is_err());
-        p.as_object_mut().unwrap().remove("bastion_profile_id");
+        legacy["route"] = json!({"kind":"direct"});
+        assert!(import(&legacy).is_err());
         for invalid in [
             Value::Null,
             json!({"kind":"bogus"}),

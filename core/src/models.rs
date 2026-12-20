@@ -67,11 +67,10 @@ impl SshRoute {
     }
 }
 
-/// Accept older IPC and sync payloads at the boundary. Only route is exported.
+/// Accept v38 IPC and sync payloads at the boundary. Only route is exported.
 pub struct ProfileInput {
     pub(crate) profile: Profile,
     pub(crate) legacy: bool,
-    pub(crate) keep_proxy: bool,
 }
 
 impl<'de> Deserialize<'de> for ProfileInput {
@@ -80,28 +79,22 @@ impl<'de> Deserialize<'de> for ProfileInput {
         use serde_json::{json, Value};
 
         let mut fields = serde_json::Map::deserialize(deserializer)?;
+        if fields.contains_key("proxy") {
+            return Err(D::Error::custom("unsupported SSH proxy field, use route"));
+        }
         let legacy = !fields.contains_key("route");
-        let keep_proxy = legacy && !fields.contains_key("proxy");
         if legacy {
-            let bastion = fields.remove("bastion_profile_id").unwrap_or_default();
-            let proxy = fields.remove("proxy").unwrap_or_default();
-            let route = match (bastion, proxy) {
-                (Value::Null, Value::Null) => json!({"kind":"direct"}),
-                (Value::String(id), Value::Null) => json!({"kind":"bastion","profile_id":id}),
-                (Value::Null, proxy)
-                    if matches!(proxy["kind"].as_str(), Some("socks5" | "http")) =>
-                {
-                    proxy
-                }
+            let route = match fields.remove("bastion_profile_id").unwrap_or_default() {
+                Value::Null => json!({"kind":"direct"}),
+                Value::String(id) => json!({"kind":"bastion","profile_id":id}),
                 _ => return Err(D::Error::custom("invalid legacy SSH route")),
             };
             fields.insert("route".into(), route);
-        } else if fields.contains_key("bastion_profile_id") || fields.contains_key("proxy") {
+        } else if fields.contains_key("bastion_profile_id") {
             return Err(D::Error::custom("conflicting SSH routes"));
         }
         Ok(Self {
             legacy,
-            keep_proxy,
             profile: serde_json::from_value(fields.into()).map_err(D::Error::custom)?,
         })
     }
