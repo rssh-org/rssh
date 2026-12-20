@@ -27,7 +27,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::commands::{incident_report, run_data_dir_task};
 use crate::error::{locked, AppError, AppResult};
 use crate::models::{
-    Credential, Forward, Group, HighlightRule, Profile, SerialProfile, TelnetProfile,
+    Credential, Forward, Group, HighlightRule, ProfileInput, SerialProfile, TelnetProfile,
 };
 use crate::state::{AppState, SessionKind, SessionOwner};
 use crate::terminal::pty::{self, PtyOut, PtySink};
@@ -274,13 +274,14 @@ fn dispatch(
             &state.db,
             &arg::<String>(&args, "id")?,
         )),
-        "create_profile" => ok(crate::db::profile::insert(
-            &state.db,
-            &arg::<Profile>(&args, "profile")?,
+        "create_profile" => ok(crate::commands::profile::create_profile(
+            state,
+            arg::<ProfileInput>(&args, "profile")?,
         )),
-        "update_profile" => ok(crate::db::profile::update(
-            &state.db,
-            &arg::<Profile>(&args, "profile")?,
+        "update_profile" => ok(crate::commands::profile::update_profile(
+            state,
+            arg::<ProfileInput>(&args, "profile")?,
+            arg(&args, "previous")?,
         )),
         "delete_profile" => ok(crate::db::profile::delete(
             &state.db,
@@ -2126,6 +2127,78 @@ mod tests {
             data_dir: dir.path().into(),
         };
         (Arc::new(state), dir)
+    }
+
+    #[test]
+    fn stale_profile_edit_cannot_undo_a_new_proxy() {
+        let (state, _dir) = test_state();
+        let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let run = |cmd, args| dispatch(&state, &owner, cmd, args, &tx);
+        let get = || run("get_profile", json!({"id":"p"})).unwrap();
+        run(
+            "create_profile",
+            json!({"profile":{
+                "id":"p", "name":"Server", "host":"ssh.example", "port":22, "credential_id":"ssh"
+            }}),
+        )
+        .unwrap();
+        let direct = get();
+        let mut proxied = direct.clone();
+        proxied["route"] = json!({"kind":"socks5","host":"proxy.example","port":1080});
+        run(
+            "update_profile",
+            json!({"previous":direct,"profile":proxied}),
+        )
+        .unwrap();
+
+        let mut stale = direct.clone();
+        stale["name"] = json!("Renamed");
+        let err = run("update_profile", json!({"previous":direct,"profile":stale})).unwrap_err();
+        assert!(err.as_str().unwrap().contains("profile_changed"));
+        assert_eq!(get(), proxied);
+
+        run(
+            "update_profile",
+            json!({"previous":proxied,"profile":direct}),
+        )
+        .unwrap();
+        assert_eq!(get(), direct);
+    }
+
+    #[test]
+    fn profile_routes_survive_legacy_ipc_writes() {
+        let (state, _dir) = test_state();
+        let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let run = |cmd, args| dispatch(&state, &owner, cmd, args, &tx);
+        let mut legacy = json!({"id":"p", "name":"Server", "host":"ssh.example", "port":22,
+            "credential_id":"ssh"});
+        let mut profile = legacy.clone();
+        profile["route"] = json!({"kind":"http","host":"proxy","port":8080});
+        run("create_profile", json!({"profile":profile})).unwrap();
+        for cmd in ["update_profile", "create_profile"] {
+            run(cmd, json!({"profile":legacy})).unwrap();
+            assert_eq!(
+                run("get_profile", json!({"id":"p"})).unwrap()["route"],
+                profile["route"]
+            );
+        }
+        legacy["bastion_profile_id"] = json!("jump");
+        assert!(run("update_profile", json!({"profile":legacy})).is_err());
+        legacy["proxy"] = Value::Null;
+        assert!(run("update_profile", json!({"profile":legacy})).is_err());
+        profile["route"] = json!({"kind":"bastion","profile_id":"jump"});
+        run("update_profile", json!({"profile":profile})).unwrap();
+
+        // Editors that do not understand route send an empty selection on rename.
+        legacy.as_object_mut().unwrap().remove("proxy");
+        legacy["name"] = json!("Renamed");
+        legacy["bastion_profile_id"] = Value::Null;
+        run("update_profile", json!({"profile":legacy})).unwrap();
+        let saved = run("get_profile", json!({"id":"p"})).unwrap();
+        assert_eq!(saved["name"], "Renamed");
+        assert_eq!(saved["route"], profile["route"]);
     }
 
     #[tokio::test(flavor = "current_thread")]

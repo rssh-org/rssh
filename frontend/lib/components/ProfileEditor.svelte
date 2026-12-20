@@ -2,10 +2,11 @@
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import * as app from "../stores/app.svelte.ts";
-  import type { Credential, Profile, Group, SshAlgorithmCatalog, SshAlgorithms } from "../stores/app.svelte.ts";
+  import type { Credential, Profile, Group, SshAlgorithmCatalog, SshAlgorithms, SshRoute } from "../stores/app.svelte.ts";
   import { toast } from "../stores/toast.svelte.ts";
   import { t, errMsg } from "../i18n/index.svelte.ts";
   import type { MessageKey } from "../i18n/locales/en.ts";
+  import ConnectionBasics from "./ConnectionBasics.svelte";
   import Select from "./Select.svelte";
   import { connectionCopyName } from "./connection-editor.ts";
 
@@ -27,11 +28,20 @@
     { id: "compression", labelKey: "profile.algorithms.compression" },
   ];
 
+  let previous: Profile | undefined;
   let name = $state(""); let host = $state(""); let port = $state(22);
   // credential_id 必填：空串 placeholder 仅用于 select 初始值，Save 按钮在
   // 未选时 disabled。后端 add/edit 入口也校验，前端的禁用只是少一次往返。
   let credentialId = $state("");
-  let bastionId = $state<string | null>(null);
+  let method = $state<SshRoute["kind"]>("direct");
+  const routes = $state<Record<SshRoute["kind"], SshRoute>>({
+    direct: { kind: "direct" },
+    bastion: { kind: "bastion", profile_id: "" },
+    socks5: { kind: "socks5", host: "", port: 1080 },
+    http: { kind: "http", host: "", port: 8080 },
+  });
+  const route = $derived(routes[method]);
+  const proxy = $derived(route.kind === "socks5" || route.kind === "http" ? route : null);
   let shellCommand = $state("");
   let terminalEncoding = $state<Profile["terminal_encoding"]>("utf-8");
   let credentials = $state<Credential[]>([]);
@@ -44,26 +54,38 @@
   let loadError = $state<string | null>(null);
   let saving = $state(false);
 
-  let bastionProfiles = $derived(profiles.filter(p => p.id !== id));
+  // Match ssh::proxy::validate_endpoints. Use the URL parser for bare IPv6.
+  function validProxyEndpoint(address: string, port: number) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+    if (/^[a-zA-Z0-9._-]{1,255}$/.test(address)) return true;
+    if (!/^[0-9a-fA-F:.]+$/.test(address)) return false;
+    try {
+      new URL(`http://[${address}]/`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  let proxyError = $derived(proxy && (!validProxyEndpoint(host, port)
+    || !validProxyEndpoint(proxy.host.trim(), proxy.port)) ? t("error.ssh_proxy_invalid") : "");
 
   /** 下拉选项 —— 列表动态，跟随 onMount 拉到的数据。 */
   let credentialOptions = $derived(
     credentials.map((c) => ({ value: c.id, label: `${c.name} (${c.username})` })),
   );
-  let bastionOptions = $derived([
-    { value: null, label: t("profile.none") },
-    ...bastionProfiles.map((p) => ({ value: p.id, label: `${p.name} (${p.host}:${p.port})` })),
-  ]);
-  let groupOptions = $derived([
-    { value: null, label: t("profile.none") },
-    ...groups.map((g) => ({ value: g.id, label: g.name })),
-  ]);
+  let bastionOptions = $derived(profiles
+    .filter(p => p.id !== id)
+    .map(p => ({ value: p.id, label: `${p.name} (${p.host}:${p.port})` })));
   let algorithmSelectionComplete = $derived(
     algorithmCategories.every((category) => {
       const supported = algorithmCatalog?.supported[category.id] ?? [];
       return algorithms[category.id].some((name) => supported.includes(name));
     }),
   );
+  let canSave = $derived(!loading && !loadError && !saving && !!name && !!host && !!credentialId
+    && algorithmSelectionComplete && !proxyError
+    && (route.kind !== "bastion" || bastionOptions.some(p => p.value === route.profile_id)));
 
   onMount(async () => {
     try {
@@ -78,10 +100,14 @@
       // copied profile always reaches create_profile with a fresh UUID.
       const sourceId = id ?? copyFromId;
       if (sourceId) {
-        const p = await invoke<any>("get_profile", { id: sourceId });
+        const p = await invoke<Profile>("get_profile", { id: sourceId });
+        if (id) previous = p;
         name = copyFromId ? connectionCopyName(p.name) : p.name;
         host = p.host; port = p.port;
-        credentialId = p.credential_id ?? ""; bastionId = p.bastion_profile_id;
+        credentialId = p.credential_id ?? "";
+        if (!p.route || !Object.keys(routes).includes(p.route.kind)) throw new Error(t("error.ssh_route_invalid"));
+        method = p.route.kind;
+        routes[method] = { ...p.route };
         shellCommand = p.init_command ?? "";
         terminalEncoding = p.terminal_encoding ?? "utf-8";
         groupId = p.group_id ?? null;
@@ -122,20 +148,20 @@
   }
 
   async function save() {
-    if (loading || loadError || saving) return;
+    if (!canSave) return;
     saving = true;
     try {
-      const profile = {
+      const profile: Profile = {
         id: id ?? crypto.randomUUID(),
         name, host, port,
         credential_id: credentialId,
-        bastion_profile_id: bastionId || null,
+        route: proxy ? { ...proxy, host: proxy.host.trim() } : route,
         init_command: shellCommand || null,
         terminal_encoding: terminalEncoding,
         group_id: groupId || null,
         algorithms,
       };
-      if (id) await invoke("update_profile", { profile });
+      if (id) await invoke("update_profile", { profile, previous });
       else await invoke("create_profile", { profile });
       app.navigate("connections");
     } catch (e: any) { toast.error(`${t("toast.error.save")}: ${errMsg(e)}`); }
@@ -147,25 +173,73 @@
     {#if loadError}
       <div class="form-error load-error" role="alert">{loadError}</div>
     {/if}
-    <label for="profile-name">{t("profile.name")}</label>
-    <input id="profile-name" type="text" bind:value={name} placeholder={t("profile.placeholder.name")} />
-    <label for="profile-host">{t("profile.host")}</label>
-    <input id="profile-host" type="text" bind:value={host} placeholder={t("profile.placeholder.host")} />
-    <label for="profile-port">{t("profile.port")}</label>
-    <input id="profile-port" type="number" bind:value={port} min="1" max="65535" />
-    <label for="profile-credential">{t("profile.credential")}</label>
-    <Select id="profile-credential" bind:value={credentialId} options={credentialOptions} placeholder={t("profile.select_credential")} />
-    <label for="profile-bastion">{t("profile.bastion")} {t("common.optional")}</label>
-    <Select id="profile-bastion" bind:value={bastionId} options={bastionOptions} />
-    <label for="profile-group">{t("profile.group")} {t("common.optional")}</label>
-    <Select id="profile-group" bind:value={groupId} options={groupOptions} />
-    <label for="profile-init-command">{t("profile.init_command")} {t("common.optional")}</label>
-    <input id="profile-init-command" type="text" bind:value={shellCommand} placeholder={t("profile.placeholder.init")} />
-    <label for="profile-terminal-encoding">{t("profile.terminal_encoding")}</label>
-    <Select id="profile-terminal-encoding" bind:value={terminalEncoding} options={[
-      { value: "utf-8", label: "UTF-8" },
-      { value: "gbk", label: "GBK" },
-    ]} />
+    <ConnectionBasics prefix="profile" placeholder={t("profile.placeholder.name")} bind:name bind:groupId {groups} />
+    <fieldset class="connection-section">
+      <legend>{t("profile.section.connection")}</legend>
+      <div class="address-row">
+        <div class="field">
+          <label for="profile-host">{t("profile.host")}</label>
+          <input id="profile-host" type="text" bind:value={host} placeholder={t("profile.placeholder.host")} />
+        </div>
+        <div class="field">
+          <label for="profile-port">{t("profile.port")}</label>
+          <input id="profile-port" type="number" bind:value={port} min="1" max="65535" />
+        </div>
+      </div>
+      <div class="row">
+        <div class="field">
+          <label for="profile-credential">{t("profile.credential")}</label>
+          <Select id="profile-credential" bind:value={credentialId} options={credentialOptions} placeholder={t("profile.select_credential")} />
+        </div>
+        <div class="field">
+          <label for="profile-connection-method">{t("profile.connection_method")}</label>
+          <Select id="profile-connection-method" bind:value={method} options={[
+            { value: "direct", label: t("profile.direct") },
+            { value: "bastion", label: t("profile.jump_host") },
+            { value: "socks5", label: "SOCKS5" },
+            { value: "http", label: "HTTP CONNECT" },
+          ]} />
+        </div>
+      </div>
+      {#if route.kind === "bastion"}
+        <div class="field">
+          <label for="profile-bastion">{t("profile.bastion")}</label>
+          <Select id="profile-bastion" bind:value={route.profile_id} options={bastionOptions}
+            disabled={!bastionOptions.length}
+            placeholder={t(bastionOptions.length ? "profile.select_bastion" : "profile.no_bastion")} />
+        </div>
+      {:else if proxy}
+        <div class="address-row">
+          <div class="field">
+            <label for="profile-proxy-host">{t("profile.proxy_host")}</label>
+            <input id="profile-proxy-host" type="text" bind:value={proxy.host} placeholder="127.0.0.1" />
+          </div>
+          <div class="field">
+            <label for="profile-proxy-port">{t("profile.proxy_port")}</label>
+            <input id="profile-proxy-port" type="number" bind:value={proxy.port} min="1" max="65535" />
+          </div>
+        </div>
+        {#if proxyError}
+          <p class="form-error" role="alert">{proxyError}</p>
+        {/if}
+      {/if}
+    </fieldset>
+    <fieldset class="connection-section">
+      <legend>{t("profile.section.terminal")}</legend>
+      <div class="row">
+        <div class="field">
+          <label for="profile-init-command">{t("profile.init_command")} {t("common.optional")}</label>
+          <input id="profile-init-command" type="text" bind:value={shellCommand} placeholder={t("profile.placeholder.init")} />
+        </div>
+        <div class="field">
+          <label for="profile-terminal-encoding">{t("profile.terminal_encoding")}</label>
+          <Select id="profile-terminal-encoding" bind:value={terminalEncoding} options={[
+            { value: "utf-8", label: "UTF-8" },
+            { value: "gbk", label: "GBK" },
+          ]} />
+        </div>
+      </div>
+    </fieldset>
     <details class="algorithm-panel">
       <summary>{t("profile.algorithms")}</summary>
       {#if algorithmCatalog}
@@ -197,7 +271,7 @@
       {/if}
     </details>
   <div class="form-actions">
-    <button type="button" class="btn btn-accent btn-sm" onclick={save} disabled={loading || !!loadError || saving || !name || !host || !credentialId || !algorithmSelectionComplete}>
+    <button type="button" class="btn btn-accent btn-sm" onclick={save} disabled={!canSave}>
       {loading ? t("common.loading") : saving ? t("common.saving") : t("common.save")}
     </button>
     <button type="button" class="btn btn-sm" onclick={() => app.navigate("connections")}>{t("common.cancel")}</button>
@@ -222,6 +296,7 @@
     margin: 10px 0;
   }
   .algorithm-category {
+    min-width: 0;
     border: 0;
     margin: 0 0 12px;
     padding: 0;
@@ -234,7 +309,7 @@
   }
   .algorithm-list {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
     gap: 6px 12px;
   }
   .algorithm-option {

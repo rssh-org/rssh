@@ -6,6 +6,7 @@
   import type { Group } from "../stores/app.svelte.ts";
   import { toast } from "../stores/toast.svelte.ts";
   import { t, errMsg } from "../i18n/index.svelte.ts";
+  import ConnectionBasics from "./ConnectionBasics.svelte";
   import Select from "./Select.svelte";
   import { connectionCopyName } from "./connection-editor.ts";
 
@@ -54,10 +55,6 @@
   let baudOptions = $derived([
     ...(unsupportedBaud ? [{ value: baudRate, label: String(baudRate), disabled: true }] : []),
     ...(capabilities?.baudRates ?? []).map((value) => ({ value, label: String(value) })),
-  ]);
-  let groupOptions = $derived([
-    { value: null, label: t("profile.none") },
-    ...groups.map((g) => ({ value: g.id, label: g.name })),
   ]);
 
   const dataBitsOptions = [
@@ -168,77 +165,86 @@
     {#if loadError}
       <div class="form-error" role="alert">{loadError}</div>
     {/if}
-    <label for="serial-name">{t("common.name")}</label>
-    <input id="serial-name" type="text" bind:value={name} placeholder={t("serial.name_placeholder")} />
-    <label for="serial-group">{t("profile.group")} {t("common.optional")}</label>
-    <Select id="serial-group" bind:value={groupId} options={groupOptions} />
-
-    <div class="section-label">{t("serial.sec.line")}</div>
-    {#if capabilityState.kind === "error"}
-      <div class="form-error" role="alert">
-        {t("serial.capabilities_failed", { error: errMsg(capabilityState.error) })}
-        <button type="button" class="btn btn-sm" onclick={() => serial.load()}>{t("common.retry")}</button>
+    <ConnectionBasics prefix="serial" placeholder={t("serial.name_placeholder")} bind:name bind:groupId {groups} />
+    <fieldset class="connection-section">
+      <legend>{t("serial.sec.line")}</legend>
+      {#if capabilityState.kind === "error"}
+        <div class="form-error" role="alert">
+          {t("serial.capabilities_failed", { error: errMsg(capabilityState.error) })}
+          <button type="button" class="btn btn-sm" onclick={() => serial.load()}>{t("common.retry")}</button>
+        </div>
+      {:else if !capabilities}
+        <p class="hint" role="status">{t("serial.capabilities_loading")}</p>
+      {/if}
+      <label for="serial-port">{t("serial.port")}</label>
+      <div class="port-picker">
+        <input id="serial-port" type="text" bind:value={port} placeholder={t("serial.port_placeholder")} list="serial-ports-list" aria-describedby="serial-port-hint" />
+        <button type="button" class="btn btn-sm" onclick={refreshPorts} disabled={portsLoading}>
+          {portsLoading ? t("common.loading") : t("serial.refresh_ports")}
+        </button>
       </div>
-    {:else if !capabilities}
-      <p class="hint" role="status">{t("serial.capabilities_loading")}</p>
-    {/if}
-    <label for="serial-port">{t("serial.port")}</label>
-    <div class="port-picker">
-      <input id="serial-port" type="text" bind:value={port} placeholder={t("serial.port_placeholder")} list="serial-ports-list" aria-describedby="serial-port-hint" />
-      <button type="button" class="btn btn-sm" onclick={refreshPorts} disabled={portsLoading}>
-        {portsLoading ? t("common.loading") : t("serial.refresh_ports")}
-      </button>
-    </div>
-    <datalist id="serial-ports-list">{#each ports as p}<option value={p}></option>{/each}</datalist>
-    <p id="serial-port-hint" class="hint">{t("serial.port_device_hint")}</p>
-    {#if portsError}
-      <div class="form-error" role="alert">{t("serial.ports_failed", { error: portsError })}</div>
-    {:else if !portsLoading && ports.length === 0}
-      <p class="hint" role="status">{t("serial.ports_empty")}</p>
-    {/if}
-    <label for="serial-baud">{t("serial.baud")}</label>
-    {#if capabilities?.baudRates.length}
-      <Select id="serial-baud" bind:value={baudRate} options={baudOptions} />
-    {:else}
-      <input id="serial-baud" type="number" bind:value={baudRate} min="1" max="4294967295" step="1" disabled={!capabilities} />
-    {/if}
-    {#if unsupportedBaud}
-      <p class="form-error" role="alert">{t("serial.baud_unsupported", { baud: baudRate })}</p>
-    {:else if invalidBaud}
-      <p class="form-error" role="alert">{t("serial.baud_invalid")}</p>
-    {/if}
-    <div class="row3">
-      <div class="field"><label for="serial-data-bits">{t("serial.data_bits")}</label><Select id="serial-data-bits" bind:value={dataBits} options={dataBitsOptions} /></div>
-      <div class="field"><label for="serial-parity">{t("serial.parity")}</label><Select id="serial-parity" bind:value={parity} options={parityOptions} /></div>
-      <div class="field"><label for="serial-stop-bits">{t("serial.stop_bits")}</label><Select id="serial-stop-bits" bind:value={stopBits} options={stopBitsOptions} /></div>
-    </div>
-    <label for="serial-flow">{t("serial.flow")}</label>
-    <Select id="serial-flow" bind:value={flowControl} options={flowOptions} disabled={!capabilities} />
-    {#if capabilities && !capabilities.flowControl}
-      <p class:form-error={unsupportedFlow} class="hint">{t("serial.flow_unsupported")}</p>
-    {/if}
-    <label class="check"><input type="checkbox" bind:checked={xany} disabled={!capabilities || (!capabilities.xany && !xany)} /> {t("serial.xany")}</label>
-    {#if capabilities && !capabilities.xany}
-      <p class:form-error={unsupportedXany} class="hint">{t("serial.xany_unsupported")}</p>
-    {/if}
-
-    <div class="section-label">{t("serial.sec.term")}</div>
-    <div class="row2">
-      <div class="field"><label for="serial-newline-in">{t("serial.nl.in")}</label><Select id="serial-newline-in" bind:value={inputNewline} options={newlineInOptions} /></div>
-      <div class="field"><label for="serial-newline-out">{t("serial.nl.out")}</label><Select id="serial-newline-out" bind:value={outputNewline} options={newlineOutOptions} /></div>
-    </div>
-    <div class="row2">
-      <div class="field"><label for="serial-backspace">{t("serial.backspace")}</label><Select id="serial-backspace" bind:value={backspace} options={backspaceOptions} /></div>
-      <div class="field"><label for="serial-input-mode">{t("serial.input_mode")}</label><Select id="serial-input-mode" bind:value={inputMode} options={inputModeOptions} /></div>
-    </div>
-    <label for="serial-output-mode">{t("serial.output_mode")}</label>
-    <Select id="serial-output-mode" bind:value={outputMode} options={outputModeOptions} />
-    <label class="check"><input type="checkbox" bind:checked={localEcho} /> {t("serial.local_echo")}</label>
-    <label class="check"><input type="checkbox" bind:checked={slowSend} /> {t("serial.slow_send")}</label>
-
-    <div class="section-label">{t("serial.sec.script")}</div>
-    <label for="serial-login-script">{t("serial.login_script")}</label>
-    <textarea id="serial-login-script" bind:value={loginScript} rows="4" placeholder={t("serial.login_script.ph")}></textarea>
+      <datalist id="serial-ports-list">{#each ports as p}<option value={p}></option>{/each}</datalist>
+      <p id="serial-port-hint" class="hint">{t("serial.port_device_hint")}</p>
+      {#if portsError}
+        <div class="form-error" role="alert">{t("serial.ports_failed", { error: portsError })}</div>
+      {:else if !portsLoading && ports.length === 0}
+        <p class="hint" role="status">{t("serial.ports_empty")}</p>
+      {/if}
+      <div class="row">
+        <div class="field">
+          <label for="serial-baud">{t("serial.baud")}</label>
+          {#if capabilities?.baudRates.length}
+            <Select id="serial-baud" bind:value={baudRate} options={baudOptions} />
+          {:else}
+            <input id="serial-baud" type="number" bind:value={baudRate} min="1" max="4294967295" step="1" disabled={!capabilities} />
+          {/if}
+          {#if unsupportedBaud}
+            <p class="form-error" role="alert">{t("serial.baud_unsupported", { baud: baudRate })}</p>
+          {:else if invalidBaud}
+            <p class="form-error" role="alert">{t("serial.baud_invalid")}</p>
+          {/if}
+        </div>
+        <div class="field">
+          <label for="serial-flow">{t("serial.flow")}</label>
+          <Select id="serial-flow" bind:value={flowControl} options={flowOptions} disabled={!capabilities} />
+          {#if capabilities && !capabilities.flowControl}
+            <p class:form-error={unsupportedFlow} class="hint">{t("serial.flow_unsupported")}</p>
+          {/if}
+        </div>
+      </div>
+      <div class="line-format">
+        <div class="field"><label for="serial-data-bits">{t("serial.data_bits")}</label><Select id="serial-data-bits" bind:value={dataBits} options={dataBitsOptions} /></div>
+        <div class="field"><label for="serial-parity">{t("serial.parity")}</label><Select id="serial-parity" bind:value={parity} options={parityOptions} /></div>
+        <div class="field"><label for="serial-stop-bits">{t("serial.stop_bits")}</label><Select id="serial-stop-bits" bind:value={stopBits} options={stopBitsOptions} /></div>
+      </div>
+      <label class="check"><input type="checkbox" bind:checked={xany} disabled={!capabilities || (!capabilities.xany && !xany)} /> {t("serial.xany")}</label>
+      {#if capabilities && !capabilities.xany}
+        <p class:form-error={unsupportedXany} class="hint">{t("serial.xany_unsupported")}</p>
+      {/if}
+    </fieldset>
+    <fieldset class="connection-section">
+      <legend>{t("serial.sec.term")}</legend>
+      <div class="row">
+        <div class="field"><label for="serial-newline-in">{t("serial.nl.in")}</label><Select id="serial-newline-in" bind:value={inputNewline} options={newlineInOptions} /></div>
+        <div class="field"><label for="serial-newline-out">{t("serial.nl.out")}</label><Select id="serial-newline-out" bind:value={outputNewline} options={newlineOutOptions} /></div>
+        <div class="field"><label for="serial-backspace">{t("serial.backspace")}</label><Select id="serial-backspace" bind:value={backspace} options={backspaceOptions} /></div>
+      </div>
+      <div class="row">
+        <div class="field"><label for="serial-input-mode">{t("serial.input_mode")}</label><Select id="serial-input-mode" bind:value={inputMode} options={inputModeOptions} /></div>
+        <div class="field">
+          <label for="serial-output-mode">{t("serial.output_mode")}</label>
+          <Select id="serial-output-mode" bind:value={outputMode} options={outputModeOptions} />
+        </div>
+      </div>
+      <div class="options">
+        <label class="check"><input type="checkbox" bind:checked={localEcho} /> {t("serial.local_echo")}</label>
+        <label class="check"><input type="checkbox" bind:checked={slowSend} /> {t("serial.slow_send")}</label>
+      </div>
+    </fieldset>
+    <fieldset class="connection-section">
+      <legend>{t("serial.sec.script")}</legend>
+      <textarea id="serial-login-script" bind:value={loginScript} aria-label={t("serial.login_script")} rows="4" placeholder={t("serial.login_script.ph")}></textarea>
+    </fieldset>
 
     <div class="form-actions">
       <button type="button" class="btn btn-accent btn-sm" onclick={save} disabled={loading || !!loadError || saving || invalidSettings || !name || !port}>
@@ -250,12 +256,9 @@
 
 <style>
   .form { display: flex; flex-direction: column; gap: 10px; }
-  .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
-  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .field { display: flex; flex-direction: column; gap: 4px; }
-  .check { display: flex; align-items: center; gap: 8px; }
-  textarea { font-family: var(--term-font); resize: vertical; }
-  .form :global(.section-label) { margin-top: 10px; }
+  .line-format { display: flex; flex-wrap: wrap; gap: 8px; }
+  .line-format > .field { flex: 1 1 84px; }
+  .options { display: flex; flex-wrap: wrap; gap: 8px 16px; }
   .port-picker { display: flex; align-items: center; gap: 8px; }
   .port-picker input { flex: 1; min-width: 0; }
   .port-picker button { flex-shrink: 0; }
@@ -268,7 +271,4 @@
     font-size: 12px;
   }
   .form-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 8px; }
-  @media (max-width: 640px) {
-    .row2, .row3 { grid-template-columns: 1fr; }
-  }
 </style>

@@ -6,11 +6,14 @@ mod encoding;
 pub mod forward;
 pub mod known_hosts;
 pub mod prompt;
+pub mod proxy;
 pub mod sftp;
 pub mod transfer;
 
 #[cfg(test)]
 mod auth_tests;
+#[cfg(test)]
+mod proxy_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support {

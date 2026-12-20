@@ -50,7 +50,7 @@ impl AwsSshTarget {
             host,
             port,
             credential_id: self.options.credential_id.clone(),
-            bastion_profile_id: None,
+            route: crate::models::SshRoute::Direct {},
             init_command: None,
             group_id: None,
             terminal_encoding: Default::default(),

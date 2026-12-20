@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 
 use crate::error::AppResult;
 
-const SCHEMA_VERSION: u32 = 38;
+const SCHEMA_VERSION: u32 = 41;
 
 fn column_exists(conn: &Connection, table: &str, col: &str) -> AppResult<bool> {
     let mut stmt = conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?;
@@ -810,6 +810,20 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
         )?;
     }
 
+    if version < 41 && table_exists(conn, "profiles")? && !column_exists(conn, "profiles", "route")?
+    {
+        conn.execute_batch(
+            r#"ALTER TABLE profiles ADD COLUMN route TEXT NOT NULL DEFAULT '{"kind":"direct"}';"#,
+        )?;
+        if column_exists(conn, "profiles", "bastion_profile_id")? {
+            conn.execute_batch(
+                "UPDATE profiles SET route = json_object('kind', 'bastion', 'profile_id', bastion_profile_id)
+                 WHERE bastion_profile_id IS NOT NULL;
+                 ALTER TABLE profiles DROP COLUMN bastion_profile_id;",
+            )?;
+        }
+    }
+
     if version < SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -819,6 +833,43 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn migration_41_preserves_routes_from_v38() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE profiles (id TEXT PRIMARY KEY, bastion_profile_id TEXT);
+             INSERT INTO profiles VALUES ('a', NULL), ('b', 'a'), ('c', 'b');
+             PRAGMA user_version = 38;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        assert!(!column_exists(&conn, "profiles", "bastion_profile_id").unwrap());
+        assert!(!column_exists(&conn, "profiles", "proxy").unwrap());
+        let route = |id| {
+            let raw: String = conn
+                .query_row("SELECT route FROM profiles WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()
+        };
+        assert_eq!(route("a"), serde_json::json!({"kind":"direct"}));
+        assert_eq!(
+            route("b"),
+            serde_json::json!({"kind":"bastion","profile_id":"a"})
+        );
+        assert_eq!(
+            route("c"),
+            serde_json::json!({"kind":"bastion","profile_id":"b"})
+        );
+    }
+
     #[test]
     fn migration_38_preserves_sources_without_creating_instance_preferences() {
         let conn = Connection::open_in_memory().unwrap();

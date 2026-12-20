@@ -13,7 +13,7 @@ const credential: Credential = {
 };
 const profile: Profile = {
   id: "app", name: "App", host: "app.example", port: 2222, credential_id: credential.id,
-  bastion_profile_id: "jump", group_id: null, init_command: "sensitive command",
+  route: { kind: "bastion", profile_id: "jump" }, group_id: null, init_command: "sensitive command",
   terminal_encoding: "utf-8", algorithms: { kex: [], key: [], cipher: [], mac: [], compression: [] },
 };
 const instance = {
@@ -36,6 +36,13 @@ describe("home connection details", () => {
       ["主机", "app.example"], ["端口", "2222"], ["连接方式", "SSH"],
       ["凭证", "—"], ["堡垒机（跳板）", "—"],
     ]);
+  });
+
+  it("shows the proxy protocol and address on the SSH profile", () => {
+    const rows = sshDetails({
+      ...profile, route: { kind: "http", host: "::1", port: 8080 },
+    }, [], []);
+    expect(rows).toContainEqual(["出站代理", "HTTP CONNECT [::1]:8080"]);
   });
 
   it("shows every forwarding rule in the right direction", () => {

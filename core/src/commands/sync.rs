@@ -656,7 +656,7 @@ mod tests {
             host: "h".into(),
             port: 22,
             credential_id: "c".into(),
-            bastion_profile_id: None,
+            route: crate::models::SshRoute::Direct {},
             init_command: None,
             group_id: group.map(String::from),
             terminal_encoding: Default::default(),

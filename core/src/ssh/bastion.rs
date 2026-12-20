@@ -1,6 +1,6 @@
 //! 堡垒机链解析。
 //!
-//! `Profile.bastion_profile_id` 指向**上一跳**（更外层、更靠近入口的那一跳）。
+//! `SshRoute::Bastion` 指向**上一跳**（更外层、更靠近入口的那一跳）。
 //! `resolve_chain(target)` 返回从入口到目标前一跳的完整链——
 //! `chain[0]` 必须先连，最后一跳通过它再连到 `target`。
 //!
@@ -14,7 +14,7 @@ use serde_json::json;
 
 use crate::db::{self, Db};
 use crate::error::{AppError, AppResult};
-use crate::models::Profile;
+use crate::models::{Profile, SshRoute};
 
 /// 堡垒机链最大跳数。OpenSSH 默认 `ProxyJump` 没硬限制，
 /// 8 跳已远超任何合理生产场景；超过这个值大概率是数据异常。
@@ -23,18 +23,18 @@ pub const MAX_HOPS: usize = 8;
 /// 解析 `target` 的堡垒机链。返回顺序：入口 → 倒数第二跳。
 /// 无堡垒机返回空 `Vec`。
 pub fn resolve_chain(db: &Db, target: &Profile) -> AppResult<Vec<Profile>> {
+    super::proxy::validate(target)?;
     let mut chain: Vec<Profile> = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(target.id.clone());
 
-    let mut next_id = target.bastion_profile_id.clone();
-    while let Some(bid) = next_id {
-        if visited.contains(&bid) {
+    while let SshRoute::Bastion { profile_id: bid } = &chain.last().unwrap_or(target).route {
+        if !visited.insert(bid.clone()) {
             let mut path: Vec<&str> = std::iter::once(target.name.as_str())
                 .chain(chain.iter().map(|p| p.name.as_str()))
                 .collect();
             // 把闭环的那一跳也拼出来便于排查
-            if let Some(loop_name) = chain.iter().find(|p| p.id == bid).map(|p| p.name.as_str()) {
+            if let Some(loop_name) = chain.iter().find(|p| &p.id == bid).map(|p| p.name.as_str()) {
                 path.push(loop_name);
             }
             return Err(AppError::config(
@@ -48,14 +48,13 @@ pub fn resolve_chain(db: &Db, target: &Profile) -> AppResult<Vec<Profile>> {
                 json!({ "max": MAX_HOPS }),
             ));
         }
-        let bp = db::profile::get(db, &bid).map_err(|e| match e {
+        let bp = db::profile::get(db, bid).map_err(|e| match e {
             AppError::NotFound(_) => {
-                AppError::not_found("bastion_profile_not_found", json!({ "id": &bid }))
+                AppError::not_found("bastion_profile_not_found", json!({ "id": bid }))
             }
             other => other,
         })?;
-        visited.insert(bid);
-        next_id = bp.bastion_profile_id.clone();
+        super::proxy::validate(&bp)?;
         chain.push(bp);
     }
     chain.reverse();
@@ -83,7 +82,12 @@ mod tests {
             // db::profile::insert 现在 enforce credential_id 非空（应用层不变量）；
             // 测试只关心 chain 解析，cred 是否真存在不重要，给个 placeholder。
             credential_id: "test-cred".into(),
-            bastion_profile_id: bastion_id.map(|s| s.to_string()),
+            route: match bastion_id {
+                Some(id) => SshRoute::Bastion {
+                    profile_id: id.into(),
+                },
+                None => SshRoute::Direct {},
+            },
             init_command: None,
             group_id: None,
             terminal_encoding: Default::default(),
@@ -99,7 +103,7 @@ mod tests {
     fn no_bastion_returns_empty_chain() {
         let (db, _g) = open_test_db();
         let target = make_profile("t", "target", None);
-        // target 不需要插表（resolve_chain 只查 target.bastion_profile_id 后续的）
+        // target 不需要插表（resolve_chain 只查后续的跳板机）
         let chain = resolve_chain(&db, &target).unwrap();
         assert!(chain.is_empty());
     }
@@ -172,6 +176,16 @@ mod tests {
         let target = make_profile("t", "target", Some(&format!("h{}", n - 1)));
         let err = resolve_chain(&db, &target).unwrap_err();
         assert_eq!(err.code(), "bastion_too_many_hops");
+    }
+
+    #[test]
+    fn blank_bastion_id_is_invalid() {
+        let (db, _g) = open_test_db();
+        let target = make_profile("t", "target", Some(" "));
+        assert_eq!(
+            resolve_chain(&db, &target).unwrap_err().code(),
+            "ssh_route_invalid"
+        );
     }
 
     #[test]

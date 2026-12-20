@@ -208,6 +208,22 @@ describe("AppShell sidebar", () => {
 });
 
 describe("AppShell compact panels", () => {
+  it("waits for the SSH session instead of dialing SFTP directly past the proxy", async () => {
+    const tabId = "ssh:proxy";
+    app.addTab({ id: tabId, type: "ssh", label: "Proxy", meta: { profileId: "saved", host: "internal.test", port: "3022" } });
+    app.openSftp();
+    component = mount(AppShell, { target: document.body });
+    await settle();
+    expect(invokeMock.mock.calls.some(([name]) => name === "sftp_connect")).toBe(false);
+    for (const sessionId of ["ssh:ready", "ssh:reconnected"]) {
+      app.registerSession({ tabId, sessionId, type: "ssh" });
+      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sftp_connect_session", { sessionId }));
+    }
+    app.unregisterSession(tabId);
+    await settle();
+    expect(invokeMock.mock.calls.some(([name]) => name === "sftp_connect")).toBe(false);
+  });
+
   it.each([
     ["ai", "left"], ["ai", "right"], ["sftp", "left"], ["sftp", "right"],
   ] as const)("allows the %s split's %s plugin panel to resize using the terminal row's full width", async (panel, side) => {
