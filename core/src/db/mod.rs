@@ -11,6 +11,7 @@ pub mod group;
 pub mod highlight;
 pub mod plugin;
 pub mod profile;
+pub(crate) mod recent_command;
 pub mod schema;
 pub mod secret;
 pub mod serial_profile;

@@ -13,7 +13,7 @@
   const targetId = app.snippetPickerTargetId();
   const values = new SvelteMap<string, string>();
 
-  let snippets = $state.raw<Snippet[]>([]);
+  let entries = $state.raw<(Snippet | string)[]>([]);
   let selected = $state.raw<Snippet | null>(null);
   let activeParameter = $state("");
   let focusIdx = $state(0);
@@ -28,13 +28,19 @@
   let parameters = $derived(selected?.parameters ?? []);
   let preview = $derived(selected ? snippetPreview(selected, values) : []);
   let complete = $derived(parameters.every(({ name }) => !!values.get(name)));
-  let filtered = $derived(snippets.filter(snippet =>
-    snippet.name.toLowerCase().includes(filter.toLowerCase()) ||
-    snippet.command.toLowerCase().includes(filter.toLowerCase())
+  let query = $derived(filter.toLowerCase());
+  let filtered = $derived(entries.filter(entry =>
+    typeof entry === "string" ? entry.toLowerCase().includes(query) :
+      entry.name.toLowerCase().includes(query) || entry.command.toLowerCase().includes(query)
   ));
 
   onMount(() => {
-    void app.loadSnippets().then(result => { snippets = result; }).catch(error => toast.error(errMsg(error)));
+    const onError = (error: unknown) => {
+      toast.error(errMsg(error));
+      return [];
+    };
+    void Promise.all([app.loadSnippets().catch(onError), app.loadRecentCommands().catch(onError)])
+      .then(([snippets, recent]) => { entries = [...snippets, ...recent]; });
     searchInput.focus();
     return registerBack({ handle: back, enabled: app.snippetPickerOpen });
   });
@@ -63,8 +69,12 @@
     else toast.error(t("snippet.picker.target_unavailable"));
   }
 
-  function choose(snippet: Snippet, index: number) {
+  function choose(snippet: Snippet | string, index: number) {
     focusIdx = index;
+    if (typeof snippet === "string") {
+      send(snippet);
+      return;
+    }
     if (!snippet.parameters?.length) {
       send(snippet.command);
       return;
@@ -134,7 +144,7 @@
     event.preventDefault();
     const direction = event.key === "ArrowDown" ? 1 : -1;
     focusIdx = Math.max(0, Math.min(focusIdx + direction, filtered.length - 1));
-    list.children[focusIdx]?.scrollIntoView({ block: "nearest" });
+    list.querySelectorAll(".picker-item")[focusIdx]?.scrollIntoView({ block: "nearest" });
   }
 </script>
 
@@ -142,20 +152,27 @@
   style:top={viewportTop + "px"} style:height={viewportHeight == null ? undefined : viewportHeight + "px"}
   onclick={(event) => { if (event.target === event.currentTarget) app.closeSnippetPicker(); }}>
   <div class="picker surface-popup" role="dialog" aria-modal="true" tabindex="-1"
-    aria-label={t("settings.section.snippets")} bind:this={dialog} onkeydown={handleKey}>
+    aria-label={t("snippet.picker.search")} bind:this={dialog} onkeydown={handleKey}>
     <div class="catalog" hidden={!!selected}>
       <input class="search" bind:this={searchInput} type="text" autocomplete="off" spellcheck={false}
         aria-label={t("snippet.picker.search")} placeholder={t("snippet.picker.search")} bind:value={filter}
         oninput={() => { focusIdx = 0; list.scrollTop = 0; }} />
       <div class="picker-list" bind:this={list}>
         {#each filtered as snippet, index (snippet)}
+          {#if typeof snippet === "string" && typeof filtered[index - 1] !== "string"}
+            <div class="recent-heading">{t("snippet.picker.recent")}</div>
+          {/if}
           <button class="picker-item" class:focused={focusIdx === index}
             onfocus={() => { focusIdx = index; }} onclick={() => choose(snippet, index)}>
-            <span class="picker-name">{snippet.name}</span>
-            <code class="picker-cmd">{#each snippetPreview(snippet) as part}<span class:marked={!!part.parameterName}>{part.text}</span>{/each}</code>
+            {#if typeof snippet === "string"}
+              <code class="picker-cmd recent" title={snippet}>{snippet}</code>
+            {:else}
+              <span class="picker-name">{snippet.name}</span>
+              <code class="picker-cmd">{#each snippetPreview(snippet) as part}<span class:marked={!!part.parameterName}>{part.text}</span>{/each}</code>
+            {/if}
           </button>
         {:else}
-          <div class="picker-empty">{t(filter ? "snippet.picker.no_matches" : "snippet.empty")}</div>
+          <div class="picker-empty">{t(filter ? "snippet.picker.no_matches" : "snippet.picker.empty")}</div>
         {/each}
       </div>
     </div>
@@ -226,6 +243,8 @@
     display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     font: 12px/1.5 var(--term-font); color: var(--text-sub);
   }
+  .recent-heading { padding: 8px 12px 4px; color: var(--text-sub); font-size: 12px; }
+  .picker-cmd.recent { color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
   .marked { text-decoration: underline var(--text-dim); text-underline-offset: 3px; }
   .picker-empty { padding: 16px; text-align: center; color: var(--text-sub); }
   header, footer { flex-shrink: 0; display: flex; align-items: center; gap: 12px; padding: 12px 16px; }

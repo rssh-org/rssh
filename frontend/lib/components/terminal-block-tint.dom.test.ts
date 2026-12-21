@@ -97,6 +97,11 @@ beforeEach(async () => {
   await vi.waitFor(() => expect(target.querySelectorAll(".block-hit")).toHaveLength(2));
 });
 
+it("records the echoed command when a block is submitted without opening the picker", () => {
+  expect(invokeMock).toHaveBeenCalledWith("record_recent_command", { command: "echo hello" });
+  expect(invokeMock).not.toHaveBeenCalledWith("load_recent_commands");
+});
+
 afterEach(async () => {
   stopInputTracking();
   if (component) await unmount(component);

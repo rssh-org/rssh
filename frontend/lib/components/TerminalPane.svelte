@@ -1720,7 +1720,10 @@
             app.loadCommandBlockMaxLines(),
         ]);
         if (destroyed) return;
-        blockTracker = createCommandBlockTracker(terminal, commandBlockSplitMode);
+        blockTracker = createCommandBlockTracker(terminal, commandBlockSplitMode, {
+            sessionId: () => disconnected || sshPrompt ? null : sessionId,
+            record: app.recordRecentCommand,
+        });
         blockTracker.onChange(() => {
             paintTick++;
             blockListRevision++;

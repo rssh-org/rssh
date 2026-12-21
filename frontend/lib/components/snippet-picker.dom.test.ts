@@ -23,13 +23,17 @@ function controls() {
 const left = controls();
 const right = controls();
 
-async function render(snippets = [literal, repeated]) {
-  invoke.mockImplementation(async (command: string) => command === "load_snippets" ? snippets : null);
+async function render(snippets = [literal, repeated], recent: string[] = []) {
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "load_snippets") return snippets;
+    if (command === "load_recent_commands") return recent;
+    return null;
+  });
   app.openSnippetPicker();
   picker = mount(SnippetPicker, { target: host });
   await vi.waitFor(() => {
     flushSync();
-    expect(host.querySelectorAll(".picker-item")).toHaveLength(snippets.length);
+    expect(host.querySelectorAll(".picker-item")).toHaveLength(snippets.length + recent.length);
   });
 }
 function search() { return host.querySelector<HTMLInputElement>(".search")!; }
@@ -75,6 +79,34 @@ it("sends an ordinary snippet literally with one click, even with duplicate name
   rows[0].click();
   expect(left.sendText).toHaveBeenCalledExactlyOnceWith(literal.command);
   expect(app.snippetPickerOpen()).toBe(false);
+});
+
+it("searches saved snippets and recent commands together and inserts history into the opening pane", async () => {
+  await render([literal], ["pwd", "echo  ${HOME}"]);
+  edit(search(), "EcHo");
+  expect([...host.querySelectorAll(".picker-item code")].map(el => el.textContent))
+    .toEqual([literal.command, "echo  ${HOME}"]);
+  app.setActivePane("right");
+  key(search(), "ArrowDown");
+  key(search(), "Enter");
+  expect(left.sendText).toHaveBeenCalledExactlyOnceWith("echo  ${HOME}");
+  expect(right.sendText).not.toHaveBeenCalled();
+  expect(app.snippetPickerOpen()).toBe(false);
+});
+
+it("offers recent commands by touch even without saved snippets", async () => {
+  await render([], ["pwd", "ls -la"]);
+  host.querySelector<HTMLButtonElement>(".picker-item")!.click();
+  expect(left.sendText).toHaveBeenCalledExactlyOnceWith("pwd");
+});
+
+it("keeps saved snippets available when reading history fails", async () => {
+  const error = vi.spyOn(toast, "error").mockImplementation(() => {});
+  vi.spyOn(app, "loadRecentCommands").mockRejectedValueOnce(new Error("History unavailable"));
+  await render([literal]);
+  expect(error).toHaveBeenCalledWith("History unavailable");
+  key(search(), "Enter");
+  expect(left.sendText).toHaveBeenCalledExactlyOnceWith(literal.command);
 });
 
 it("asks once for xxx and replaces both occurrences in echo yyy xxx zzz xxx", async () => {

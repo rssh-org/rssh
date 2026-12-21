@@ -82,6 +82,19 @@ pub async fn update_snippet(
 }
 
 #[tauri::command]
+pub async fn load_recent_commands(state: State<'_, Arc<AppState>>) -> AppResult<Vec<String>> {
+    rssh_core::commands::settings::load_recent_commands(&state).await
+}
+
+#[tauri::command]
+pub async fn record_recent_command(
+    state: State<'_, Arc<AppState>>,
+    command: String,
+) -> AppResult<()> {
+    rssh_core::commands::settings::record_recent_command(&state, command).await
+}
+
+#[tauri::command]
 pub fn reset_highlights(state: State<'_, Arc<AppState>>) -> Result<(), AppError> {
     let runtime = tauri::async_runtime::handle();
     let _guard = runtime.inner().enter();

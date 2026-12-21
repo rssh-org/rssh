@@ -9,10 +9,10 @@
  * Rules:
  *   1. Enter mode: Enter in normal buffer closes the previous block and opens
  *      a new one. This remains the deterministic default.
- *   2. Prompt mode: after startup or a submitted Enter, inspect only the
+ *   2. Prompt mode: after startup, Enter or Ctrl+C, inspect only the
  *      current logical cursor line after xterm parses output. The candidate
  *      must be a new line containing only a recognized prompt; detection then
- *      stays latched off until another Enter.
+ *      stays latched off until the next submission or interrupt.
  *   3. On switching to alternate buffer (vim/top/less/tmux) → close current
  *      and ignore alternate-buffer writes. Prompt mode can finish an existing
  *      wait when the normal buffer returns.
@@ -24,6 +24,7 @@
  * via `onChange` and redraws.
  */
 import type { Terminal, IMarker, IDisposable } from "@xterm/xterm";
+import { logicalLine, logicalStart } from "./block-content";
 import { detectPrompt } from "./prompt";
 
 export type CommandBlockSplitMode = "enter" | "prompt";
@@ -47,24 +48,10 @@ function colorForIndex(i: number): string {
   return `hsl(${hue.toFixed(1)}, 65%, 58%)`;
 }
 
-function logicalLineAtCursor(term: Terminal): { text: string; startLine: number; startOffset: number } | null {
-  const buf = term.buffer.active;
-  const cursorAbs = buf.baseY + buf.cursorY;
-  let startAbs = cursorAbs;
-  while (startAbs > 0 && buf.getLine(startAbs)?.isWrapped) startAbs--;
-
-  let text = "";
-  for (let y = startAbs; y <= cursorAbs; y++) {
-    const line = buf.getLine(y);
-    if (!line) return null;
-    text += line.translateToString(true);
-  }
-  return { text, startLine: startAbs, startOffset: startAbs - cursorAbs };
-}
-
 export function createCommandBlockTracker(
   term: Terminal,
   splitMode: CommandBlockSplitMode = "enter",
+  history?: { sessionId(): string | null; record(command: string): void },
 ): CommandBlockTracker {
   const blocks: CommandBlock[] = [];
   const listeners = new Set<() => void>();
@@ -75,6 +62,7 @@ export function createCommandBlockTracker(
 
   let waitingForPrompt = splitMode === "prompt";
   let submittedLine: IMarker | null = null;
+  let pendingCommand: { start: IMarker; sessionId: string } | undefined;
 
   const clearSubmittedLine = () => {
     submittedLine?.dispose();
@@ -82,9 +70,10 @@ export function createCommandBlockTracker(
   };
 
   const waitForReturnedPrompt = () => {
-    const line = logicalLineAtCursor(term);
+    const buf = term.buffer.active;
+    const cursor = buf.baseY + buf.cursorY;
     clearSubmittedLine();
-    submittedLine = line ? term.registerMarker(line.startOffset) : null;
+    submittedLine = term.registerMarker(logicalStart(buf, cursor) - cursor);
     waitingForPrompt = true;
   };
 
@@ -129,7 +118,31 @@ export function createCommandBlockTracker(
     emit();
   };
 
+  // SSH can still be echoing the tail at Enter. Read the first logical line
+  // once on the hard newline, before output can scroll the block away.
+  const recordPendingCommand = () => {
+    if (!pendingCommand || !history) return;
+    const { start, sessionId } = pendingCommand;
+    pendingCommand = undefined;
+    if (start.isDisposed || sessionId !== history.sessionId()) return;
+    const line = logicalLine(term.buffer.active, term.cols, start.line);
+    if (!line) return;
+    const prompt = detectPrompt(line.text);
+    // Bash and zsh continuation prompts can precede arbitrary text, as can
+    // a bare ">" in an interactive program. Keep those replies out of history.
+    if (!prompt || /^(?:heredoc|quote|dquote|bquote|cmdsubst)?>$/.test(line.text.slice(0, prompt.end))) return;
+    const command = line.text.slice(prompt.end).trimStart();
+    if (command) history.record(command);
+  };
+  if (history) disposables.push(term.onLineFeed(recordPendingCommand));
+
   const splitAt = (startOffset = 0) => {
+    // Some shells move down without LF. A second Enter on the same logical
+    // line can arrive before the first command has finished echoing.
+    const buf = term.buffer.active;
+    if (pendingCommand && logicalStart(buf, buf.baseY + buf.cursorY) > pendingCommand.start.line) {
+      recordPendingCommand();
+    }
     closeCurrent(startOffset - 1);
     openNew(startOffset);
   };
@@ -139,6 +152,7 @@ export function createCommandBlockTracker(
   // start.dispose()'s onDispose does blocks.indexOf(block) — blocks already empty,
   // so it neither re-splices nor double-emits. One emit() at the end.
   const resetAll = () => {
+    pendingCommand = undefined;
     clearSubmittedLine();
     waitingForPrompt = splitMode === "prompt";
     if (blocks.length === 0) return;
@@ -153,15 +167,25 @@ export function createCommandBlockTracker(
 
   // Enter mode splits on every `\r` (including multiline paste). Prompt mode
   // merely rearms its output-side detector after the submitted command.
+  const submit = () => {
+    if (splitMode === "enter") splitAt();
+    else waitForReturnedPrompt();
+
+    // Authentication can also show a prompt. Only capture a live session's
+    // submission on the block's first line, never later interactive replies.
+    pendingCommand = undefined;
+    const sessionId = history?.sessionId();
+    const block = blocks[blocks.length - 1];
+    if (!sessionId || !block || block.end) return;
+    if (submittedLine && submittedLine.line !== block.start.line) return;
+    pendingCommand = { start: block.start, sessionId };
+  };
+
   disposables.push(
     term.onData((data: string) => {
       if (term.buffer.active.type === "alternate") return;
-      for (const ch of data) {
-        if (ch === "\r") {
-          if (splitMode === "enter") splitAt();
-          else waitForReturnedPrompt();
-        }
-      }
+      if (splitMode === "prompt" && data === "\x03") waitForReturnedPrompt();
+      for (const ch of data) if (ch === "\r") submit();
     }),
   );
 
@@ -169,12 +193,14 @@ export function createCommandBlockTracker(
     disposables.push(
       term.onWriteParsed(() => {
         if (!waitingForPrompt || term.buffer.active.type === "alternate") return;
-        const line = logicalLineAtCursor(term);
+        const buf = term.buffer.active;
+        const cursor = buf.baseY + buf.cursorY;
+        const line = logicalLine(buf, term.cols, cursor);
         if (!line) return;
-        if (submittedLine && !submittedLine.isDisposed && submittedLine.line === line.startLine) return;
+        if (submittedLine && !submittedLine.isDisposed && submittedLine.line === line.row) return;
         const prompt = detectPrompt(line.text);
         if (!prompt || line.text.slice(prompt.end).trim().length > 0) return;
-        splitAt(line.startOffset);
+        splitAt(line.row - cursor);
         waitingForPrompt = false;
         clearSubmittedLine();
       }),
@@ -184,7 +210,10 @@ export function createCommandBlockTracker(
   // Rule 2: buffer switch. Close on entering alternate; ignore return.
   disposables.push(
     term.buffer.onBufferChange((buf) => {
-      if (buf.type === "alternate") closeCurrent();
+      if (buf.type === "alternate") {
+        pendingCommand = undefined;
+        closeCurrent();
+      }
     }),
   );
 

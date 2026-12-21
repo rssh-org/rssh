@@ -763,6 +763,12 @@ async fn dispatch_async(
             arg(&args, "snippet")?,
         )
         .await),
+        "load_recent_commands" => ok(crate::commands::settings::load_recent_commands(state).await),
+        "record_recent_command" => ok(crate::commands::settings::record_recent_command(
+            state,
+            arg(&args, "command")?,
+        )
+        .await),
         "save_discovery_tags" => ok(crate::commands::discovery::save_discovery_tags(
             state,
             arg(&args, "tags")?,
@@ -2321,6 +2327,45 @@ mod tests {
             error,
             err_value(AppError::not_found("ssh_session_not_found_msg", json!({})))
         );
+    }
+
+    #[tokio::test]
+    async fn recent_commands_are_shared_across_connections_without_losing_updates() {
+        let (state, _dir) = test_state();
+        let a = SessionOwner::Headless(uuid::Uuid::new_v4());
+        let b = SessionOwner::Headless(uuid::Uuid::new_v4());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let record = |owner, command: &str| {
+            dispatch_async(
+                &state,
+                owner,
+                "record_recent_command",
+                json!({"command": command}),
+                &tx,
+            )
+        };
+        let load = || dispatch_async(&state, &b, "load_recent_commands", json!({}), &tx);
+        assert_eq!(load().await.unwrap(), json!([]));
+        record(&a, "ls").await.unwrap();
+        record(&b, "pwd").await.unwrap();
+        for ignored in [
+            "ls",
+            "  ",
+            "ls\nexit",
+            "echo\r",
+            "\x1b[2J",
+            "ls\u{2028}exit",
+        ] {
+            record(&a, ignored).await.unwrap();
+        }
+        assert_eq!(load().await.unwrap(), json!(["pwd", "ls"]));
+
+        tokio::try_join!(record(&a, "echo  a"), record(&b, "echo a")).unwrap();
+        let mut rows = load().await.unwrap();
+        rows.as_array_mut()
+            .unwrap()
+            .sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        assert_eq!(rows, json!(["echo  a", "echo a", "ls", "pwd"]));
     }
 
     #[tokio::test(flavor = "current_thread")]

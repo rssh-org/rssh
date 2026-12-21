@@ -1,5 +1,6 @@
-import type { IBuffer, IMarker, Terminal } from "@xterm/xterm";
+import type { IMarker, Terminal } from "@xterm/xterm";
 import type { TerminalExcerpt as ReportExcerpt } from "../stores/incident-reports.svelte.ts";
+import { logicalLine, logicalStart } from "./block-content";
 export type { ReportExcerpt };
 
 export interface MenuReportCapture {
@@ -28,31 +29,6 @@ function pointedLine(terminal: Terminal, host: HTMLElement, point: Point | null)
     const buffer = terminal.buffer.active;
     const row = buffer.viewportY + Math.floor(y * terminal.rows / screen.height);
     return logicalLine(buffer, terminal.cols, row);
-}
-
-function logicalStart(buffer: IBuffer, row: number): number {
-    while (row > 0 && buffer.getLine(row)?.isWrapped) row--;
-    return row;
-}
-
-function logicalLine(buffer: IBuffer, cols: number, sourceRow: number) {
-    let row = logicalStart(buffer, sourceRow);
-    const start = row;
-    let line = buffer.getLine(row);
-    if (!line) return null;
-    let text = "";
-    let next = buffer.getLine(row + 1);
-    while (next?.isWrapped) {
-        // Match xterm's reflow rule: a wrapped row fills its width, except
-        // for the empty cell left when a double-width glyph could not fit.
-        const last = line.getCell(cols - 1);
-        const widePadding = last?.getWidth() === 1 && last.getChars() === "" && next.getCell(0)?.getWidth() === 2;
-        text += line.translateToString(false, 0, widePadding ? cols - 1 : cols);
-        line = next;
-        row++;
-        next = buffer.getLine(row + 1);
-    }
-    return { row: start, text: text + line.translateToString(true, 0, cols) };
 }
 
 type SourceAnchor = { marker: IMarker; source: Source };
