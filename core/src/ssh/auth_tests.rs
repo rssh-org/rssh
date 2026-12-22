@@ -302,8 +302,30 @@ impl MfaServer {
 impl server::Handler for MfaServer {
     type Error = russh_server::Error;
 
+    async fn auth_none(&mut self, user: &str) -> Result<server::Auth, Self::Error> {
+        use MethodKind::{KeyboardInteractive, Password, PublicKey};
+        let methods: &[MethodKind] = match user {
+            "guest" => return Ok(server::Auth::Accept),
+            "both" | "decline" => &[Password, KeyboardInteractive],
+            "alice" => &[PublicKey, Password],
+            _ => &[KeyboardInteractive],
+        };
+        Ok(server::Auth::Reject {
+            proceed_with_methods: Some(MethodSet::from(methods)),
+            partial_success: false,
+        })
+    }
+
     async fn auth_password(&mut self, user: &str, pw: &str) -> Result<server::Auth, Self::Error> {
-        Ok(self.factor(user == "alice" && pw == "test password"))
+        // A password retry after a rejected PAM answer must fail the test,
+        // even if the client maps a disconnect to an ordinary rejection.
+        if user == "both" && pw == "wrong" {
+            return Ok(server::Auth::Accept);
+        }
+        if !matches!(user, "alice" | "decline") {
+            return Err(russh_server::Error::Inconsistent);
+        }
+        Ok(self.factor(pw == "test password"))
     }
 
     async fn auth_publickey(
@@ -313,7 +335,8 @@ impl server::Handler for MfaServer {
     ) -> Result<server::Auth, Self::Error> {
         let valid = key.public_key == test_key().public_key()
             || key.public_key == second_key().public_key();
-        Ok(self.factor(user == "alice" && valid))
+        let allowed = user == "alice" || (user == "otp-first" && self.first_accepted);
+        Ok(self.factor(allowed && valid))
     }
 
     async fn auth_keyboard_interactive(
@@ -322,9 +345,41 @@ impl server::Handler for MfaServer {
         _: &str,
         response: Option<server::Response<'_>>,
     ) -> Result<server::Auth, Self::Error> {
+        if user == "decline" {
+            return Ok(server::Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(&[MethodKind::Password][..])),
+                partial_success: false,
+            });
+        }
+        // A PAM password prompt and the OTP can share one exchange or be
+        // separate keyboard-interactive methods linked by partial success.
+        let response =
+            if matches!(user, "pam" | "both" | "split" | "repeat") && !self.first_accepted {
+                let password = || server::Auth::Partial {
+                    name: "".into(),
+                    instructions: "".into(),
+                    prompts: vec![("Password: ".into(), false)].into(),
+                };
+                let Some(answers) = response else {
+                    return Ok(password());
+                };
+                if !answers.eq(["test password"]) {
+                    return Ok(server::Auth::reject());
+                }
+                if user == "split" {
+                    return Ok(self.factor(true));
+                }
+                self.first_accepted = true;
+                if user == "repeat" {
+                    return Ok(password());
+                }
+                None
+            } else {
+                response
+            };
         // An unexpected request must be distinguishable from an ordinary rejection.
         let offered = self.first_accepted && self.next.contains(&MethodKind::KeyboardInteractive);
-        if user != "interactive" && !(user == "alice" && offered) {
+        if !matches!(user, "interactive" | "otp-first") && !offered {
             return Err(russh_server::Error::Inconsistent);
         }
         let Some(mut answers) = response else {
@@ -341,11 +396,13 @@ impl server::Handler for MfaServer {
                 prompts: vec![("Device: ".into(), true), ("Code: ".into(), false)].into(),
             });
         };
-        Ok(if device == "phone" && answers.eq(["123456"]) {
-            server::Auth::Accept
-        } else {
-            server::Auth::reject()
-        })
+        if device != "phone" || !answers.eq(["123456"]) {
+            return Ok(server::Auth::reject());
+        }
+        if user == "otp-first" {
+            return Ok(self.factor(true));
+        }
+        Ok(server::Auth::Accept)
     }
 }
 
@@ -416,6 +473,7 @@ fn key_credential() -> Credential {
 enum OtpReply {
     Code(&'static str),
     Cancel,
+    CancelPassword,
     Timeout,
 }
 
@@ -444,12 +502,19 @@ async fn terminal_login(
     };
     tokio::pin!(login);
     let mut nonces = HashSet::new();
-    for expected in [
-        json!({"name":"Login", "instructions":"Verify account", "prompts":[]}),
-        json!({"name":"OTP", "instructions":"", "prompts":[
-            {"prompt":"Device: ", "echo":true}, {"prompt":"Code: ", "echo":false}
-        ]}),
-    ] {
+    let rounds = if matches!(reply, OtpReply::CancelPassword) {
+        vec![
+            json!({"name":"", "instructions":"", "prompts":[{"prompt":"Password: ", "echo":false}]}),
+        ]
+    } else {
+        vec![
+            json!({"name":"Login", "instructions":"Verify account", "prompts":[]}),
+            json!({"name":"OTP", "instructions":"", "prompts":[
+                {"prompt":"Device: ", "echo":true}, {"prompt":"Code: ", "echo":false}
+            ]}),
+        ]
+    };
+    for expected in rounds {
         let (event, payload) = tokio::select! {
             result = &mut login => panic!("authentication ended before challenge: {result:?}"),
             event = tokio::time::timeout(TIMEOUT, events.recv()) => event.unwrap().unwrap(),
@@ -469,7 +534,9 @@ async fn terminal_login(
                 .await
                 .unwrap();
         }
-        OtpReply::Cancel => ssh_auth_cancel(owner, state, id).await.unwrap(),
+        OtpReply::Cancel | OtpReply::CancelPassword => {
+            ssh_auth_cancel(owner, state, id).await.unwrap()
+        }
         OtpReply::Timeout => {
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(121)).await;
@@ -506,6 +573,95 @@ async fn key_password_and_explicit_interactive_support_multiple_rounds() {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn password_credential_negotiates_pam_and_only_prompts_for_the_remaining_questions() {
+    for user in ["pam", "both", "split"] {
+        let credential = Credential {
+            username: user.into(),
+            ..password_credential()
+        };
+        terminal_login(
+            credential,
+            &[MethodKind::KeyboardInteractive],
+            Some(OtpReply::Code("123456")),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn interactive_partial_success_can_enable_the_configured_key() {
+    let mut credential = key_credential();
+    credential.username = "otp-first".into();
+    terminal_login(
+        credential,
+        &[MethodKind::PublicKey],
+        Some(OtpReply::Code("123456")),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn none_can_succeed_and_a_declined_interactive_start_can_leave_password_available() {
+    for user in ["guest", "decline"] {
+        let credential = Credential {
+            username: user.into(),
+            ..password_credential()
+        };
+        terminal_login(credential, &[], None).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn repeated_password_and_non_password_credentials_require_manual_input() {
+    for credential_type in [
+        CredentialType::Password,
+        CredentialType::Key,
+        CredentialType::Agent,
+        CredentialType::Interactive,
+    ] {
+        let user = if credential_type == CredentialType::Password {
+            "repeat"
+        } else {
+            "pam"
+        };
+        // A stale secret on any other credential type must be ignored.
+        let credential = Credential {
+            credential_type,
+            username: user.into(),
+            ..password_credential()
+        };
+        let err = terminal_login(credential, &[], Some(OtpReply::CancelPassword))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "ssh_user_cancelled_auth");
+    }
+}
+
+#[tokio::test]
+async fn pam_rejection_and_cancellation_do_not_retry_the_password() {
+    let mut credential = Credential {
+        username: "both".into(),
+        ..password_credential()
+    };
+    let next = &[MethodKind::KeyboardInteractive];
+    let err = terminal_login(credential.clone(), next, Some(OtpReply::Cancel))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "ssh_user_cancelled_auth");
+
+    let err = terminal_login(credential.clone(), next, Some(OtpReply::Timeout))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "ssh_kbi_timeout");
+
+    credential.secret = Some("wrong".into());
+    let err = terminal_login(credential, next, None).await.unwrap_err();
+    assert_eq!(err.code(), "ssh_auth_rejected");
 }
 
 #[tokio::test]
