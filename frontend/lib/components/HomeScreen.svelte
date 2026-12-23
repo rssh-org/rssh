@@ -265,7 +265,7 @@
         kind: "ssh", id: `ssh:${p.id}`, name: p.name,
         sub: `${cred?.username ?? "?"}@${p.host}:${p.port}`,
         icon: connectionIconName("ssh"), iconClass: "", groupId: p.group_id ?? null,
-        pinProfileId: p.id, open: () => connectProfile(p),
+        pinProfileId: p.id, open: () => app.connectSshProfile(p, paneId),
         details: () => sshDetails(p, credentials, profiles),
       };
     }),
@@ -623,21 +623,6 @@
   function toggleProfilePin(profileId: string) {
     if (app.isProfilePinned(profileId)) app.unpinProfile(profileId);
     else app.pinProfile(profileId);
-  }
-
-  function connectProfile(p: Profile) {
-    const tabId = `ssh:${crypto.randomUUID()}`;
-    const cred = credentials.find((c) => c.id === p.credential_id);
-    app.openTab({
-      id: tabId, type: "ssh", label: p.name,
-      meta: {
-        profileId: p.id,
-        host: p.host, port: String(p.port),
-        username: cred?.username ?? "",
-        authType: cred?.type ?? "password",
-        secret: cred?.secret ?? "",
-      },
-    }, paneId);
   }
 
   function openForward(f: Forward) {

@@ -7,6 +7,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 vi.mock("../stores/app.svelte.ts", () => ({
   addTab: vi.fn(),
+  connectSshProfile: vi.fn(),
 }));
 
 import { invoke } from "@tauri-apps/api/core";
@@ -67,7 +68,7 @@ describe("registerRsshOscHandlers — dispatch shape", () => {
 });
 
 describe("open: handler", () => {
-  it("opens a tab when profile exists (case-insensitive match)", async () => {
+  it("opens a matching profile without loading credentials into tab metadata", async () => {
     const { dispatch } = setup();
     (invoke as any).mockImplementation(async (cmd: string) => {
       if (cmd === "list_profiles")
@@ -80,23 +81,14 @@ describe("open: handler", () => {
             credential_id: "c1",
           },
         ];
-      if (cmd === "get_credential")
-        return { username: "alice", type: "key", secret: "PEM..." };
       throw new Error(`unexpected invoke ${cmd}`);
     });
 
     expect(dispatch("open:myhost")).toBe(true);
     await flush();
 
-    expect(app.addTab).toHaveBeenCalledTimes(1);
-    const arg = (app.addTab as any).mock.calls[0][0];
-    expect(arg.type).toBe("ssh");
-    expect(arg.label).toBe("MyHost");
-    expect(arg.meta.profileId).toBe("p1");
-    expect(arg.meta.host).toBe("1.2.3.4");
-    expect(arg.meta.port).toBe("22");
-    expect(arg.meta.username).toBe("alice");
-    expect(arg.meta.authType).toBe("key");
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(app.connectSshProfile).toHaveBeenCalledWith(expect.objectContaining({ id: "p1", name: "MyHost" }));
   });
 
   it("reports error when profile not found", async () => {
@@ -106,46 +98,25 @@ describe("open: handler", () => {
     expect(dispatch("open:nope")).toBe(true);
     await flush();
 
-    expect(app.addTab).not.toHaveBeenCalled();
+    expect(app.connectSshProfile).not.toHaveBeenCalled();
     expect(reporter.error).toHaveBeenCalledWith(
       "Profile 'nope' not found",
     );
   });
 
-  it("reports error and does NOT open tab when get_credential throws", async () => {
-    // 旧行为：cred 拿不到也开 tab（注定连不上），用户要再等一次往返才报错。
-    // 新行为（应 CodeRabbit #7 的 review）：立即 ctx.error + return，不开死 tab。
+  it("reports lookup errors without opening a tab", async () => {
     const { dispatch, reporter } = setup();
-    (invoke as any).mockImplementation(async (cmd: string) => {
-      if (cmd === "list_profiles")
-        return [
-          {
-            id: "p1",
-            name: "h",
-            host: "h",
-            port: 22,
-            credential_id: "c1",
-          },
-        ];
-      if (cmd === "get_credential") throw new Error("denied");
-      throw new Error(`unexpected ${cmd}`);
-    });
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("denied"));
 
     expect(dispatch("open:h")).toBe(true);
     await flush();
 
-    expect(app.addTab).not.toHaveBeenCalled();
+    expect(app.connectSshProfile).not.toHaveBeenCalled();
     expect(reporter.error).toHaveBeenCalledTimes(1);
     const msg = (reporter.error as any).mock.calls[0][0] as string;
     expect(msg).toContain("Profile 'h'");
     expect(msg).toContain("denied");
   });
-
-  // 旧测试 "skips get_credential when profile has no credential_id" 已删——
-  // 应用层不变量：DB 中的 Profile.credential_id 永远非空（add/edit/import 强制
-  // 必填），所以"profile 没 credential_id"这个场景不应该存在。上面那条
-  // "opens tab even when get_credential throws (silently)" 已经覆盖了
-  // DB 不一致（cred 引用 broken）时的 fallback 路径。
 });
 
 describe("fwd: handler", () => {

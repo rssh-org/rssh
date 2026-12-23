@@ -3,6 +3,7 @@
 //! `Named` trait 把 Profile/Credential/Forward 的 (name, id) 抽象成统一形态，
 //! `find_id_by_name` 走泛型一份代替三份重复函数。
 
+use rssh_core::db::credential::{write_with_secret, Write};
 use rssh_core::error::AppResult;
 use rssh_core::models::{Credential, Forward, Profile};
 use rssh_core::secret::cred_secret_key;
@@ -67,21 +68,10 @@ pub fn load_cred_secrets(conn: &CliCtx, mut c: Credential) -> AppResult<Credenti
 /// 把 Credential 完整写入（DB INSERT + SecretStore secret）。
 /// 私钥 passphrase 不再持久化 — OpenSSH 会在使用 -i 时自行交互索取。
 pub fn upsert_cred_with_secrets(conn: &CliCtx, c: &Credential) -> AppResult<()> {
-    rssh_core::db::credential::insert(conn, c)?;
-    write_secret(conn, c)
+    write_with_secret(conn, conn.secret_store().as_ref(), c, Write::Upsert)
 }
 
 /// update 版本（DB UPDATE 而非 INSERT）。
 pub fn update_cred_with_secrets(conn: &CliCtx, c: &Credential) -> AppResult<()> {
-    rssh_core::db::credential::update(conn, c)?;
-    write_secret(conn, c)
-}
-
-fn write_secret(conn: &CliCtx, c: &Credential) -> AppResult<()> {
-    let sk = cred_secret_key(&c.id);
-    match c.secret.as_deref() {
-        Some(s) if !s.is_empty() => conn.secret_store().set(&sk, s)?,
-        _ => conn.secret_store().delete(&sk)?,
-    }
-    Ok(())
+    write_with_secret(conn, conn.secret_store().as_ref(), c, Write::Update)
 }

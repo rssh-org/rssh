@@ -309,7 +309,6 @@ pub fn run_with(
             commands::settings::remove_highlight,
             commands::settings::update_highlight,
             commands::settings::load_snippets,
-            commands::settings::save_snippets,
             commands::settings::update_snippet,
             commands::settings::load_recent_commands,
             commands::settings::record_recent_command,
@@ -358,7 +357,6 @@ pub fn run_with(
             #[cfg(any(windows, macos, linux, ohos))]
             commands::pty::list_shells,
             #[cfg(any(windows, macos, linux, ohos))]
-            commands::pty::refresh_shells,
             #[cfg(any(windows, macos, linux, ohos))]
             commands::pty::pty_spawn,
             #[cfg(any(windows, macos, linux, ohos))]
@@ -399,7 +397,6 @@ pub fn run_with(
             // Telnet (all platforms — plain TCP)
             commands::telnet::telnet_open,
             commands::telnet::telnet_write,
-            commands::telnet::telnet_write_line,
             commands::telnet::telnet_resize,
             commands::telnet::telnet_close,
             commands::telnet::list_telnet_profiles,
@@ -415,9 +412,6 @@ pub fn run_with(
             commands::sftp::sftp_list,
             commands::sftp::sftp_walk_remote_dir,
             commands::sftp::walk_local_dir,
-            commands::sftp::sftp_download,
-            commands::sftp::sftp_upload,
-            commands::sftp::sftp_mkdir,
             commands::sftp::sftp_close,
             // Stream transfer to/from a path (desktop) or content:// URI (mobile).
             commands::sftp::sftp_download_to,
@@ -482,10 +476,8 @@ pub fn run_with(
             commands::ai::ai_terminal_command,
             commands::ai::ai_command_result,
             commands::ai::ai_command_reject,
-            commands::ai::ai_audit_save,
             commands::ai::ai_audit_log_text,
             commands::ai::ai_audit_get,
-            commands::ai::ai_list_sessions,
             commands::ai::ai_conversations_list,
             commands::ai::ai_conversation_timeline,
             commands::ai::ai_conversation_save_timeline,

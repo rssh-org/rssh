@@ -15,7 +15,6 @@ import {
   COMMAND_BLOCK_MAX_LINES_DEFAULT,
   normalizeCommandBlockMaxLines,
 } from "../terminal/limits.ts";
-import type { ViewportSnapshot } from "../terminal/viewport-snapshot.ts";
 import { toast } from "./toast.svelte.ts";
 import type { AwsAuthCommit } from "./aws-auth.svelte.ts";
 import type { DiscoveryTag } from "./discovery.svelte.ts";
@@ -215,8 +214,8 @@ export interface RemoteEntry {
    Reactive state
    ═══════════════════════════════════════════════════════ */
 let _tabs = $state<Tab[]>([{ id: "home", type: "home", label: "" }]);
-let _activeTabId = $state("home");
 let _activeWorkspaceId = $state("home");
+// Tabs address individual panes. A split workspace keeps its own root id.
 let _activePaneId = $state("home");
 let _focusedPaneByWorkspace = $state<Record<string, string>>({});
 let _layoutByWorkspace = $state<Record<string, TerminalLayout | null>>({});
@@ -326,8 +325,8 @@ let _terminalTitles = $state<Record<string, string>>({});
 
 /* ─── Getters ─── */
 export function tabs() { return _tabs; }
-export function activeTabId() { return _activeTabId; }
-export function activeTab() { return _tabs.find(t => t.id === _activeTabId); }
+export function activeTabId() { return _activePaneId; }
+export function activeTab() { return _tabs.find(t => t.id === _activePaneId); }
 export function settingsActive() { return _settingsActive; }
 export function settingsFullscreen() { return layout.compact() && _settingsActive; }
 export function settingsCanGoBack() { return _settingsActive; }
@@ -339,7 +338,7 @@ export function connectionUpdateId(): string | null {
   return _connectionEditorIntent.mode === "edit" ? _connectionEditorIntent.sourceId : null;
 }
 /** 当前活跃 tab 的 SFTP 是否打开（toolbar / Esc / × 按钮等用这个）。 */
-export function sftpOpen() { return sftpPanel.isOpen(_activeTabId); }
+export function sftpOpen() { return sftpPanel.isOpen(_activePaneId); }
 /** 任意 tab 是否查询；用 tab id 显式问。 */
 export function sftpOpenForTab(tabId: string) { return sftpPanel.isOpen(tabId); }
 /** 模板 {#each} 遍历所有"开了 SFTP"的 tab 用——保持 SftpBrowser 实例存活以便切回时 cwd 不丢。 */
@@ -382,20 +381,15 @@ export function ensureWorkspaceLayout(rootId: string): TerminalLayout | null {
   }
   return _layoutByWorkspace[rootId] ?? null;
 }
-export function terminalLayout(): TerminalLayout | null {
-  return layoutForWorkspace(_activeWorkspaceId);
-}
 
 export function setActiveWorkspace(id: string) {
   const tab = _tabs.find((candidate) => candidate.id === id && !candidate.paneOf);
   if (!tab) return;
   _activeWorkspaceId = id;
   const focusedPaneId = _focusedPaneByWorkspace[id];
-  const paneId = focusedPaneId && paneIdsForWorkspace(id).includes(focusedPaneId)
+  _activePaneId = focusedPaneId && paneIdsForWorkspace(id).includes(focusedPaneId)
     ? focusedPaneId
     : id;
-  _activePaneId = paneId;
-  _activeTabId = paneId;
   _settingsActive = false;
   const idx = _tabs.findIndex((candidate) => candidate.id === id);
   if (_tabMru && idx > 1) moveTab(idx, 1);
@@ -408,7 +402,6 @@ export function setActivePane(id: string) {
   if (!workspaceId || workspaceId !== _activeWorkspaceId) return;
   if (tab.paneOf && !paneIdsForWorkspace(workspaceId).includes(id)) return;
   _activePaneId = id;
-  _activeTabId = id;
   _focusedPaneByWorkspace[workspaceId] = id;
   _settingsActive = false;
 }
@@ -506,11 +499,7 @@ export function closePane(id: string) {
   if (_focusedPaneByWorkspace[pane.workspaceId] === id) {
     _focusedPaneByWorkspace[pane.workspaceId] = collectLeafIds(nextLayout)[0] ?? pane.workspaceId;
   }
-  if (wasActive) {
-    const nextPaneId = _focusedPaneByWorkspace[pane.workspaceId];
-    _activePaneId = nextPaneId;
-    _activeTabId = nextPaneId;
-  }
+  if (wasActive) _activePaneId = _focusedPaneByWorkspace[pane.workspaceId];
 }
 
 
@@ -518,16 +507,8 @@ export function closePane(id: string) {
 export function setActiveTab(id: string) {
   const tab = _tabs.find((candidate) => candidate.id === id);
   if (!tab) return;
-  if (id === "home") {
-    _activeWorkspaceId = "home";
-    _activePaneId = "home";
-    _activeTabId = "home";
-    _settingsActive = false;
-  } else if (tab.paneOf) {
-    setActivePane(id);
-  } else {
-    setActiveWorkspace(id);
-  }
+  if (tab.paneOf) setActivePane(id);
+  else setActiveWorkspace(id);
 }
 
 export function addTab(tab: Tab) {
@@ -546,7 +527,6 @@ export function addTab(tab: Tab) {
   if (isTerminalTabType(rootTab.type)) ensureWorkspaceLayout(rootTab.id);
   _activeWorkspaceId = rootTab.id;
   _activePaneId = rootTab.id;
-  _activeTabId = rootTab.id;
   _focusedPaneByWorkspace[rootTab.id] = rootTab.id;
   _settingsActive = false;
   recordRecentHomeItem(rootTab);
@@ -643,7 +623,7 @@ export function closeTab(id: string) {
     return;
   }
 
-  const wasActiveWorkspace = _activeWorkspaceId === id || _activeTabId === id;
+  const wasActiveWorkspace = _activeWorkspaceId === id;
   const visibleBefore = workspaceTabs();
   const visibleIndex = visibleBefore.findIndex((candidate) => candidate.id === id);
   const idsToClose = [id, ..._tabs.filter((candidate) => candidate.workspaceId === id).map((candidate) => candidate.id)];
@@ -809,11 +789,7 @@ interface TerminalControls {
    *  see sendToTerminal. */
   sendText(text: string): void;
   focus(): void;
-  /** Read-only minimap projection of the visible viewport, for the broadcast
-   *  editor's session previews. Optional: panes that predate it just show blank. */
-  readViewport?(): ViewportSnapshot | null;
-  /** Read-only viewport text, or the live screen's tail when recentRows is
-   *  supplied. Optional, same as readViewport. */
+  /** Read-only viewport text, or the live screen's tail when recentRows is supplied. */
   readViewportText?(recentRows?: number): string[] | null;
 }
 
@@ -825,10 +801,10 @@ export function unregisterTerminalControls(tabId: string) {
   _terminalControls.delete(tabId);
 }
 export function sendToTerminal(text: string) {
-  _terminalControls.get(_activeTabId)?.writeControl(text);
+  _terminalControls.get(_activePaneId)?.writeControl(text);
 }
 export function sendArrow(dir: ArrowDir, mod: number) {
-  _terminalControls.get(_activeTabId)?.sendArrow(dir, mod);
+  _terminalControls.get(_activePaneId)?.sendArrow(dir, mod);
 }
 export function terminalGetSelection(tabId: string): string {
   return _terminalControls.get(tabId)?.getSelection() ?? "";
@@ -838,19 +814,13 @@ export async function terminalPaste(tabId: string) {
 }
 /** Send user text to the active terminal honoring its EOL. */
 export function sendTextToActiveTerminal(text: string) {
-  _terminalControls.get(_activeTabId)?.sendText(text);
+  _terminalControls.get(_activePaneId)?.sendText(text);
 }
 /** Return keyboard focus to a tab's terminal — used by modals (snippet picker,
  *  search) that steal focus and must hand it back on close, else focus falls
  *  to document.body and the user can't type until they click the terminal. */
 export function terminalFocus(tabId: string) {
   _terminalControls.get(tabId)?.focus();
-}
-
-/** Read-only viewport minimap for a tab, or null if the pane can't provide one.
- *  Reuses the tab's existing terminal buffer — no new connection, no replay. */
-export function readTerminalViewport(tabId: string): ViewportSnapshot | null {
-  return _terminalControls.get(tabId)?.readViewport?.() ?? null;
 }
 
 /** Read-only viewport text, or recent live rows, for a tab's preview. Returns
@@ -942,7 +912,7 @@ export function broadcastToSessions(tabIds: string[], text: string) {
 let _snippetPickerTargetId = $state<string | null>(null);
 export function snippetPickerOpen() { return _snippetPickerTargetId !== null; }
 export function snippetPickerTargetId() { return _snippetPickerTargetId; }
-export function openSnippetPicker(targetId = _activeTabId) { _snippetPickerTargetId = targetId; }
+export function openSnippetPicker(targetId = _activePaneId) { _snippetPickerTargetId = targetId; }
 export function closeSnippetPicker() { _snippetPickerTargetId = null; }
 export function sendSnippetToTerminal(targetId: string, text: string): boolean {
   const tab = _tabs.find(candidate => candidate.id === targetId);
@@ -954,6 +924,14 @@ export function sendSnippetToTerminal(targetId: string, text: string): boolean {
   setActivePane(targetId);
   controls.sendText(text);
   return true;
+}
+
+/** Window clones persist tab metadata. Only ssh_connect resolves the credential. */
+export function connectSshProfile(profile: Profile, targetPaneId?: string) {
+  openTab({
+    id: `ssh:${crypto.randomUUID()}`, type: "ssh", label: profile.name,
+    meta: { profileId: profile.id, host: profile.host, port: String(profile.port) },
+  }, targetPaneId);
 }
 
 /** Open a terminal tab from a saved serial profile (Home cards + the manager
@@ -1428,8 +1406,7 @@ export function reconcileCompactPanels() {
  *  没有远端文件系统）。这里 gate tab.type，防止键盘 navigate("sftp") 等路径
  *  绕过 UI，把 home/local/edit tab 错误标为 open。 */
 export function openSftp() {
-  if (!_activeTabId) return;
-  const tab = _tabs.find(t => t.id === _activeTabId);
+  const tab = activeTab();
   if (!tab || tab.type !== "ssh") return;
   if (layout.compact() && ai.isOpen(tab.id)) {
     // Closing hides AI synchronously. Its teardown must not delay opening SFTP
@@ -1442,8 +1419,7 @@ export function openSftp() {
   sftpPanel.openPanel(tab.id);
 }
 export function closeSftp() {
-  if (!_activeTabId || !sftpPanel.isOpen(_activeTabId)) return;
-  sftpPanel.closePanel(_activeTabId);
+  if (sftpOpen()) sftpPanel.closePanel(_activePaneId);
 }
 
 /* ─── Pinned profiles ─── */
@@ -1464,7 +1440,6 @@ export function navigate(s: string, editId?: string) {
   openSettings();
   settingsNavigate(s as SettingsPage, editId);
 }
-export function goBack() { return settingsBack(); }
 
 /* ═══════════════════════════════════════════════════════
    Data fetching helpers

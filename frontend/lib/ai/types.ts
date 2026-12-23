@@ -318,5 +318,3 @@ export type AuditKind =
   | { type: "context_rolled_back"; user_message_index: number; dropped_messages: number }
   | { type: "note"; message: string }
   | { type: "error"; message: string };
-
-export type AiPanelPosition = "left" | "right";

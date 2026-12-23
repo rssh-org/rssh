@@ -12,6 +12,8 @@
   let name = $state(""); let username = $state("");
   let credentialType = $state("password"); let secret = $state("");
   let saveToRemote = $state(false);
+  let loading = $state(true);
+  let loadError = $state("");
   let saving = $state(false);
   let picking = $state(false);
 
@@ -27,13 +29,22 @@
   ]);
 
   onMount(async () => {
-    if (id) {
-      const c = await invoke<any>("get_credential", { id });
+    try {
+      if (!id) return;
+      const c = await invoke<app.Credential>("get_credential", { id });
       name = c.name; username = c.username;
-      credentialType = c.type; secret = c.secret ?? "";
+      credentialType = c.type;
+      if (c.type === "key" || c.type === "password") secret = c.secret ?? "";
       saveToRemote = c.save_to_remote;
-    }
+    } catch (e) { loadError = errMsg(e); }
+    finally { loading = false; }
   });
+
+  function changeType(type: string | number | null) {
+    if (typeof type !== "string" || type === credentialType) return;
+    secret = "";
+    credentialType = type;
+  }
 
   /** Read the key file in the webview — one path for desktop, mobile and
    *  browser. null = user cancelled, so leave the textarea alone. */
@@ -80,47 +91,54 @@
 </script>
 
 <div class="page">
-  <div class="form">
-    <label>{t("credential.name")}</label>
-    <input type="text" bind:value={name} placeholder="prod-key" />
-    <label>{t("credential.username")}</label>
-    <input type="text" bind:value={username} placeholder="root" />
-    <label>{t("credential.auth_type")}</label>
-    <Select bind:value={credentialType} options={credentialTypeOptions} />
-    {#if credentialType === "password"}
-      <label>{t("credential.password")}</label>
-      <input type="password" bind:value={secret} />
-    {:else if credentialType === "key"}
-      <label>{t("credential.private_key")}</label>
-      <textarea bind:value={secret} rows="6" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
-      <div class="key-quick">
-        <button class="btn btn-sm" onclick={pickKeyFile} disabled={picking}>
-          {t("credential.pick_key_file")}
-        </button>
-        {#if app.capabilities().defaultKeyFiles}
-          {#each DEFAULT_KEY_NAMES as keyName}
-            <button class="chip" onclick={() => fillDefaultKey(keyName)} disabled={picking}>~/.ssh/{keyName}</button>
-          {/each}
-        {/if}
+  {#if loading}
+    {t("common.loading")}
+  {:else if loadError}
+    <div role="alert">{loadError}</div>
+  {:else}
+    <div class="form">
+      <label for="credential-name">{t("credential.name")}</label>
+      <input id="credential-name" type="text" bind:value={name} placeholder="prod-key" />
+      <label for="credential-username">{t("credential.username")}</label>
+      <input id="credential-username" type="text" bind:value={username} placeholder="root" />
+      <label for="credential-type">{t("credential.auth_type")}</label>
+      <Select id="credential-type" value={credentialType} options={credentialTypeOptions}
+              onchange={changeType} disabled={picking || saving} />
+      {#if credentialType === "password"}
+        <label for="credential-password">{t("credential.password")}</label>
+        <input id="credential-password" type="password" bind:value={secret} />
+      {:else if credentialType === "key"}
+        <label for="credential-key">{t("credential.private_key")}</label>
+        <textarea id="credential-key" bind:value={secret} rows="6" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+        <div class="key-quick">
+          <button class="btn btn-sm" onclick={pickKeyFile} disabled={picking}>
+            {t("credential.pick_key_file")}
+          </button>
+          {#if app.capabilities().defaultKeyFiles}
+            {#each DEFAULT_KEY_NAMES as keyName}
+              <button class="chip" onclick={() => fillDefaultKey(keyName)} disabled={picking}>~/.ssh/{keyName}</button>
+            {/each}
+          {/if}
+        </div>
+        <p class="hint">{t("credential.encrypted_key_hint")}</p>
+      {:else if credentialType === "agent"}
+        <p class="hint agent-hint">{t("credential.agent_hint")}</p>
+      {/if}
+      <div class="switch-card">
+        <div class="switch-card-body">
+          <div class="switch-card-title" class:on={saveToRemote} class:off={!saveToRemote}>{t("credential.sync_to_remote")}</div>
+          <div class="switch-card-desc">{t("credential.sync_to_remote_desc")}</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" bind:checked={saveToRemote} />
+          <span class="slider"></span>
+        </label>
       </div>
-      <p class="hint">{t("credential.encrypted_key_hint")}</p>
-    {:else if credentialType === "agent"}
-      <p class="hint agent-hint">{t("credential.agent_hint")}</p>
-    {/if}
-    <div class="switch-card">
-      <div class="switch-card-body">
-        <div class="switch-card-title" class:on={saveToRemote} class:off={!saveToRemote}>{t("credential.sync_to_remote")}</div>
-        <div class="switch-card-desc">{t("credential.sync_to_remote_desc")}</div>
-      </div>
-      <label class="switch">
-        <input type="checkbox" bind:checked={saveToRemote} />
-        <span class="slider"></span>
-      </label>
+      <button class="btn btn-accent" onclick={save} disabled={saving || picking || !name.trim() || !username.trim()}>
+        {saving ? t("common.saving") : t("common.save")}
+      </button>
     </div>
-    <button class="btn btn-accent" onclick={save} disabled={saving || !name.trim() || !username.trim()}>
-      {saving ? t("common.saving") : t("common.save")}
-    </button>
-  </div>
+  {/if}
 </div>
 
 <style>

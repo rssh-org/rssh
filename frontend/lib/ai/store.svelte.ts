@@ -1389,14 +1389,6 @@ export async function getAudit(session: SessionInstanceRef): Promise<AuditLog> {
   });
 }
 
-export async function saveAudit(session: SessionInstanceRef, file_path: string) {
-  return invoke("ai_audit_save", {
-    tabId: session.tabId,
-    instanceId: session.instanceId,
-    filePath: file_path,
-  });
-}
-
 /** 拿审计 .log 文本，用统一的 saveTextFile 存盘（桌面 / 移动 / 浏览器一套）。 */
 export async function saveAuditWithDialog(session: SessionInstanceRef): Promise<string | null> {
   const text = await invoke<string>("ai_audit_log_text", {
@@ -2049,10 +2041,6 @@ function detachListeners(tab_id: string) {
 
 export async function listSkills(): Promise<SkillRecord[]> {
   return invoke<SkillRecord[]>("ai_list_skills");
-}
-
-export async function getSkill(id: string): Promise<SkillRecord | null> {
-  return invoke<SkillRecord | null>("ai_get_skill", { id });
 }
 
 export async function saveSkill(s: { id: string; name: string; description: string; content: string }): Promise<void> {

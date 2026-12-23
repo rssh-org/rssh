@@ -18,8 +18,6 @@ pub struct CancelGuard<'a> {
 
 impl<'a> CancelGuard<'a> {
     /// 注册 flag。返回 (guard, flag)：guard 控生命周期，flag 喂给 streaming 函数。
-    /// `pub` 让 headless server 复用同一套 RAII 清理（drop 时 unregister，覆盖
-    /// 正常返回 / 早 `?` / panic 三种路径），避免手写 register/remove 漏删。
     pub fn register(
         state: &'a AppState,
         transfer_id: String,
@@ -144,28 +142,6 @@ pub async fn sftp_walk_remote_dir(
     h.walk_files(&remote_root).await
 }
 
-/// The file adapter owns local filesystem and authorized URI traversal.
-
-pub async fn sftp_download(state: &AppState, sftp_id: String, path: String) -> AppResult<Vec<u8>> {
-    let h = get_sftp(&state, &sftp_id)?;
-    h.download(&path).await
-}
-
-pub async fn sftp_upload(
-    state: &AppState,
-    sftp_id: String,
-    path: String,
-    data: Vec<u8>,
-) -> AppResult<()> {
-    let h = get_sftp(&state, &sftp_id)?;
-    h.upload(&path, &data).await
-}
-
-pub async fn sftp_mkdir(state: &AppState, sftp_id: String, path: String) -> AppResult<()> {
-    let h = get_sftp(&state, &sftp_id)?;
-    h.mkdir(&path).await
-}
-
 pub async fn sftp_close(
     owner: crate::state::SessionOwner,
     state: &AppState,
@@ -173,28 +149,6 @@ pub async fn sftp_close(
 ) -> AppResult<()> {
     crate::commands::lifecycle::close_resource(&state, &sftp_id, SessionKind::Sftp, &owner)
 }
-
-/// Pick a destination or source using the native host; keep authorization URIs intact.
-
-/// Select a source or destination directory and retain its platform grant.
-
-// File access keeps its native errors for non-SFTP callers. Preserve SFTP's
-// existing open-error contract without nesting a coded error inside params.
-pub fn local_open_error(error: AppError) -> AppError {
-    match error {
-        AppError::Io(cause) => AppError::sftp(
-            "sftp_io_failed",
-            json!({ "op": "open", "err": cause.params["err"] }),
-        ),
-        other => other,
-    }
-}
-
-/// Stream-download to a caller-supplied local target. transfer_id is used as the
-/// `sftp:progress:{transfer_id}` event suffix (R1) so the frontend listens
-/// per-transfer instead of multiplexing one global stream.
-
-/// Stream-upload from a caller-supplied local source. transfer_id mirrors above.
 
 pub async fn sftp_remove(state: &AppState, sftp_id: String, path: String) -> AppResult<()> {
     let h = get_sftp(&state, &sftp_id)?;
@@ -224,30 +178,4 @@ pub fn sftp_cancel_transfer(
     transfer_id: String,
 ) -> AppResult<()> {
     state.sftp_transfers.cancel(state, owner, &transfer_id)
-}
-
-#[cfg(test)]
-mod file_error_tests {
-    use super::*;
-
-    #[test]
-    fn local_open_failure_preserves_sftp_wire_error_without_nested_encoding() {
-        let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
-        let error = local_open_error(io.into());
-        let AppError::Sftp(cause) = error else {
-            panic!("expected the existing SFTP open error");
-        };
-        assert_eq!(cause.code, "sftp_io_failed");
-        assert_eq!(
-            cause.params,
-            json!({ "op": "open", "err": "access denied" })
-        );
-    }
-
-    #[test]
-    fn provider_authorization_errors_keep_their_original_contract() {
-        let error = AppError::other("ohos_native_failed", json!({"err": "not selected"}));
-        let expected = error.to_string();
-        assert_eq!(local_open_error(error).to_string(), expected);
-    }
 }

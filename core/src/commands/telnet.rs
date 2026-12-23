@@ -85,10 +85,6 @@ pub fn telnet_write(state: &AppState, session_id: String, data: Vec<u8>) -> AppR
     telnet_handle(&state, &session_id)?.write(&data)
 }
 
-pub fn telnet_write_line(state: &AppState, session_id: String, text: String) -> AppResult<()> {
-    telnet_handle(&state, &session_id)?.write_line(&text)
-}
-
 /// Report the terminal size to the server (NAWS). Unlike serial, telnet HAS
 /// rows/cols; before the server activates NAWS this is a silent no-op.
 pub fn telnet_resize(state: &AppState, session_id: String, cols: u16, rows: u16) -> AppResult<()> {

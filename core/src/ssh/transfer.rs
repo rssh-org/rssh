@@ -163,10 +163,6 @@ async fn snapshot(
     Ok(Some(Snapshot { identity, sha256 }))
 }
 
-fn same_file(expected: &Snapshot, actual: &Snapshot) -> bool {
-    expected == actual
-}
-
 /// Generic engine shared by both directions. The command layer serializes
 /// attempts targeting the same canonical destination, including across SFTP
 /// reconnects, and rejects changes to owner, host identity, source or target.
@@ -245,7 +241,7 @@ async fn run_transfer(
     if state
         .source
         .as_ref()
-        .is_some_and(|saved| !same_file(saved, &current_source))
+        .is_some_and(|saved| saved != &current_source)
     {
         return Err(failure("sftp_transfer_source_changed", source_path));
     }
@@ -259,13 +255,10 @@ async fn run_transfer(
             progress(host, transfer_id, state, "committing", 0, 0);
             return finish_cleanup(receiver, state).await;
         }
-    }
-
-    if state.original.is_none() {
-        state.original = Some(snapshot(receiver, destination, &cancel, |_| {}).await?);
-    }
-    if state.phase == CommitPhase::Receiving || state.phase == CommitPhase::DirectRename {
+    } else if state.original.is_some() {
         verify_original(receiver, destination, state, &cancel).await?;
+    } else {
+        state.original = Some(snapshot(receiver, destination, &cancel, |_| {}).await?);
     }
 
     if state.part.is_none() {
@@ -435,10 +428,11 @@ async fn recover_commit(
             failure("sftp_transfer_result_unknown", destination),
         ));
     }
-    if matches!(
-        state.phase,
-        CommitPhase::BackupRename | CommitPhase::Install | CommitPhase::Cleanup
-    ) {
+    if state.phase == CommitPhase::DirectRename {
+        if state.original.as_ref() != Some(&current) {
+            return Err(failure("sftp_transfer_target_changed", destination));
+        }
+    } else {
         let backup = state.backup.as_ref().unwrap();
         let saved = snapshot(endpoint, backup, cancel, |_| {})
             .await
@@ -1087,6 +1081,7 @@ mod tests {
         lose_cleanup_reply: AtomicBool,
         fail_close: Arc<AtomicBool>,
         fail_flush: Arc<AtomicBool>,
+        reads: Mutex<Vec<String>>,
         renames: Mutex<Vec<(String, String, bool)>>,
     }
 
@@ -1112,6 +1107,9 @@ mod tests {
         }
         async fn open(&self, path: &str, mode: TransferMode) -> AppResult<Box<dyn TransferStream>> {
             let stream = NativeEndpoint.open(path, mode).await?;
+            if matches!(mode, TransferMode::Read) {
+                self.reads.lock().unwrap().push(path.to_owned());
+            }
             if matches!(mode, TransferMode::ReadWrite) {
                 Ok(Box::new(FaultStream {
                     inner: stream,
@@ -1266,6 +1264,36 @@ mod tests {
             &tokio::sync::Mutex::new(()),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn overwrite_reads_the_old_file_once_at_start_and_once_under_the_commit_lock() {
+        let (_dir, source, dest) = files(b"replacement");
+        std::fs::write(&dest, b"original").unwrap();
+        let mut endpoint = FaultEndpoint {
+            generic_failure: true,
+            ..Default::default()
+        };
+        let mut state = TransferState::default();
+        assert!(run(&source, &dest, &endpoint, &mut state).await.is_err());
+        let target_reads = |endpoint: &FaultEndpoint| {
+            endpoint
+                .reads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| *path == &dest)
+                .count()
+        };
+        assert_eq!(target_reads(&endpoint), 2);
+
+        // Recovery already reads the destination. Reuse that snapshot before
+        // retrying, but still verify under the lock immediately before rename.
+        endpoint.generic_failure = false;
+        endpoint.reads.lock().unwrap().clear();
+        run(&source, &dest, &endpoint, &mut state).await.unwrap();
+        assert_eq!(target_reads(&endpoint), 2);
+        assert_eq!(std::fs::read(dest).unwrap(), b"replacement");
     }
 
     #[tokio::test]

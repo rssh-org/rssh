@@ -64,14 +64,6 @@ pub async fn load_snippets(state: State<'_, Arc<AppState>>) -> Result<Vec<Snippe
 }
 
 #[tauri::command]
-pub async fn save_snippets(
-    state: State<'_, Arc<AppState>>,
-    snippets: Vec<Snippet>,
-) -> Result<(), AppError> {
-    rssh_core::commands::settings::save_snippets(&state, snippets).await
-}
-
-#[tauri::command]
 pub async fn update_snippet(
     state: State<'_, Arc<AppState>>,
     index: Option<usize>,

@@ -1038,13 +1038,11 @@ async fn encrypted_exit_code_must_authenticate_before_it_is_accepted() {
     };
     let service = MockService::new(String::new());
     let (sink, _) = event_sink();
-    let (output, _) = broadcast::channel(1);
     let mut channel = SessionChannel::Shell {
         id: "id".into(),
         cols: 80,
         rows: 24,
         input: mpsc::channel(1).1,
-        output,
         sink,
     };
     let valid = Frame::input(0, EXIT_CODE, agent.encrypt(b"0").unwrap());

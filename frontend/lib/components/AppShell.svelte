@@ -905,11 +905,7 @@
     }
 
     function connectPinned(p: Profile) {
-        const tabId = `ssh:${crypto.randomUUID()}`;
-        app.addTab({
-            id: tabId, type: "ssh", label: p.name,
-            meta: {profileId: p.id, host: p.host, port: String(p.port)},
-        });
+        app.connectSshProfile(p);
         closeDrawer();
     }
 

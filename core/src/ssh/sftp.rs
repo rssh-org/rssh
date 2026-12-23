@@ -6,6 +6,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::{AppError, AppResult};
+use crate::files::atomic::AtomicDownload;
 use crate::models::Credential;
 use crate::ssh::client;
 
@@ -55,37 +56,6 @@ pub struct WalkEntry {
 /// fails the whole command at depth 32 — guards against symlink cycles and
 /// pathological server-side trees.
 const WALK_DEPTH_CAP: u32 = 32;
-
-/// Owns an AI download's deterministic `.part` path. Dropping the future at
-/// any await point drops this guard after the open file, so cancellation cannot
-/// leave a partial artifact behind.
-struct PartialDownloadGuard {
-    path: PathBuf,
-    committed: bool,
-}
-
-impl PartialDownloadGuard {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            committed: false,
-        }
-    }
-
-    fn commit(mut self, local_path: &Path) -> std::io::Result<()> {
-        std::fs::rename(&self.path, local_path)?;
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for PartialDownloadGuard {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
 
 /// Join a remote path segment. Special-cases dir == "/" so the result never
 /// contains "//foo"; matches the convention used by the existing callers.
@@ -303,33 +273,6 @@ impl SftpHandle {
         Ok(result)
     }
 
-    pub async fn download(&self, remote_path: &str) -> AppResult<Vec<u8>> {
-        self.sftp.read(remote_path).await.map_err(|e| {
-            AppError::sftp(
-                "sftp_io_failed",
-                json!({ "op": "read", "err": e.to_string() }),
-            )
-        })
-    }
-
-    pub async fn upload(&self, remote_path: &str, data: &[u8]) -> AppResult<()> {
-        self.sftp.write(remote_path, data).await.map_err(|e| {
-            AppError::sftp(
-                "sftp_io_failed",
-                json!({ "op": "write", "err": e.to_string() }),
-            )
-        })
-    }
-
-    pub async fn mkdir(&self, path: &str) -> AppResult<()> {
-        self.sftp.create_dir(path).await.map_err(|e| {
-            AppError::sftp(
-                "sftp_io_failed",
-                json!({ "op": "create_dir", "err": e.to_string() }),
-            )
-        })
-    }
-
     pub async fn remove_file(&self, path: &str) -> AppResult<()> {
         self.sftp.remove_file(path).await.map_err(|e| {
             AppError::sftp(
@@ -439,99 +382,68 @@ impl SftpHandle {
         })
     }
 
-    /// Stream-download a remote file to a local path with a hard size cap.
-    /// 优先用 metadata.size 早期 bail；metadata.size=None 或服务器撒谎时，
-    /// 流式 cap 也会在超限的瞬间中止下载。
-    ///
-    /// 原子性：下载先写入 `<local_path>.part`，全部成功后 rename 到 local_path。
-    /// 任何失败路径（size cap、IO error、metadata 错误）都会清理 .part，
-    /// **不会污染 local_path**。无前端进度事件——AI 排障流程用。
+    /// AI downloads share the atomic local destination with PTY and connector
+    /// downloads. Check the stream as well as metadata: size may be missing or stale.
     pub async fn download_to_path(
         &self,
         remote_path: &str,
         local_path: &Path,
         max_bytes: u64,
     ) -> AppResult<u64> {
-        // 预检：metadata 已知大小且超限就早 bail，省一次 open。size=None
-        // 时不能假装它是 0（之前的 unwrap_or(0) 会让任何"未声明大小"的文件
-        // 直接绕过 max_bytes）—— 交给下面的 streaming cap 兜底。
-        let meta = self.sftp.metadata(remote_path).await.map_err(|e| {
+        let too_large = |size: u64| {
             AppError::sftp(
-                "sftp_io_failed",
-                json!({ "op": "metadata", "err": e.to_string() }),
+                "sftp_file_too_large",
+                json!({ "path": remote_path, "size": size, "limit": max_bytes }),
             )
-        })?;
-        if let Some(size) = meta.size {
-            if size > max_bytes {
-                return Err(AppError::sftp(
-                    "sftp_file_too_large",
-                    json!({ "path": remote_path, "size": size, "limit": max_bytes }),
-                ));
-            }
+        };
+        let meta = self
+            .sftp
+            .metadata(remote_path)
+            .await
+            .map_err(|e| sftp_transfer_error("metadata", remote_path, e))?;
+        if let Some(size) = meta.size.filter(|size| *size > max_bytes) {
+            return Err(too_large(size));
         }
 
-        // tmp_path = "<local_path>.part"。用 with_file_name 保留目录前缀。
-        let file_name = local_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| {
-                AppError::sftp(
-                    "sftp_io_failed",
-                    json!({ "op": "create", "err": "invalid local path" }),
-                )
-            })?;
-        let tmp_path = local_path.with_file_name(format!("{file_name}.part"));
-        let partial = PartialDownloadGuard::new(tmp_path.clone());
-        let mut remote_file = self.sftp.open(remote_path).await.map_err(|e| {
-            AppError::sftp(
-                "sftp_io_failed",
-                json!({ "op": "open", "err": e.to_string() }),
-            )
-        })?;
-        // `tokio::fs::File::create` runs on the blocking pool; dropping its
-        // future cannot cancel an already-started create, so it could recreate
-        // `.part` after the guard had removed it. The syscall is tiny: perform
-        // it in this poll, then hand the open descriptor to Tokio for writes.
-        let local_file = std::fs::File::create(&tmp_path)?;
-        let mut local_file = tokio::fs::File::from_std(local_file);
-
-        let mut transferred: u64 = 0;
-        let mut buf = vec![0u8; 32768];
-        loop {
-            let n = remote_file.read(&mut buf).await.map_err(|e| {
-                AppError::sftp(
-                    "sftp_io_failed",
-                    json!({ "op": "read", "err": e.to_string() }),
-                )
-            })?;
-            if n == 0 {
-                break;
+        let mut remote = self
+            .sftp
+            .open(remote_path)
+            .await
+            .map_err(|e| sftp_transfer_error("open", remote_path, e))?;
+        let mut target = AtomicDownload::create(local_path)?;
+        let result = async {
+            let mut transferred = 0;
+            let mut buf = vec![0u8; 32_768];
+            loop {
+                let n = remote
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| sftp_transfer_error("read", remote_path, e))?;
+                if n == 0 {
+                    return Ok(transferred);
+                }
+                transferred += n as u64;
+                if transferred > max_bytes {
+                    return Err(too_large(transferred));
+                }
+                target.stream().write_all(&buf[..n]).await?;
             }
-            // 运行时 cap：metadata 缺失 / 撒谎 / 下载途中文件增长都靠这里兜底。
-            // 这是 max_bytes 的唯一权威检查点，预检只是优化。
-            let next = transferred + n as u64;
-            if next > max_bytes {
-                // 主动关闭 server-side handle，免得让远端 fd 等到 session drop 才回收。
-                let _ = remote_file.shutdown().await;
-                return Err(AppError::sftp(
-                    "sftp_file_too_large",
-                    json!({ "path": remote_path, "size": next, "limit": max_bytes }),
-                ));
-            }
-            local_file.write_all(&buf[..n]).await?;
-            transferred = next;
         }
-
-        remote_file.shutdown().await.map_err(|e| {
-            AppError::sftp(
-                "sftp_io_failed",
-                json!({ "op": "close", "err": e.to_string() }),
-            )
-        })?;
-        local_file.shutdown().await?;
-        drop(local_file);
-        partial.commit(local_path)?;
-        Ok(transferred)
+        .await;
+        let close = remote
+            .shutdown()
+            .await
+            .map_err(|e| sftp_transfer_error("close", remote_path, e));
+        match result.and_then(|bytes| close.map(|()| bytes)) {
+            Ok(bytes) => {
+                target.commit().await?;
+                Ok(bytes)
+            }
+            Err(error) => {
+                target.abort().await;
+                Err(error)
+            }
+        }
     }
 
     /// Remote `mkdir -p`: ensure every ancestor directory of `path` exists.
@@ -577,39 +489,6 @@ impl SftpHandle {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn dropping_partial_download_removes_the_temporary_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let tmp_path = dir.path().join("artifact.part");
-        std::fs::write(&tmp_path, b"partial").unwrap();
-
-        {
-            let _partial = PartialDownloadGuard::new(tmp_path.clone());
-        }
-
-        assert!(!tmp_path.exists());
-    }
-
-    #[test]
-    fn committing_partial_download_replaces_the_existing_target() {
-        let dir = tempfile::tempdir().unwrap();
-        let local_path = dir.path().join("artifact");
-        let tmp_path = dir.path().join("artifact.part");
-        std::fs::write(&local_path, b"old").unwrap();
-        std::fs::write(&tmp_path, b"new").unwrap();
-
-        PartialDownloadGuard::new(tmp_path.clone())
-            .commit(&local_path)
-            .unwrap();
-
-        assert_eq!(std::fs::read(&local_path).unwrap(), b"new");
-        assert!(!tmp_path.exists());
     }
 }
 
@@ -733,7 +612,7 @@ impl crate::files::transfer::TransferEndpoint for SftpHandle {
     }
 }
 
-fn sftp_transfer_error(op: &str, path: &str, error: russh_sftp::client::error::Error) -> AppError {
+fn sftp_transfer_error(op: &str, path: &str, error: impl std::fmt::Display) -> AppError {
     AppError::sftp(
         "sftp_io_failed",
         json!({"op": op, "path": path, "err": error.to_string()}),

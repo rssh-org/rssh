@@ -3,8 +3,6 @@
 //! 决议 #4：审计 panel 时间线一目了然，用户主动点保存才落盘。
 //! 文件名形如 `rssh-diagnose-<session>-<ts>.log`。
 
-use std::path::Path;
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -254,11 +252,6 @@ impl AuditLog {
         }
         s
     }
-
-    /// 写入文件（headless server / 给定路径保存用）。
-    pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
-        std::fs::write(path, self.to_log_string())
-    }
 }
 
 fn fmt_opt<T: std::fmt::Display>(v: &Option<T>) -> String {
@@ -356,17 +349,14 @@ mod tests {
     }
 
     #[test]
-    fn save_to_temp_file() {
+    fn log_text_preserves_unicode_notes() {
         let mut log = AuditLog::default();
         log.push(AuditKind::Note {
             message: "测试".into(),
         });
-        let path = std::env::temp_dir().join("rssh-audit-test.log");
-        log.save_to_file(&path).unwrap();
-        let content = std::fs::read_to_string(&path).unwrap();
+        let content = log.to_log_string();
         assert!(content.contains("NOTE"));
         assert!(content.contains("测试"));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

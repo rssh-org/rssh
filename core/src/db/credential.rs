@@ -1,11 +1,12 @@
 //! credentials 表 — 只存元数据（id/name/username/type/save_to_remote）。
-//! 实际的 secret / passphrase 由 SecretStore 管理（系统 keychain 或 secrets 表）。
+//! 实际的 secret 由 SecretStore 管理，私钥口令不落盘。
 
 use rusqlite::params;
 
 use super::Db;
 use crate::error::{AppError, AppResult};
 use crate::models::{validate_name, Credential, CredentialType};
+use crate::secret::{cred_secret_key, SecretStore};
 
 fn row_to_credential(row: &rusqlite::Row) -> rusqlite::Result<Credential> {
     Ok(Credential {
@@ -75,20 +76,69 @@ pub fn update(db: &Db, cred: &Credential) -> AppResult<()> {
     Ok(())
 }
 
+pub enum Write {
+    Upsert,
+    Update,
+    Import,
+}
+
+/// An edit replaces the secret. An import may omit it to keep a device-local
+/// value, but must never reinterpret that value as a different kind of secret.
+pub fn write_with_secret(
+    db: &Db,
+    ss: &dyn SecretStore,
+    c: &Credential,
+    mode: Write,
+) -> AppResult<()> {
+    c.validate_secret()?;
+    let previous = match get(db, &c.id) {
+        Ok(old) => Some(old.credential_type),
+        Err(AppError::NotFound(_)) if !matches!(mode, Write::Update) => None,
+        Err(e) => return Err(e),
+    };
+    let changed = previous != Some(c.credential_type);
+    let key = cred_secret_key(&c.id);
+    let secret = c.secret.as_deref().filter(|s| !s.is_empty());
+    let write_metadata = || match mode {
+        Write::Update => update(db, c),
+        Write::Upsert | Write::Import => insert(db, c),
+    };
+    if matches!(mode, Write::Import) && secret.is_none() {
+        if changed && ss.exists(&key)? {
+            return Err(AppError::config(
+                "credential_type_changed",
+                serde_json::json!({}),
+            ));
+        }
+        return write_metadata();
+    }
+
+    let write_secret = |value: Option<&str>| match value {
+        Some(s) => ss.set(&key, s),
+        None => ss.delete(&key),
+    };
+    // Never publish a password type while a previous private key is still
+    // stored, including when a secret write fails. In the opposite direction,
+    // leave password mode before storing the new key.
+    if previous.is_some() && changed && c.credential_type == CredentialType::Password {
+        validate_name(&c.name)?;
+        let old = ss.get(&key)?;
+        write_secret(secret)?;
+        if let Err(error) = write_metadata() {
+            write_secret(old.as_deref())?;
+            return Err(error);
+        }
+        Ok(())
+    } else {
+        write_metadata()?;
+        write_secret(secret)
+    }
+}
+
 pub fn delete(db: &Db, id: &str) -> AppResult<()> {
     let conn = db.lock()?;
     conn.execute("DELETE FROM credentials WHERE id = ?1", params![id])?;
     Ok(())
-}
-
-pub fn clear_all_tx(conn: &rusqlite::Connection) -> AppResult<()> {
-    conn.execute("DELETE FROM credentials", [])?;
-    Ok(())
-}
-
-pub fn clear_all(db: &Db) -> AppResult<()> {
-    let conn = db.lock()?;
-    clear_all_tx(&conn)
 }
 
 #[cfg(test)]

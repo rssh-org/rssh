@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { errMsg, setLocale } from "../i18n/index.svelte.ts";
 import { createReservedSessionAttempt } from "../terminal/reserved-session-attempt.ts";
 import { resetTerminalConnection } from "../terminal/connection-reset.ts";
+import { createOutputFeeder } from "../terminal/output-feeder.ts";
 
 const source = readFileSync(join(process.cwd(), "frontend/lib/components/TerminalPane.svelte"), "utf8");
 const start = source.indexOf("async function connectAndWire()");
@@ -21,7 +22,7 @@ describe("terminal connection errors", () => {
     setLocale("en");
     const error = `__rssh_err__|${JSON.stringify({ code, params })}`;
     const terminal = {
-      write: vi.fn((_data: string, callback?: () => void) => callback?.()),
+      write: vi.fn((_data: string | Uint8Array, callback?: () => void) => callback?.()),
       cols: 80, rows: 24, buffer: { normal: { cursorX: 0, cursorY: 0 } },
     };
     const invoke = vi.fn().mockRejectedValue(error);
@@ -36,7 +37,7 @@ describe("terminal connection errors", () => {
       tabType, isLocal: tabType === "local", isPtyConnector: false,
       tabId: "new-tab", meta: { profileId: "profile-1" },
       terminal, invoke, errMsg,
-      outputFeeder: { flush: async () => true }, resetTerminalConnection,
+      outputFeeder: createOutputFeeder({ write: terminal.write, maxPendingBytes: 100 }), resetTerminalConnection,
       terminalLifetime: new AbortController(),
     }) as () => Promise<boolean>;
 

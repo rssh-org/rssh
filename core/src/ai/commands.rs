@@ -1,7 +1,5 @@
 //! Shared AI operations used by native and server hosts.
 
-use std::path::PathBuf;
-
 use serde::{Deserialize, Serialize};
 
 use serde_json::json;
@@ -1298,8 +1296,6 @@ pub fn ai_session_rebind_target_impl(
     // 锁里一次完成：发送 RebindTarget + 同步更新 stored target_id。
     // prepare-stop 也拿同一把锁，因此 rebind 要么完整排在 cutoff 之前，
     // 要么在 cutoff 之后被拒绝；不能留下“stored 已更新、actor 未收到”的半状态。
-    // 不更新 stored 那一份的话，ai_list_sessions / AiSessionInfo::from 会一直
-    // 报老 target_id；前端 resync 时反向把本地缓存覆盖回旧值。
     {
         with_owned_ready_ai_session(state, &tab_id, expected_owner, instance_id, |s| {
             ensure_ai_running(s)?;
@@ -1353,19 +1349,6 @@ pub async fn ai_cancel_stream(
     Ok(())
 }
 
-pub async fn ai_audit_save(
-    owner: crate::state::SessionOwner,
-    state: &AppState,
-    tab_id: String,
-    file_path: String,
-    instance_id: Option<String>,
-) -> AppResult<()> {
-    let audit = ai_audit_handle(&state, &tab_id, &owner, instance_id.as_deref())?;
-    let g = audit.lock().map_err(|_| AppError::Lock)?;
-    g.save_to_file(&PathBuf::from(file_path))?;
-    Ok(())
-}
-
 /// 返回审计日志的人类可读文本（.log 格式）。前端配合 plugin-dialog/plugin-fs
 /// 存盘，桌面 / 移动 / 浏览器统一一套。
 pub async fn ai_audit_log_text(
@@ -1388,13 +1371,6 @@ pub async fn ai_audit_get(
     let audit = ai_audit_handle(&state, &tab_id, &owner, instance_id.as_deref())?;
     let g = audit.lock().map_err(|_| AppError::Lock)?;
     Ok(g.clone())
-}
-
-pub async fn ai_list_sessions(
-    owner: crate::state::SessionOwner,
-    state: &AppState,
-) -> AppResult<Vec<AiSessionInfo>> {
-    ai_list_sessions_for_owner(&state, &owner)
 }
 
 // ─── 对话持久化 ────────────────────────────────────────────────────

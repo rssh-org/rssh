@@ -43,14 +43,16 @@
         { key: "sync_include_ai", label: "sync.categories.ai" },
     ];
     let flags = $state<Record<string, boolean>>({});
-    let groups = $state<{ id: string; name: string; color: string }[]>([]);
+    let groups = $state<{ id: string; name: string; color: string }[] | null>(null);
     let selectedGroups = $state<string[]>([]);
+    let groupError = $state("");
+    let savingGroups = $state(false);
     // Chips = real groups + a synthetic "Ungrouped" (id ""). Selecting it syncs
     // rows with no group; the backend treats "" as the ungrouped key.
-    let chipGroups = $derived([
+    let chipGroups = $derived(groups ? [
         ...groups,
         { id: "", name: t("profile.ungrouped"), color: "" },
-    ]);
+    ] : []);
 
     /* ── Password dialog state ───────────────────────────────────────────── */
     let showPwDialog = $state(false);
@@ -98,29 +100,29 @@
             Promise.all(SYNC_ITEMS.map((item) =>
                 invoke<string | null>("get_setting", { key: item.key })
             )),
-            invoke<{ id: string; name: string; color: string }[]>("list_groups").catch(() => []),
+            invoke<{ id: string; name: string; color: string }[]>("list_groups").catch(error => {
+                groupError = errMsg(error);
+                return null;
+            }),
             invoke<string | null>("get_setting", { key: "sync_profile_group_ids" }),
         ]);
         flags = Object.fromEntries(SYNC_ITEMS.map((item, index) => [
             item.key,
             values[index] === null || values[index] !== "0",
         ]));
+        if (!loadedGroups) return;
         groups = loadedGroups;
-        const availableGroups = [
-            ...loadedGroups,
-            { id: "", name: t("profile.ungrouped"), color: "" },
-        ];
-        if (gjson === null || gjson === "") {
-            selectedGroups = availableGroups.map((group) => group.id);
+        const available = chipGroups.map(group => group.id);
+        if (gjson === null || gjson.trim() === "") {
+            selectedGroups = available;
         } else {
-            const valid = new Set(availableGroups.map((group) => group.id));
             let parsed: unknown;
             try { parsed = JSON.parse(gjson); } catch { parsed = undefined; }
             if (Array.isArray(parsed) && parsed.every((v) => typeof v === "string")) {
-                selectedGroups = [...new Set((parsed as string[]).filter((v) => valid.has(v)))];
+                const selected = new Set(parsed);
+                selectedGroups = available.filter(id => selected.has(id));
             } else {
-                selectedGroups = availableGroups.map((group) => group.id);
-                await invoke("set_setting", { key: "sync_profile_group_ids", value: "" });
+                groupError = t("error.sync_profile_group_ids_invalid", { err: "sync_profile_group_ids" });
             }
         }
     }
@@ -135,7 +137,7 @@
         await Promise.all([
             loadGithubSettings(),
             loadWebdavSettings(),
-            loadSyncPreferences(),
+            loadSyncPreferences().catch(error => { groupError = errMsg(error); }),
         ]);
     });
 
@@ -224,15 +226,23 @@
     }
 
     async function toggleGroup(id: string, checked: boolean) {
-        selectedGroups = checked
+        const next = checked
             ? [...selectedGroups, id]
             : selectedGroups.filter((g) => g !== id);
-        const allSelected = selectedGroups.length === chipGroups.length;
-        await invoke("set_setting", {
-            key: "sync_profile_group_ids",
-            value: allSelected ? "" : JSON.stringify(selectedGroups),
-        });
-        await syncStatus.refreshLocalMetadata();
+        savingGroups = true;
+        try {
+            await invoke("set_setting", {
+                key: "sync_profile_group_ids",
+                value: next.length === chipGroups.length ? "" : JSON.stringify(next),
+            });
+            selectedGroups = next;
+            groupError = "";
+            await syncStatus.refreshLocalMetadata();
+        } catch (error) {
+            groupError = errMsg(error);
+        } finally {
+            savingGroups = false;
+        }
     }
 
     async function onEnableChange(source: "github" | "webdav") {
@@ -507,6 +517,7 @@
                 <div class="sync-row-desc">{t("sync.categories.profiles_hint")}</div>
             </div>
         </div>
+        {#if groupError}<div class="msg error" role="alert">{groupError}</div>{/if}
         {#if chipGroups.length}
             <div class="chips">
                 {#each chipGroups as g (g.id)}
@@ -514,6 +525,7 @@
                     <button type="button" class="chip" class:selected={sel}
                             style={g.color ? `--chip: ${g.color}` : ""}
                             aria-pressed={sel}
+                            disabled={savingGroups}
                             onclick={() => toggleGroup(g.id, !sel)}>
                         <span class="chip-dot" style={g.color ? `background: ${g.color}` : ""}></span>
                         {g.name}

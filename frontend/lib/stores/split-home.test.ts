@@ -81,15 +81,25 @@ describe("split Home panes", () => {
 
     // A selection is tied to its Home pane even if another pane currently has focus.
     app.setActivePane("sibling");
-    app.openTab({ id: "ssh:selected", type: "ssh", label: "Chosen", meta: { profileId: "p2" } }, "home:split");
+    app.connectSshProfile({
+      id: "p2", name: "Chosen", host: "prod.example", port: 2222, credential_id: "credential",
+      route: { kind: "direct" }, init_command: null, terminal_encoding: "utf-8", group_id: null,
+      algorithms: { kex: [], key: [], cipher: [], mac: [], compression: [] },
+    }, "home:split");
 
+    const selected = app.activeTab()!;
+    expect(selected.id).toMatch(/^ssh:/);
+    expect(selected).toMatchObject({ type: "ssh", label: "Chosen", paneOf: "root" });
+    expect(selected.meta).toEqual({ profileId: "p2", host: "prod.example", port: "2222" });
     expect(layoutLeaves(app.layoutForWorkspace("root")!)).toEqual(
-      before.map(pane => pane.tabId === "home:split" ? { ...pane, tabId: "ssh:selected" } : pane),
+      before.map(pane => pane.tabId === "home:split" ? { ...pane, tabId: selected.id } : pane),
     );
     expect(app.tabs().find(tab => tab.id === "sibling")).toMatchObject({ type: "local", paneOf: "root" });
     expect(app.terminalTitle("root")).toBe("running job");
     expect(app.terminalConnectionStatus("root")).toBe("connected");
-    expect(app.activePaneId()).toBe("ssh:selected");
+    expect(app.activePaneId()).toBe(selected.id);
+    expect(app.activeTabId()).toBe(selected.id);
+    expect(app.activeWorkspaceId()).toBe("root");
     expect(app.recentHomeItemIds()).toEqual(["ssh:p2"]);
   });
 
@@ -99,6 +109,7 @@ describe("split Home panes", () => {
 
     expect(app.paneIdsForWorkspace("root")).toEqual(["root"]);
     expect(app.activePaneId()).toBe("root");
+    expect(app.activeTabId()).toBe("root");
     expect(app.tabs().map(tab => tab.id)).toEqual(["home", "root"]);
 
     app.addPane("root", "left", home("home:another"));
@@ -137,6 +148,7 @@ describe("split Home panes", () => {
     expect(app.layoutForWorkspace("root")).toEqual(layout);
     app.setActiveWorkspace("root");
     expect(app.activePaneId()).toBe("home:split");
+    expect(app.activeTabId()).toBe("home:split");
   });
 
   it("keeps selections from the fixed Home as standalone tabs", async () => {

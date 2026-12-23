@@ -188,6 +188,7 @@ pub async fn authenticate(
     mut credential: Credential,
     ctx: Option<&AuthCtx>,
 ) -> AppResult<()> {
+    credential.validate_secret()?;
     // Only probe when there is a choice. Background SFTP and forwarding
     // cannot answer questions, and explicit interactive logins stay manual.
     let mut password = None;
@@ -336,15 +337,6 @@ pub async fn authenticate_with_agent_or_default_keys(
         Err(key_err) if key_err.code() == "ssh_default_keys_not_found" => Err(agent_err),
         Err(key_err) => Err(key_err),
     }
-}
-
-/// 用系统 SSH agent（$SSH_AUTH_SOCK / Pageant）尝试逐个 identity 认证。
-pub async fn authenticate_with_agent(
-    handle: &mut client::Handle<SshHandler>,
-    username: String,
-) -> AppResult<()> {
-    let result = try_agent(handle, &username, false).await?;
-    finish_auth(handle, username, result, None).await
 }
 
 async fn try_agent(
