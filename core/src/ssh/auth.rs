@@ -1,7 +1,7 @@
 //! 认证 — password / private-key / agent / kbd-interactive 各路径。
 //!
-//! 顶层 `authenticate` 按 `Credential.credential_type` 分发。加密私钥的
-//! passphrase 和首因子通过后的键盘交互都走终端的 `AuthCtx`。
+//! `authenticate` 用 none 查询服务器接受的认证方式，再按凭证选择。
+//! 终端问答走 `AuthCtx`，保存的登录密码只在后端使用。
 //!
 //! 默认密钥 fallback 模仿 `ssh -G` 的优先级：id_rsa → id_ecdsa → ecdsa_sk
 //! → ed25519 → ed25519_sk。RSA 签名算法选择走 RFC 8308 server-sig-algs，
@@ -38,23 +38,23 @@ fn require_terminal(ctx: Option<&AuthCtx>) -> AppResult<&AuthCtx> {
     ctx.ok_or_else(|| AppError::ssh("ssh_interactive_requires_terminal", json!({})))
 }
 
-// A server may offer both a second public key and an interactive challenge.
-// Background connections can still use the key even without a terminal.
+fn offered(result: &AuthResult, method: MethodKind) -> bool {
+    matches!(result, AuthResult::Failure { remaining_methods, .. } if remaining_methods.contains(&method))
+}
+
+// Background connections can still use a second key when both are offered.
 fn try_next_key(result: &AuthResult, has_terminal: bool) -> bool {
-    match result {
-        AuthResult::Success => false,
+    offered(result, MethodKind::PublicKey) && !(has_terminal && needs_interactive(result))
+}
+
+fn needs_interactive(result: &AuthResult) -> bool {
+    matches!(
+        result,
         AuthResult::Failure {
-            partial_success: false,
+            partial_success: true,
             ..
-        } => true,
-        AuthResult::Failure {
-            remaining_methods, ..
-        } => {
-            let can_prompt =
-                has_terminal && remaining_methods.contains(&MethodKind::KeyboardInteractive);
-            !can_prompt && remaining_methods.contains(&MethodKind::PublicKey)
         }
-    }
+    ) && offered(result, MethodKind::KeyboardInteractive)
 }
 
 async fn finish_auth(
@@ -63,23 +63,11 @@ async fn finish_auth(
     result: AuthResult,
     ctx: Option<&AuthCtx>,
 ) -> AppResult<()> {
-    match result {
-        AuthResult::Failure {
-            partial_success: true,
-            remaining_methods,
-        } if remaining_methods.contains(&MethodKind::KeyboardInteractive) => {
-            let challenge = authenticate_interactive(handle, username, require_terminal(ctx)?);
-            tokio::time::timeout(SECOND_FACTOR_TIMEOUT, challenge)
-                .await
-                .map_err(|_| {
-                    AppError::ssh(
-                        "ssh_kbi_timeout",
-                        json!({ "secs": SECOND_FACTOR_TIMEOUT.as_secs() }),
-                    )
-                })?
-        }
-        other => check_auth_result(other),
+    if !needs_interactive(&result) {
+        return check_auth_result(result);
     }
+    let ctx = require_terminal(ctx)?;
+    check_auth_result(timed_interactive(handle, &username, ctx, &mut None).await?)
 }
 
 fn emit_passphrase_error(ctx: &AuthCtx, remaining: usize) {
@@ -197,12 +185,38 @@ pub(crate) async fn decode_key_with_prompt(
 /// 独立 SFTP / forward 没有终端，遇到交互认证时立即报错。
 pub async fn authenticate(
     handle: &mut client::Handle<SshHandler>,
-    credential: Credential,
+    mut credential: Credential,
     ctx: Option<&AuthCtx>,
 ) -> AppResult<()> {
+    // Only probe when there is a choice. Background SFTP and forwarding
+    // cannot answer questions, and explicit interactive logins stay manual.
+    let mut password = None;
+    let primary = match credential.credential_type {
+        CredentialType::Password => {
+            password = Some(credential.secret.take().unwrap_or_default());
+            Some(MethodKind::Password)
+        }
+        CredentialType::Key | CredentialType::Agent => Some(MethodKind::PublicKey),
+        CredentialType::None | CredentialType::Interactive => None,
+    };
+    if let (Some(ctx), Some(primary)) = (ctx, primary) {
+        let mut result = probe(handle, &credential.username).await?;
+        // Like OpenSSH, prefer keyboard-interactive over password when both
+        // are offered: only the former can handle PAM's subsequent questions.
+        if offered(&result, MethodKind::KeyboardInteractive)
+            && (primary == MethodKind::Password || !offered(&result, primary))
+        {
+            result = timed_interactive(handle, &credential.username, ctx, &mut password).await?;
+        }
+        if !offered(&result, primary) {
+            return check_auth_result(result);
+        }
+    }
+
     match credential.credential_type {
         CredentialType::Password => {
-            let pw = credential.secret.unwrap_or_default();
+            // An interactive password answer consumes the only saved attempt.
+            let pw = password.ok_or_else(|| AppError::ssh("ssh_auth_rejected", json!({})))?;
             let result = handle
                 .authenticate_password(credential.username.as_str(), pw)
                 .await
@@ -234,17 +248,18 @@ pub async fn authenticate(
         CredentialType::Agent => {
             authenticate_with_agent_or_default_keys(handle, credential.username, ctx).await
         }
-        CredentialType::None => {
-            let result = handle
-                .authenticate_none(credential.username)
-                .await
-                .map_err(|e| AppError::ssh("ssh_auth_failed", json!({ "err": e.to_string() })))?;
-            check_auth_result(result)
-        }
+        CredentialType::None => check_auth_result(probe(handle, &credential.username).await?),
         CredentialType::Interactive => {
             authenticate_interactive(handle, credential.username, require_terminal(ctx)?).await
         }
     }
+}
+
+async fn probe(handle: &mut client::Handle<SshHandler>, username: &str) -> AppResult<AuthResult> {
+    handle
+        .authenticate_none(username)
+        .await
+        .map_err(|e| AppError::ssh("ssh_auth_failed", json!({ "err": e.to_string() })))
 }
 
 // ---------------------------------------------------------------------------
@@ -521,8 +536,77 @@ pub async fn authenticate_interactive(
     username: String,
     ctx: &crate::ssh::prompt::AuthCtx,
 ) -> AppResult<()> {
+    let result = interactive_exchange(handle, &username, ctx, &mut None).await?;
+    finish_auth(handle, username, result, Some(ctx)).await
+}
+
+// A completed keyboard-interactive exchange may itself be just one
+// factor. Share the timeout across exchanges and never reuse a password.
+async fn timed_interactive(
+    handle: &mut client::Handle<SshHandler>,
+    username: &str,
+    ctx: &AuthCtx,
+    password: &mut Option<String>,
+) -> AppResult<AuthResult> {
+    tokio::time::timeout(SECOND_FACTOR_TIMEOUT, async {
+        let mut result = interactive_exchange(handle, username, ctx, password).await?;
+        while needs_interactive(&result) {
+            result = interactive_exchange(handle, username, ctx, &mut None).await?;
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|_| {
+        AppError::ssh(
+            "ssh_kbi_timeout",
+            json!({ "secs": SECOND_FACTOR_TIMEOUT.as_secs() }),
+        )
+    })?
+}
+
+fn is_password_prompt(prompts: &[client::Prompt]) -> bool {
+    let [prompt] = prompts else { return false };
+    let label = prompt
+        .prompt
+        .trim()
+        .trim_end_matches([':', '：'])
+        .trim_end();
+    !prompt.echo && (label.eq_ignore_ascii_case("password") || label == "密码")
+}
+
+async fn ask_terminal(
+    ctx: &AuthCtx,
+    name: &str,
+    instructions: &str,
+    prompts: &[client::Prompt],
+) -> AppResult<Vec<String>> {
+    let prompt_data: Vec<_> = prompts
+        .iter()
+        .map(|p| json!({ "prompt": p.prompt, "echo": p.echo }))
+        .collect();
+    let state = ctx.app.state();
+    crate::ssh::prompt::prompt_oneshot(
+        &state.auth_waiters,
+        &ctx.app,
+        &ctx.resource_id,
+        &ctx.prompt_id,
+        &ctx.owner,
+        "ssh:auth_prompt",
+        json!({ "name": name, "instructions": instructions, "prompts": prompt_data }),
+        "ssh_user_cancelled_auth",
+    )
+    .await
+}
+
+async fn interactive_exchange(
+    handle: &mut client::Handle<SshHandler>,
+    username: &str,
+    ctx: &AuthCtx,
+    password: &mut Option<String>,
+) -> AppResult<AuthResult> {
     use russh::client::KeyboardInteractiveAuthResponse;
 
+    let mut answered = false;
     let mut reply = handle
         .authenticate_keyboard_interactive_start(username, None::<String>)
         .await
@@ -530,37 +614,41 @@ pub async fn authenticate_interactive(
 
     loop {
         match reply {
-            KeyboardInteractiveAuthResponse::Success => return Ok(()),
-            KeyboardInteractiveAuthResponse::Failure { .. } => {
-                return Err(AppError::ssh("ssh_auth_rejected", json!({})));
+            KeyboardInteractiveAuthResponse::Success => return Ok(AuthResult::Success),
+            KeyboardInteractiveAuthResponse::Failure {
+                remaining_methods,
+                partial_success,
+            } => {
+                if answered && !partial_success {
+                    return Err(AppError::ssh("ssh_auth_rejected", json!({})));
+                }
+                return Ok(AuthResult::Failure {
+                    remaining_methods,
+                    partial_success,
+                });
             }
             KeyboardInteractiveAuthResponse::InfoRequest {
                 name,
                 instructions,
                 prompts,
             } => {
-                let prompt_data: Vec<serde_json::Value> = prompts
-                    .iter()
-                    .map(|p| serde_json::json!({ "prompt": p.prompt, "echo": p.echo }))
-                    .collect();
-
-                let state = ctx.app.state();
-                let responses = crate::ssh::prompt::prompt_oneshot(
-                    &state.auth_waiters,
-                    &ctx.app,
-                    &ctx.resource_id,
-                    &ctx.prompt_id,
-                    &ctx.owner,
-                    "ssh:auth_prompt",
-                    serde_json::json!({
-                        "name": name,
-                        "instructions": instructions,
-                        "prompts": prompt_data,
-                    }),
-                    "ssh_user_cancelled_auth",
-                )
-                .await?;
-
+                // Only the first real question may consume the saved password.
+                // Never infer a password from echo=false alone (OTP, PIN, etc.).
+                let saved = if !answered && is_password_prompt(&prompts) {
+                    password.take().filter(|value| !value.is_empty())
+                } else {
+                    None
+                };
+                answered |= !prompts.is_empty();
+                let responses = if let Some(pw) = saved {
+                    // Preserve informational text without sending the password to the UI.
+                    if !name.is_empty() || !instructions.is_empty() {
+                        ask_terminal(ctx, &name, &instructions, &[]).await?;
+                    }
+                    vec![pw]
+                } else {
+                    ask_terminal(ctx, &name, &instructions, &prompts).await?
+                };
                 reply = handle
                     .authenticate_keyboard_interactive_respond(responses)
                     .await
@@ -580,6 +668,25 @@ pub async fn authenticate_interactive(
 mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine};
+
+    #[test]
+    fn only_unambiguous_hidden_password_prompts_match() {
+        let question = |prompt: &str, echo| client::Prompt {
+            prompt: prompt.into(),
+            echo,
+        };
+        for label in ["Password: ", "password", "密码："] {
+            assert!(is_password_prompt(&[question(label, false)]));
+        }
+        for label in ["One-time password:", "New password:", "Code:", "PIN:", ""] {
+            assert!(!is_password_prompt(&[question(label, false)]));
+        }
+        assert!(!is_password_prompt(&[question("Password:", true)]));
+        assert!(!is_password_prompt(&[
+            question("Password:", false),
+            question("OTP:", false)
+        ]));
+    }
 
     #[test]
     fn passphrase_errors_emit_base64_terminal_bytes() {
@@ -655,6 +762,17 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(result.success(), expect_success, "{next:?}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn rejected_agent_key_only_advances_if_public_key_is_still_offered() {
+        for method in [MethodKind::PublicKey, MethodKind::KeyboardInteractive] {
+            let result = AuthResult::Failure {
+                remaining_methods: russh::MethodSet::from(&[method][..]),
+                partial_success: false,
+            };
+            assert_eq!(try_next_key(&result, true), method == MethodKind::PublicKey);
         }
     }
 
