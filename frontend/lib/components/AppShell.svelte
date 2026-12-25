@@ -33,7 +33,7 @@
     import * as mcp from "../mcp/store.svelte.ts";
     import PluginSide from "../plugins/PluginSide.svelte";
     import PluginStrip from "../plugins/PluginStrip.svelte";
-    import SidePanel from "./SidePanel.svelte";
+    import SidePanel, { resizeHandle } from "./SidePanel.svelte";
     import * as plugins from "../plugins/store.svelte.ts";
     import { sideStacks, type PanelKind } from "../plugins/layout.ts";
     import {attachShortcuts, attachKeyup, digitTabIndex, type Shortcut} from "../keyboard/registry.ts";
@@ -307,6 +307,7 @@
         });
         return () => {
             startup.abort();
+            activePanelResizeStop?.();
             mcp.disconnect();
             detachKeydown();
             detachKeyup();
@@ -488,7 +489,8 @@
         profiles.filter(p => app.pinnedProfileIds().includes(p.id))
     );
     let sbPos = $derived(app.sidebarPosition());
-    let isHorizontal = $derived(sbPos === "top" || sbPos === "bottom");
+    let sidebarSign = $derived(sbPos === "left" || sbPos === "right" ? resizeSign(sbPos) : 0);
+    let isHorizontal = $derived(sidebarSign === 0);
     let sidebarExpanded = $derived(app.sidebarExpanded());
     let sidebarFull = $derived(sidebarExpanded || drawerOpen);
 
@@ -661,6 +663,9 @@
         aiVisible;
         sftpVisible;
         pluginSideVisible;
+        sbPos;
+        sidebarExpanded;
+        drawerOpen;
         layout.compact();
         app.settingsActive();
         activePanelResizeStop?.();
@@ -669,17 +674,22 @@
     function startPanelResize(e: MouseEvent, options: {
         tabId: string;
         currentWidth: number | null;
-        priority: PanelFitPriority;
+        priority?: PanelFitPriority;
+        containerWidth?: number;
         sign: number;
         minWidth: number;
         minMain: number;
         otherPanelVisible: boolean;
         stillActive: () => boolean;
-        setWidth: (tabId: string, width: number) => void;
-        commitWidth: (tabId: string) => unknown;
+        setWidth: (tabId: string, width: number | null) => void;
+        commitWidth: (tabId: string, cancelled: boolean) => unknown;
     }) {
+        if (e.button !== 0) return;
         e.preventDefault();
         activePanelResizeStop?.();
+        const pointerId = e instanceof PointerEvent ? e.pointerId : null;
+        const moveEvent = pointerId === null ? "mousemove" : "pointermove";
+        const endEvent = pointerId === null ? "mouseup" : "pointerup";
         // Plugin iframes are separate documents: they swallow document-level
         // mousemove/mouseup while the cursor is over them, freezing the drag
         // (body.panel-resizing punches through, see global.css).
@@ -689,48 +699,106 @@
         // 取实际渲染宽度作为起点，避免首次拖拽时的"跳变"。
         const measuredWidth = sideEl?.getBoundingClientRect().width ?? 0;
         const startWidth = measuredWidth > 0 ? measuredWidth : (options.currentWidth ?? 380);
+        const previousPriority = panelFitPriorityByTab[options.tabId];
         let moved = false;
         let stopped = false;
 
-        function stop() {
-            if (stopped) return;
+        function stop(ev?: Event) {
+            if (stopped || (ev instanceof PointerEvent && ev.pointerId !== pointerId)) return;
             stopped = true;
             document.body.classList.remove("panel-resizing");
-            document.removeEventListener("mousemove", onMove);
-            document.removeEventListener("mouseup", stop);
+            document.removeEventListener(moveEvent, onMove);
+            document.removeEventListener(endEvent, stop, true);
+            document.removeEventListener("pointercancel", stop, true);
             window.removeEventListener("blur", stop);
             if (activePanelResizeStop === stop) activePanelResizeStop = null;
-            if (moved) options.commitWidth(options.tabId);
+            if (!moved) return;
+            if (ev?.type === "pointercancel") {
+                options.setWidth(options.tabId, options.currentWidth);
+                if (options.priority) panelFitPriorityByTab[options.tabId] = previousPriority;
+                return;
+            }
+            options.commitWidth(options.tabId, ev?.type !== endEvent);
         }
 
         function onMove(ev: MouseEvent) {
+            if (ev instanceof PointerEvent && ev.pointerId !== pointerId) return;
+            // The primary button may have been released outside this window.
+            if (pointerId === null && (e.buttons & 1) && !(ev.buttons & 1)) { stop(); return; }
             // 拖动期间切 tab、关 panel 或关 tab：结束旧手势，绝不能写到新 tab。
             if (!options.stillActive()) { stop(); return; }
             const dx = ev.clientX - startX;
             if (!moved && dx === 0) return;
-            if (!moved) panelFitPriorityByTab[options.tabId] = options.priority;
+            if (!moved && options.priority) panelFitPriorityByTab[options.tabId] = options.priority;
             moved = true;
             const next = resizePanelWidth({
                 startWidth,
                 deltaX: dx,
                 sign: options.sign,
                 minWidth: options.minWidth,
-                containerWidth: contentWidth,
+                containerWidth: options.containerWidth ?? contentWidth,
                 mainMinWidth: options.minMain,
                 otherPanelVisible: options.otherPanelVisible,
             });
             options.setWidth(options.tabId, next);
         }
-        document.addEventListener("mousemove", onMove);
-        document.addEventListener("mouseup", stop);
+        document.addEventListener(moveEvent, onMove);
+        // Finish even when the element under the cursor consumes the release.
+        document.addEventListener(endEvent, stop, true);
+        if (pointerId !== null) document.addEventListener("pointercancel", stop, true);
         window.addEventListener("blur", stop);
         activePanelResizeStop = stop;
     }
 
-    /** 统一的拖拽方向公式：面板在左 → 右移变宽(+1)；在右 → 左移变宽(-1)。
-        三个面板同一公式，只喂各自的停靠边。 */
+    /** 面板在左 → 右移变宽(+1)；在右 → 左移变宽(-1)。 */
     function resizeSign(side: "left" | "right"): number {
         return side === "left" ? 1 : -1;
+    }
+
+    // The drawer overlays the terminal. A pinned sidebar shares space with it.
+    let sidebarMode = $derived<"drawer" | "expanded">(drawerOpen ? "drawer" : "expanded");
+    let sidebarMax = $derived.by(() => {
+        const viewport = layout.viewportWidth();
+        if (drawerOpen) return Math.max(0, viewport - 40);
+        const panels = Number(aiVisible) + Number(sftpVisible) + Number(pluginSideVisible);
+        // Leave space for the settings menu or the terminal's side panels.
+        const reserved = app.settingsActive() ? 230 : panels * defaultPanelWidth(viewport);
+        return Math.max(240, viewport - mainPanelMinWidth - reserved);
+    });
+    let sidebarMin = $derived(Math.min(160, sidebarMax));
+    let sidebarPreview = $state<number | null>(null);
+    let sidebarWidth = $derived(clampSidebarWidth(sidebarPreview ?? app.sidebarWidth(sidebarMode)));
+
+    function clampSidebarWidth(width: number) {
+        return Math.min(sidebarMax, Math.max(sidebarMin, Math.round(width)));
+    }
+
+    function startSidebarResize(e: MouseEvent) {
+        const mode = sidebarMode;
+        const startWidth = sidebarWidth;
+        startPanelResize(e, {
+            tabId: app.activePaneId(),
+            currentWidth: startWidth,
+            sign: sidebarSign,
+            minWidth: sidebarMin,
+            containerWidth: sidebarMax,
+            minMain: 0,
+            otherPanelVisible: false,
+            stillActive: () => sidebarFull && sidebarMode === mode,
+            setWidth: (_, width) => { sidebarPreview = width === startWidth ? null : width; },
+            commitWidth: (_, cancelled) => {
+                if (!cancelled && sidebarWidth !== startWidth) app.setSidebarWidth(mode, sidebarWidth);
+                sidebarPreview = null;
+            },
+        });
+    }
+
+    function resizeSidebarWithKeyboard(e: KeyboardEvent) {
+        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+        e.preventDefault();
+        const delta = sidebarSign * (e.key === "ArrowLeft" ? -24 : 24);
+        const width = clampSidebarWidth(sidebarWidth + delta);
+        if (width !== sidebarWidth) app.setSidebarWidth(sidebarMode, width);
     }
 
     function startAiResize(e: MouseEvent) {
@@ -1337,13 +1405,9 @@
         if (app.settingsFullscreen() || sidebarExpanded) return;
         const dx = e.changedTouches[0].clientX - touchStartX;
         const dy = Math.abs(e.changedTouches[0].clientY - touchStartY);
-        const pos = app.sidebarPosition();
-        if (pos !== "left" && pos !== "right") return;
-        // Mirror edge-swipe direction based on which side the sidebar lives on.
-        const sign = pos === "left" ? 1 : -1;
-        const nearEdge = pos === "left" ? touchStartX < 50 : touchStartX > window.innerWidth - 50;
-        if (!drawerOpen && nearEdge && sign * dx > 60 && dy < Math.abs(dx)) openDrawer();
-        if (drawerOpen && sign * dx < -60 && dy < Math.abs(dx)) closeDrawer();
+        const nearEdge = sbPos === "left" ? touchStartX < 50 : touchStartX > window.innerWidth - 50;
+        if (!drawerOpen && nearEdge && sidebarSign * dx > 60 && dy < Math.abs(dx)) openDrawer();
+        if (drawerOpen && sidebarSign * dx < -60 && dy < Math.abs(dx)) closeDrawer();
     }
 
     function handleKeydown(e: KeyboardEvent) {
@@ -1401,6 +1465,7 @@
     class:sb-top={sbPos === "top"}
     class:sb-bottom={sbPos === "bottom"}
     class:sb-expanded={sidebarExpanded}
+    style:--sb-width={sidebarExpanded ? `${sidebarWidth}px` : undefined}
     ontouchstart={handleTouchStart}
     ontouchend={handleTouchEnd}
     role="presentation"
@@ -1416,6 +1481,7 @@
     <div class="sidebar-rail">
     <nav
         class="sidebar" class:open={drawerOpen} class:right={sbPos === "right"}
+        style:width={drawerOpen ? `${sidebarWidth}px` : undefined}
     >
         <div class="sidebar-inner">
             <div class="sidebar-header">
@@ -1471,6 +1537,18 @@
                 {/each}
             </div>
         </div>
+        {#if sidebarFull}
+            {@render resizeHandle(sbPos, startSidebarResize, () => app.setSidebarWidth(sidebarMode, null), {
+                tabindex: 0,
+                "aria-label": t("sidebar.resize"),
+                "aria-valuemin": sidebarMin,
+                "aria-valuemax": sidebarMax,
+                "aria-valuenow": sidebarWidth,
+                "aria-valuetext": `${sidebarWidth}px`,
+                ontouchend: (e) => e.stopPropagation(),
+                onkeydown: resizeSidebarWithKeyboard,
+            })}
+        {/if}
     </nav>
     </div>
     {:else}
@@ -1729,7 +1807,6 @@
         --sb-top: 0px;
         --sb-bottom: 0px;
     }
-    .shell.sb-expanded { --sb-width: 240px; }
     .shell.sb-left   { flex-direction: row;            --sb-left:   var(--sb-width); }
     .shell.sb-right  { flex-direction: row-reverse;    --sb-right:  var(--sb-width); }
     .shell.sb-top    { flex-direction: column;         --sb-top:    44px; }
@@ -1761,7 +1838,8 @@
         pointer-events: none;
     }
 
-    .sb-expanded .sidebar { width: 100%; pointer-events: auto; }
+    .sb-expanded .sidebar { width: 100%; }
+    .sb-expanded .sidebar, .sidebar.open { overflow: visible; pointer-events: auto; }
     .sidebar.right { left: auto; right: 0; }
 
     /* Right sidebar: rows hug the right edge and grow leftward. */
@@ -1774,7 +1852,6 @@
     .sidebar.open {
         background: var(--bg);
         box-shadow: var(--raised);
-        pointer-events: auto;
     }
 
 

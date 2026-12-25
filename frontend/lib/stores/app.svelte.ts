@@ -716,6 +716,20 @@ export function toggleSidebarExpanded() {
   _sidebarExpanded = !_sidebarExpanded;
   safeSetItem(_SB_KEY_EXPANDED, String(_sidebarExpanded));
 }
+type SidebarMode = "expanded" | "drawer";
+const _sidebarWidths = $state({
+  expanded: Number(localStorage.getItem("sidebar.width.expanded")),
+  drawer: Number(localStorage.getItem("sidebar.width.drawer")),
+});
+export function sidebarWidth(mode: SidebarMode): number {
+  const width = _sidebarWidths[mode];
+  return Number.isFinite(width) && width > 0 ? width : mode === "expanded" ? 240 : 260;
+}
+export function setSidebarWidth(mode: SidebarMode, width: number | null) {
+  _sidebarWidths[mode] = width ?? 0;
+  if (width === null) safeRemoveItem(`sidebar.width.${mode}`);
+  else safeSetItem(`sidebar.width.${mode}`, String(width));
+}
 export function sidebarPosition(): SidebarPosition {
   return layout.compact() ? _sidebarPosCompact : _sidebarPosWide;
 }

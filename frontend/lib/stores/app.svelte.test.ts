@@ -38,6 +38,22 @@ async function loadAppModule() {
 const local = (id: string) => ({ id, type: "local" as const, label: id });
 
 describe("sidebar layout preferences", () => {
+  it("keeps separate expanded and drawer widths across reloads and resets", async () => {
+    localStorage.setItem("sidebar.width.expanded", "Infinity");
+    let app = await loadAppModule();
+    expect(app.sidebarWidth("expanded")).toBe(240);
+    expect(app.sidebarWidth("drawer")).toBe(260);
+    app.setSidebarWidth("expanded", 372);
+    app.setSidebarWidth("drawer", 215);
+    app = await loadAppModule();
+    expect(app.sidebarWidth("expanded")).toBe(372);
+    expect(app.sidebarWidth("drawer")).toBe(215);
+    app.setSidebarWidth("expanded", null);
+    app = await loadAppModule();
+    expect(app.sidebarWidth("expanded")).toBe(240);
+    expect(app.sidebarWidth("drawer")).toBe(215);
+  });
+
   it("remembers expansion across reloads and shares it between the two sides", async () => {
     let app = await loadAppModule();
     app.setSidebarPosition("left");
