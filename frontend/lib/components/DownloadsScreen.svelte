@@ -120,11 +120,7 @@
                     </div>
 
                     <div class="bytes">
-                        {#if item.status === "running" && item.phase === "verifying" && item.verificationTotal > 0}
-                            {t("downloads.verified_bytes", { done: formatSize(item.verified), total: formatSize(item.verificationTotal) })}
-                        {:else}
-                            {formatSize(item.transferred)}{item.total > 0 ? ` / ${formatSize(item.total)}` : ""}
-                        {/if}
+                        {formatSize(item.transferred)}{item.total > 0 ? ` / ${formatSize(item.total)}` : ""}
                     </div>
 
                     <span class="status status-{item.status}">{statusLabel(item)}</span>

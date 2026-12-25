@@ -2,9 +2,7 @@
 //! no content URI is converted into a filesystem path.
 use super::{LocalWalkEntry, ResolvedPath};
 use crate::error::{AppError, AppResult};
-use rssh_core::files::transfer::{
-    FileIdentity, RenameError, TransferEndpoint, TransferMode, TransferStream,
-};
+use rssh_core::files::transfer::{RenameError, TransferEndpoint, TransferMode, TransferStream};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
@@ -44,7 +42,6 @@ struct Reply {
     identity: Option<String>,
     name: Option<String>,
     size: Option<u64>,
-    modified: Option<u64>,
     absent: Option<bool>,
     conflict: Option<bool>,
     error: Option<String>,
@@ -197,7 +194,7 @@ impl TransferEndpoint for AndroidTree {
         }
         reply.location.ok_or_else(super::folder_required)
     }
-    async fn stat(&self, path: &str) -> AppResult<Option<FileIdentity>> {
+    async fn stat(&self, path: &str) -> AppResult<Option<u64>> {
         let reply = call(&self.app, "stat", path, None, false, false).await?;
         if reply.error.is_some() {
             return Err(provider_error(&reply));
@@ -205,13 +202,7 @@ impl TransferEndpoint for AndroidTree {
         if reply.absent == Some(true) {
             return Ok(None);
         }
-        Ok(Some(FileIdentity {
-            size: reply.size.ok_or_else(|| provider_error(&reply))?,
-            modified: reply
-                .modified
-                .and_then(|value| value.checked_mul(1_000_000)),
-            stable_id: reply.identity,
-        }))
+        reply.size.map(Some).ok_or_else(|| provider_error(&reply))
     }
     async fn open(&self, path: &str, mode: TransferMode) -> AppResult<Box<dyn TransferStream>> {
         use tauri_plugin_fs::{FsExt, OpenOptions};
@@ -242,8 +233,7 @@ impl TransferEndpoint for AndroidTree {
             options,
         )?;
         let mut file = tokio::fs::File::from_std(file);
-        // Cloud providers may return pipes. Detect this before transferring any
-        // bytes; strict prefix readback and resume require a seekable descriptor.
+        // Resuming requires a seekable descriptor. Cloud providers may return pipes.
         file.seek(std::io::SeekFrom::Start(0))
             .await
             .map_err(|error| {

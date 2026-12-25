@@ -1,7 +1,7 @@
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{locked, AppError, AppResult};
 use crate::models::{Credential, CredentialType};
@@ -9,26 +9,24 @@ use crate::ssh::sftp::{FileStat, RemoteEntry, SftpHandle, WalkEntry};
 use crate::state::AppState;
 use crate::state::SessionKind;
 
-/// RAII：注册 cancel flag 并在 drop 时自动 unregister，无论 streaming 正常返回、
-/// 早 `?`、还是 panic。替代旧的手写 register/unregister 配对。
+/// Unregister a transfer on every exit, including cancellation.
 pub struct CancelGuard<'a> {
     state: &'a AppState,
     transfer_id: String,
 }
 
 impl<'a> CancelGuard<'a> {
-    /// 注册 flag。返回 (guard, flag)：guard 控生命周期，flag 喂给 streaming 函数。
     pub fn register(
         state: &'a AppState,
         transfer_id: String,
-    ) -> AppResult<(Self, Arc<AtomicBool>)> {
-        let flag = Arc::new(AtomicBool::new(false));
+    ) -> AppResult<(Self, CancellationToken)> {
+        let token = CancellationToken::new();
         let mut cancels = locked(&state.transfer_cancels)?;
         if cancels.contains_key(&transfer_id) {
             return Err(AppError::sftp("transfer_busy", json!({})));
         }
-        cancels.insert(transfer_id.clone(), flag.clone());
-        Ok((Self { state, transfer_id }, flag))
+        cancels.insert(transfer_id.clone(), token.clone());
+        Ok((Self { state, transfer_id }, token))
     }
 }
 
@@ -117,6 +115,7 @@ pub fn get_sftp(state: &AppState, sftp_id: &str) -> AppResult<Arc<SftpHandle>> {
 
 pub async fn sftp_home(state: &AppState, sftp_id: String) -> AppResult<String> {
     let h = get_sftp(&state, &sftp_id)?;
+    let _operation = h.reserve_operation()?;
     h.home_dir().await
 }
 
@@ -126,6 +125,7 @@ pub async fn sftp_list(
     path: String,
 ) -> AppResult<Vec<RemoteEntry>> {
     let h = get_sftp(&state, &sftp_id)?;
+    let _operation = h.reserve_operation()?;
     h.list_dir(&path).await
 }
 
@@ -139,6 +139,7 @@ pub async fn sftp_walk_remote_dir(
     remote_root: String,
 ) -> AppResult<Vec<WalkEntry>> {
     let h = get_sftp(&state, &sftp_id)?;
+    let _operation = h.reserve_operation()?;
     h.walk_files(&remote_root).await
 }
 
@@ -152,6 +153,7 @@ pub async fn sftp_close(
 
 pub async fn sftp_remove(state: &AppState, sftp_id: String, path: String) -> AppResult<()> {
     let h = get_sftp(&state, &sftp_id)?;
+    let _operation = h.reserve_operation()?;
     h.remove(&path).await
 }
 
@@ -162,16 +164,17 @@ pub async fn sftp_rename(
     new_path: String,
 ) -> AppResult<()> {
     let h = get_sftp(&state, &sftp_id)?;
+    let _operation = h.reserve_operation()?;
     h.rename(&old_path, &new_path).await
 }
 
 pub async fn sftp_stat(state: &AppState, sftp_id: String, path: String) -> AppResult<FileStat> {
     let h = get_sftp(&state, &sftp_id)?;
+    let _operation = h.reserve_operation()?;
     h.stat(&path).await
 }
 
-/// 用户在传输页点"取消"调用：把 transfer_id 对应的 cancel flag 置 1，
-/// streaming 循环下一次 chunk 检查时退出。
+/// Wake the active copy even if its next packet never arrives.
 pub fn sftp_cancel_transfer(
     state: &AppState,
     owner: &crate::state::SessionOwner,

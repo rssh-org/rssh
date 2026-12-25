@@ -15,7 +15,7 @@ import { connectedSessions, sessionIdForTab } from "./app.svelte.ts";
 
 export type TransferKind = "download" | "upload";
 export type TransferStatus = "queued" | "running" | "done" | "failed" | "cancelled";
-export type TransferPhase = "connecting" | "verifying" | "transferring" | "committing";
+export type TransferPhase = "connecting" | "transferring" | "committing";
 
 /// Global concurrency cap: at most N running transfers at a time; the rest
 /// stay queued. Default 10 is a pragmatic sweet spot — comfortably within
@@ -90,8 +90,6 @@ export interface Transfer {
    * verifies the endpoint and host key before accepting a different session. */
   tabId?: string;
   phase: TransferPhase;
-  verified: number;
-  verificationTotal: number;
   remotePath: string;
   localPath: string;
   total: number;
@@ -117,21 +115,16 @@ interface ProgressPayload {
   transferred: number;
   total: number;
   phase?: Exclude<TransferPhase, "connecting">;
-  verified?: number;
-  verificationTotal?: number;
 }
 
 async function attachProgressListener(id: string): Promise<UnlistenFn> {
   return await listen<ProgressPayload>(`sftp:progress:${id}`, (ev) => {
     const t = _list.find((x) => x.id === id);
     if (!t || t.status !== "running") return;
-    // A resumed transfer may report a smaller verified breakpoint after a
-    // failed write. Trust the backend rather than keeping a cosmetic maximum.
+    // On retry the actual .part length can be smaller than the last progress event.
     t.transferred = ev.payload.transferred;
     t.total = ev.payload.total;
     t.phase = ev.payload.phase ?? "transferring";
-    t.verified = ev.payload.verified ?? 0;
-    t.verificationTotal = ev.payload.verificationTotal ?? 0;
   });
 }
 
@@ -278,8 +271,6 @@ export async function startDownload(args: {
     sessionId: args.sessionId,
     tabId: connectedSessions().find((session) => session.type === "ssh" && session.sessionId === args.sessionId)?.tabId,
     phase: "connecting",
-    verified: 0,
-    verificationTotal: 0,
     remotePath: args.remotePath,
     localPath: args.localPath,
     total: args.sizeHint ?? 0,
@@ -307,8 +298,6 @@ export async function startUpload(args: {
     sessionId: args.sessionId,
     tabId: connectedSessions().find((session) => session.type === "ssh" && session.sessionId === args.sessionId)?.tabId,
     phase: "connecting",
-    verified: 0,
-    verificationTotal: 0,
     remotePath: args.remotePath,
     localPath: args.localPath,
     total: 0,
@@ -331,11 +320,8 @@ export async function retry(id: string): Promise<void> {
   if (!t || forgetting.has(id) || (t.status !== "failed" && t.status !== "cancelled")) return;
   t.status = "queued";
   t.error = undefined;
-  // The same transfer ID owns its existing .part. Keep the last confirmed
-  // bytes visible while the backend verifies the prefix on the next attempt.
+  // Keep the last count visible until the backend reports the current .part length.
   t.phase = "connecting";
-  t.verified = 0;
-  t.verificationTotal = 0;
   cancelRequests.delete(id);
   t.startedAt = Date.now();
   t.finishedAt = undefined;
@@ -345,7 +331,7 @@ export async function retry(id: string): Promise<void> {
 /** Cancel a transfer.
  *  - queued: not running, mark cancelled directly without any IPC.
  *  - connecting: stop locally once the pending setup completes.
- *  - launched: raise the backend cancel flag; runTransfer's catch branch will
+ *  - launched: wake the backend copy; runTransfer's catch branch will
  *    flip the status when the transfer exits. */
 export async function cancel(id: string): Promise<void> {
   const existing = cancellationInFlight.get(id);

@@ -2,9 +2,7 @@
 //! {base, port, username}; base contains client private key and known_hosts.
 //! The SSH server must run /usr/libexec/sftp-server and permit this temporary key.
 use super::*;
-use crate::files::transfer::{
-    FileIdentity, NativeEndpoint, RenameError, TransferMode, TransferStream,
-};
+use crate::files::transfer::{NativeEndpoint, RenameError, TransferMode, TransferStream};
 use crate::models::{Credential, CredentialType, Profile};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -70,13 +68,16 @@ struct FailInstall<'a> {
 }
 #[async_trait::async_trait]
 impl TransferEndpoint for FailInstall<'_> {
+    fn set_streaming(&self, active: bool) {
+        self.inner.set_streaming(active);
+    }
     async fn canonicalize_target(&self, p: &str) -> AppResult<String> {
         self.inner.canonicalize_target(p).await
     }
     async fn sibling(&self, p: &str, n: &str) -> AppResult<String> {
         self.inner.sibling(p, n).await
     }
-    async fn stat(&self, p: &str) -> AppResult<Option<FileIdentity>> {
+    async fn stat(&self, p: &str) -> AppResult<Option<u64>> {
         self.inner.stat(p).await
     }
     async fn open(&self, p: &str, m: TransferMode) -> AppResult<Box<dyn TransferStream>> {
@@ -210,6 +211,17 @@ async fn real_openssh_replaces_and_resumes_upload_and_download() {
                     std::fs::read(&dst).unwrap(),
                     b"old contents remain until commit"
                 );
+                let retained = std::fs::read_dir(dst.parent().unwrap())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|p| {
+                        p.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".rssh-")
+                            && p.extension().is_some_and(|ext| ext == "part")
+                    })
+                    .expect("interrupted attempt must retain its part");
                 session = connect(&host, &base, port, username).await;
                 *current_session.lock().unwrap() = session.clone();
                 let channel = super::super::sftp::sftp_connect_session(
@@ -220,6 +232,7 @@ async fn real_openssh_replaces_and_resumes_upload_and_download() {
                 )
                 .await
                 .unwrap();
+                let offset = std::fs::metadata(&retained).unwrap().len();
                 events.lock().unwrap().clear();
                 run(
                     &state,
@@ -239,11 +252,12 @@ async fn real_openssh_replaces_and_resumes_upload_and_download() {
                     ["transferred"]
                     .as_u64()
                     .unwrap();
-                assert!(
-                    resumed >= before,
-                    "validated breakpoint must retain acknowledged bytes"
-                );
-                assert!(ticks.iter().any(|p| p["phase"] == "verifying"));
+                assert_eq!(resumed, offset);
+                assert!(resumed > 0 && resumed < data.len() as u64);
+                assert_eq!(ticks.last().unwrap()["phase"], "committing");
+                assert!(ticks
+                    .iter()
+                    .all(|p| matches!(p["phase"].as_str(), Some("transferring" | "committing"))));
                 println!("{direction:?}: disconnected at {before}, resumed at {resumed}, final SHA-256 {}",hex_digest(&std::fs::read(&dst).unwrap()));
             } else {
                 result.unwrap();
@@ -278,8 +292,7 @@ async fn real_openssh_replaces_and_resumes_upload_and_download() {
             &mut checkpoint,
             &host,
             &uuid::Uuid::new_v4().to_string(),
-            Arc::new(AtomicBool::new(false)),
-            &tokio::sync::Mutex::new(()),
+            CancellationToken::new(),
         )
         .await
         .unwrap_err();
@@ -298,8 +311,7 @@ async fn real_openssh_replaces_and_resumes_upload_and_download() {
             &mut checkpoint,
             &host,
             &uuid::Uuid::new_v4().to_string(),
-            Arc::new(AtomicBool::new(false)),
-            &tokio::sync::Mutex::new(()),
+            CancellationToken::new(),
         )
         .await
         .unwrap();

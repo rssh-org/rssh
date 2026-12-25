@@ -70,6 +70,9 @@ fn join_remote(dir: &str, name: &str) -> String {
 pub struct SftpHandle {
     sftp: russh_sftp::client::SftpSession,
     source: SftpSource,
+    // set_timeout affects the entire subsystem. Browsing can share a channel,
+    // but each queue transfer needs its own (as opened by the transfer store).
+    usage: tokio::sync::RwLock<()>,
 }
 
 enum SftpSource {
@@ -78,6 +81,26 @@ enum SftpSource {
 }
 
 impl SftpHandle {
+    fn new(sftp: russh_sftp::client::SftpSession, source: SftpSource) -> Self {
+        Self {
+            sftp,
+            source,
+            usage: Default::default(),
+        }
+    }
+
+    pub(crate) fn reserve_operation(&self) -> AppResult<tokio::sync::RwLockReadGuard<'_, ()>> {
+        self.usage
+            .try_read()
+            .map_err(|_| AppError::sftp("transfer_busy", json!({})))
+    }
+
+    pub(crate) fn reserve_transfer(&self) -> AppResult<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        self.usage
+            .try_write()
+            .map_err(|_| AppError::sftp("transfer_busy", json!({})))
+    }
+
     pub fn parent_ssh_id(&self) -> Option<&str> {
         match &self.source {
             SftpSource::SharedSsh(id) => Some(id),
@@ -118,10 +141,7 @@ impl SftpHandle {
             .await
             .map_err(|e| AppError::sftp("sftp_init_failed", json!({ "err": e.to_string() })))?;
 
-        Ok(Self {
-            sftp,
-            source: SftpSource::SharedSsh(parent_ssh_id),
-        })
+        Ok(Self::new(sftp, SftpSource::SharedSsh(parent_ssh_id)))
     }
 
     pub async fn connect(
@@ -161,10 +181,7 @@ impl SftpHandle {
             .await
             .map_err(|e| AppError::sftp("sftp_init_failed", json!({ "err": e.to_string() })))?;
 
-        Ok(Self {
-            sftp,
-            source: SftpSource::Direct(host, port),
-        })
+        Ok(Self::new(sftp, SftpSource::Direct(host, port)))
     }
 
     pub async fn home_dir(&self) -> AppResult<String> {
@@ -390,6 +407,7 @@ impl SftpHandle {
         local_path: &Path,
         max_bytes: u64,
     ) -> AppResult<u64> {
+        let _transfer = self.reserve_transfer()?;
         let too_large = |size: u64| {
             AppError::sftp(
                 "sftp_file_too_large",
@@ -412,6 +430,7 @@ impl SftpHandle {
             .map_err(|e| sftp_transfer_error("open", remote_path, e))?;
         let mut target = AtomicDownload::create(local_path)?;
         let result = async {
+            let _reading = super::transfer::Streaming::begin(self);
             let mut transferred = 0;
             let mut buf = vec![0u8; 32_768];
             loop {
@@ -496,6 +515,13 @@ impl SftpHandle {
 // SFTP status is retained here until collision classification is complete.
 #[async_trait::async_trait]
 impl crate::files::transfer::TransferEndpoint for SftpHandle {
+    fn set_streaming(&self, active: bool) {
+        // russh-sftp captures the timeout when enqueuing a request. Queued
+        // WRITEs retain the maximum while shutdown sends CLOSE with 10 seconds.
+        self.sftp
+            .set_timeout(if active { u64::from(u32::MAX) } else { 10 });
+    }
+
     async fn resolve_source(&self, path: &str) -> AppResult<String> {
         self.resolve_download_source(path).await
     }
@@ -530,7 +556,7 @@ impl crate::files::transfer::TransferEndpoint for SftpHandle {
         ))
     }
 
-    async fn stat(&self, path: &str) -> AppResult<Option<crate::files::transfer::FileIdentity>> {
+    async fn stat(&self, path: &str) -> AppResult<Option<u64>> {
         use russh_sftp::{client::error::Error, protocol::StatusCode};
         let meta = match self.sftp.symlink_metadata(path).await {
             Ok(meta) => meta,
@@ -545,15 +571,9 @@ impl crate::files::transfer::TransferEndpoint for SftpHandle {
                 json!({"path": path}),
             ));
         }
-        Ok(Some(crate::files::transfer::FileIdentity {
-            size: meta.size.ok_or_else(|| {
-                AppError::sftp("sftp_transfer_invalid_file", json!({"path": path}))
-            })?,
-            modified: meta.mtime.map(|time| u64::from(time) * 1_000_000_000),
-            // SFTP v3 supplies no inode or file ID. Canonical namespace, source
-            // SHA-256 and strict prefix read-back jointly validate this endpoint.
-            stable_id: None,
-        }))
+        meta.size
+            .map(Some)
+            .ok_or_else(|| AppError::sftp("sftp_transfer_invalid_file", json!({"path": path})))
     }
 
     async fn open(
@@ -565,10 +585,8 @@ impl crate::files::transfer::TransferEndpoint for SftpHandle {
         use russh_sftp::protocol::OpenFlags;
         let flags = match mode {
             TransferMode::Read => OpenFlags::READ,
-            TransferMode::ReadWrite => OpenFlags::READ | OpenFlags::WRITE,
-            TransferMode::CreateNew => {
-                OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE
-            }
+            TransferMode::ReadWrite => OpenFlags::WRITE,
+            TransferMode::CreateNew => OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
         };
         let file = self
             .sftp
@@ -590,7 +608,21 @@ impl crate::files::transfer::TransferEndpoint for SftpHandle {
             // rename is an atomic replacement, so no backup dance is needed.
             match self.sftp.posix_rename(from, to).await {
                 Ok(true) => return Ok(()),
-                Ok(false) => {}
+                Ok(false) => {
+                    // Plain SFTP v3 RENAME requires a free target name. Pick
+                    // the two-step replacement only for an existing file.
+                    if crate::files::transfer::TransferEndpoint::stat(self, to)
+                        .await
+                        .map_err(RenameError::Other)?
+                        .is_some()
+                    {
+                        return Err(RenameError::Conflict(sftp_transfer_error(
+                            "rename",
+                            to,
+                            std::io::ErrorKind::AlreadyExists,
+                        )));
+                    }
+                }
                 Err(error) => {
                     return Err(RenameError::Other(sftp_transfer_error("rename", to, error)))
                 }
@@ -621,8 +653,7 @@ fn sftp_transfer_error(op: &str, path: &str, error: impl std::fmt::Display) -> A
 
 impl SftpHandle {
     /// A source symlink may be followed without granting authority to replace
-    /// a receiver symlink. The engine records this resolved source location,
-    /// so retargeting the link between attempts invalidates the checkpoint.
+    /// a receiver symlink.
     pub async fn resolve_download_source(&self, path: &str) -> AppResult<String> {
         self.sftp
             .canonicalize(path)
@@ -654,7 +685,214 @@ mod transfer_protocol_tests {
     use super::*;
     use crate::files::transfer::{NativeEndpoint, RenameError, TransferEndpoint};
     use crate::ssh::transfer::{transfer, TransferState};
-    use std::sync::{atomic::AtomicBool, Arc};
+    use russh_sftp::protocol::{
+        Attrs, Data, FileAttributes, Handle, OpenFlags, SftpHandle as FileHandle, Status,
+        StatusCode,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    struct SlowServer(CancellationToken);
+
+    impl russh_sftp::server::Handler for SlowServer {
+        type Error = StatusCode;
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+
+        async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+            if path == "/part" {
+                return Err(StatusCode::NoSuchFile);
+            }
+            let mut attrs = FileAttributes {
+                size: Some(1),
+                ..Default::default()
+            };
+            attrs.set_regular(true);
+            Ok(Attrs { id, attrs })
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            name: String,
+            _: OpenFlags,
+            _: FileAttributes,
+        ) -> Result<Handle, StatusCode> {
+            Ok(Handle {
+                id,
+                handle: name.into(),
+            })
+        }
+        async fn read(
+            &mut self,
+            id: u32,
+            handle: FileHandle,
+            offset: u64,
+            _: u32,
+        ) -> Result<Data, StatusCode> {
+            if handle.as_bytes() == b"/cancel" {
+                self.0.cancel();
+            }
+            if handle.as_bytes() == b"/denied" {
+                return Err(StatusCode::PermissionDenied);
+            }
+            if offset != 0 {
+                return Err(StatusCode::Eof);
+            }
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            Ok(Data { id, data: vec![42] })
+        }
+        async fn write(
+            &mut self,
+            _: u32,
+            _: FileHandle,
+            _: u64,
+            data: Vec<u8>,
+        ) -> Result<Status, StatusCode> {
+            assert_eq!(data, [42]);
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            Err(StatusCode::Ok)
+        }
+        async fn close(&mut self, _: u32, handle: FileHandle) -> Result<Status, StatusCode> {
+            if handle.as_bytes() == b"/slow-close" {
+                tokio::time::sleep(Duration::from_secs(12)).await;
+            }
+            Err(StatusCode::Ok)
+        }
+        async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+            if path != "/slow" {
+                return self.lstat(id, path).await;
+            }
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            Err(StatusCode::NoSuchFile)
+        }
+        async fn rename(&mut self, _: u32, _: String, _: String) -> Result<Status, StatusCode> {
+            Err(StatusCode::Ok)
+        }
+    }
+
+    async fn slow_server(cancel: CancellationToken) -> SftpHandle {
+        let (client, server) = tokio::io::duplex(4096);
+        russh_sftp::server::run(server, SlowServer(cancel)).await;
+        SftpHandle::new(
+            russh_sftp::client::SftpSession::new(client).await.unwrap(),
+            SftpSource::Direct("files.example".into(), 2222),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_read_and_last_write_complete_but_close_and_stat_still_time_out() {
+        let remote = slow_server(CancellationToken::new()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        let local = path.to_str().unwrap();
+        let (host, _events) = crate::ssh::test_support::headless_host();
+        for (source, from, receiver, to) in [
+            (
+                &remote as &dyn TransferEndpoint,
+                "/source",
+                &NativeEndpoint as &dyn TransferEndpoint,
+                local,
+            ),
+            (&NativeEndpoint, local, &remote, "/part"),
+        ] {
+            let copied = transfer(
+                source,
+                from,
+                receiver,
+                to,
+                &mut TransferState::default(),
+                &host,
+                "slow-data",
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(copied, 1);
+            assert_eq!(std::fs::read(&path).unwrap(), [42]);
+        }
+
+        std::fs::write(&path, b"old").unwrap();
+        let error = transfer(
+            &remote,
+            "/slow-close",
+            &NativeEndpoint,
+            local,
+            &mut TransferState::default(),
+            &host,
+            "slow-close",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("Timeout"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_stat_timeout(&remote).await;
+    }
+
+    async fn assert_stat_timeout(remote: &SftpHandle) {
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            remote.sftp.metadata("/slow").await,
+            Err(russh_sftp::client::error::Error::Timeout)
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_read_restores_the_operation_timeout() {
+        let token = CancellationToken::new();
+        let remote = slow_server(token.clone()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        let (host, _events) = crate::ssh::test_support::headless_host();
+        let error = transfer(
+            &remote,
+            "/cancel",
+            &NativeEndpoint,
+            path.to_str().unwrap(),
+            &mut TransferState::default(),
+            &host,
+            "cancel",
+            token,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), CANCELLED_CODE);
+        assert!(!path.exists());
+        assert_stat_timeout(&remote).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ai_download_restores_timeout_on_success_and_read_error() {
+        let remote = slow_server(CancellationToken::new()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        assert_eq!(
+            remote.download_to_path("/source", &path, 5).await.unwrap(),
+            1
+        );
+        assert_stat_timeout(&remote).await;
+        assert!(remote.download_to_path("/denied", &path, 5).await.is_err());
+        assert_stat_timeout(&remote).await;
+        assert_eq!(std::fs::read(&path).unwrap(), [42]);
+    }
+
+    #[tokio::test]
+    async fn only_transfers_need_exclusive_use_of_their_own_subsystem() {
+        let transfer = slow_server(CancellationToken::new()).await;
+        let browser = slow_server(CancellationToken::new()).await;
+        let active = transfer.reserve_transfer().unwrap();
+        assert!(transfer.reserve_operation().is_err());
+        assert!(transfer.reserve_transfer().is_err());
+        let _listing = browser.reserve_operation().unwrap();
+        assert!(browser.reserve_operation().is_ok());
+        assert!(browser.reserve_transfer().is_err());
+        drop(active);
+        assert!(transfer.reserve_operation().is_ok());
+    }
 
     struct Denied(russh_sftp::protocol::StatusCode);
     impl russh_sftp::server::Handler for Denied {
@@ -675,8 +913,11 @@ mod transfer_protocol_tests {
         async fn lstat(
             &mut self,
             id: u32,
-            _: String,
+            path: String,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            if path == "/absent" {
+                return Err(StatusCode::NoSuchFile);
+            }
             let mut attrs = russh_sftp::protocol::FileAttributes {
                 size: Some(3),
                 ..Default::default()
@@ -689,10 +930,10 @@ mod transfer_protocol_tests {
     async fn denied(code: russh_sftp::protocol::StatusCode) -> SftpHandle {
         let (client, server) = tokio::io::duplex(4096);
         russh_sftp::server::run(server, Denied(code)).await;
-        SftpHandle {
-            sftp: russh_sftp::client::SftpSession::new(client).await.unwrap(),
-            source: SftpSource::Direct("files.example".into(), 2222),
-        }
+        SftpHandle::new(
+            russh_sftp::client::SftpSession::new(client).await.unwrap(),
+            SftpSource::Direct("files.example".into(), 2222),
+        )
     }
 
     #[tokio::test]
@@ -719,6 +960,15 @@ mod transfer_protocol_tests {
     }
 
     #[tokio::test]
+    async fn plain_v3_existing_target_needs_the_non_replacing_rename_path() {
+        let handle = denied(StatusCode::Failure).await;
+        assert!(matches!(
+            TransferEndpoint::rename(&handle, "/owned.part", "/existing", true).await,
+            Err(RenameError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn remote_generic_and_permission_failures_are_never_classified_as_collision() {
         for code in [
             russh_sftp::protocol::StatusCode::Failure,
@@ -726,7 +976,7 @@ mod transfer_protocol_tests {
         ] {
             let handle = denied(code).await;
             assert!(matches!(
-                TransferEndpoint::rename(&handle, "/owned.part", "/original", true).await,
+                TransferEndpoint::rename(&handle, "/owned.part", "/absent", true).await,
                 Err(RenameError::Other(_))
             ));
         }
@@ -752,8 +1002,7 @@ mod transfer_protocol_tests {
             &mut state,
             &host,
             "denied-transfer",
-            Arc::new(AtomicBool::new(false)),
-            &tokio::sync::Mutex::new(()),
+            CancellationToken::new(),
         )
         .await
         .is_err());
