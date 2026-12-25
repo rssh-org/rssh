@@ -8,6 +8,11 @@ use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite};
 
 #[async_trait::async_trait]
 pub trait TransferStream: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send {
+    /// Maximum tail a pipelined writer may have accepted without confirmation.
+    fn write_window_bytes(&self) -> u64 {
+        0
+    }
+
     /// Wait for outstanding work and close the actual descriptor before rename.
     async fn close(self: Box<Self>) -> AppResult<()>;
 }

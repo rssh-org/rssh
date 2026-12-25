@@ -17,6 +17,7 @@ pub struct TransferState {
     part: Option<String>,
     backup: Option<String>,
     transferred: u64,
+    resume_limit: Option<u64>,
     installed: bool,
 }
 
@@ -98,7 +99,7 @@ pub async fn transfer(
         };
         let offset = match retained {
             Some((part, size)) if size > total => return Err(invalid_file(part)),
-            Some((_, size)) => size,
+            Some((_, size)) => size.min(state.resume_limit.unwrap_or(size)),
             None => 0,
         };
         state.transferred = offset;
@@ -128,6 +129,12 @@ pub async fn transfer(
             {
                 let _reading = Streaming::begin(source);
                 let _writing = Streaming::begin(receiver);
+                // A later WRITE can extend the file past a failed earlier one.
+                // Only reuse the prefix outside the outstanding write window.
+                let window = output.write_window_bytes();
+                if window > 0 {
+                    state.resume_limit = Some(offset);
+                }
                 let mut buf = vec![0; 65536];
                 while state.transferred < total {
                     let take = (total - state.transferred).min(buf.len() as u64) as usize;
@@ -137,6 +144,10 @@ pub async fn transfer(
                     }
                     output.write_all(&buf[..n]).await?;
                     state.transferred += n as u64;
+                    if window > 0 {
+                        state.resume_limit =
+                            Some(offset.max(state.transferred.saturating_sub(window)));
+                    }
                     progress("transferring", state.transferred, total);
                 }
             }
@@ -151,6 +162,7 @@ pub async fn transfer(
         _ = cancel.cancelled() => return Err(AppError::sftp(super::sftp::CANCELLED_CODE, json!({}))),
         result = copy => result?,
     }
+    state.resume_limit = None;
     if cancel.is_cancelled() {
         return Err(AppError::sftp(super::sftp::CANCELLED_CODE, json!({})));
     }

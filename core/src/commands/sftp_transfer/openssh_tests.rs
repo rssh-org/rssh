@@ -106,6 +106,8 @@ impl TransferEndpoint for FailInstall<'_> {
 #[tokio::test]
 #[ignore = "requires temporary Mac OpenSSH server; RSSH_OPENSSH_TEST_CONFIG"]
 async fn real_openssh_replaces_and_resumes_upload_and_download() {
+    // Disconnect after at least one full window of writes has been acknowledged.
+    const INTERRUPT_AFTER: u64 = 1024 * 1024;
     let config_path =
         std::env::var("RSSH_OPENSSH_TEST_CONFIG").expect("temporary OpenSSH test config");
     let config: serde_json::Value =
@@ -130,7 +132,7 @@ async fn real_openssh_replaces_and_resumes_upload_and_download() {
             if name.starts_with("sftp:progress:") {
                 sink_events.lock().unwrap().push(payload.clone());
                 if payload["phase"] == "transferring"
-                    && payload["transferred"].as_u64().unwrap_or(0) >= 262144
+                    && payload["transferred"].as_u64().unwrap_or(0) >= INTERRUPT_AFTER
                     && sink_armed.swap(false, Ordering::SeqCst)
                 {
                     let session = sink_session.lock().unwrap().clone();
@@ -206,7 +208,7 @@ async fn real_openssh_replaces_and_resumes_upload_and_download() {
                     .filter_map(|p| p["transferred"].as_u64())
                     .max()
                     .unwrap();
-                assert!(before >= 262144 && before < data.len() as u64);
+                assert!(before >= INTERRUPT_AFTER && before < data.len() as u64);
                 assert_eq!(
                     std::fs::read(&dst).unwrap(),
                     b"old contents remain until commit"
@@ -252,7 +254,11 @@ async fn real_openssh_replaces_and_resumes_upload_and_download() {
                     ["transferred"]
                     .as_u64()
                     .unwrap();
-                assert_eq!(resumed, offset);
+                match direction {
+                    // The remote length can include unacknowledged writes.
+                    Direction::Upload => assert!(resumed <= offset && resumed < before),
+                    Direction::Download => assert_eq!(resumed, offset),
+                }
                 assert!(resumed > 0 && resumed < data.len() as u64);
                 assert_eq!(ticks.last().unwrap()["phase"], "committing");
                 assert!(ticks

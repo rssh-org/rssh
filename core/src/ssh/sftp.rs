@@ -673,6 +673,13 @@ impl SftpHandle {
 
 #[async_trait::async_trait]
 impl crate::files::transfer::TransferStream for russh_sftp::client::fs::File {
+    fn write_window_bytes(&self) -> u64 {
+        // SftpSession::new uses this config. Once the queue is full, each
+        // further WRITE waits for the oldest request to succeed.
+        let config = russh_sftp::client::Config::default();
+        config.max_concurrent_writes as u64 * u64::from(config.max_write_packet_len)
+    }
+
     async fn close(mut self: Box<Self>) -> AppResult<()> {
         self.shutdown().await?;
         drop(self);
@@ -780,6 +787,115 @@ mod transfer_protocol_tests {
             russh_sftp::client::SftpSession::new(client).await.unwrap(),
             SftpSource::Direct("files.example".into(), 2222),
         )
+    }
+
+    // Reject one WRITE but let subsequent, already queued offsets reach disk.
+    struct FailedWriteServer {
+        part: std::fs::File,
+        writes: usize,
+    }
+
+    impl russh_sftp::server::Handler for FailedWriteServer {
+        type Error = StatusCode;
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+
+        async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+            if path == "/target" {
+                return Err(StatusCode::NoSuchFile);
+            }
+            let mut attrs = FileAttributes {
+                size: Some(self.part.metadata().unwrap().len()),
+                ..Default::default()
+            };
+            attrs.set_regular(true);
+            Ok(Attrs { id, attrs })
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            name: String,
+            _: OpenFlags,
+            _: FileAttributes,
+        ) -> Result<Handle, StatusCode> {
+            Ok(Handle {
+                id,
+                handle: name.into(),
+            })
+        }
+
+        async fn write(
+            &mut self,
+            _: u32,
+            _: FileHandle,
+            offset: u64,
+            data: Vec<u8>,
+        ) -> Result<Status, StatusCode> {
+            use std::io::{Seek, SeekFrom, Write};
+            self.writes += 1;
+            if self.writes == 2 {
+                return Err(StatusCode::Failure);
+            }
+            self.part.seek(SeekFrom::Start(offset)).unwrap();
+            self.part.write_all(&data).unwrap();
+            Err(StatusCode::Ok)
+        }
+
+        async fn close(&mut self, _: u32, _: FileHandle) -> Result<Status, StatusCode> {
+            Err(StatusCode::Ok)
+        }
+
+        async fn rename(&mut self, _: u32, _: String, _: String) -> Result<Status, StatusCode> {
+            Err(StatusCode::Ok)
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_retry_repairs_a_missing_write_even_when_the_part_is_full_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let part = dir.path().join("part");
+        let data = vec![42; 256 * 1024];
+        std::fs::write(&source, &data).unwrap();
+        let (client, server) = tokio::io::duplex(4096);
+        let handler = FailedWriteServer {
+            part: std::fs::File::create(&part).unwrap(),
+            writes: 0,
+        };
+        russh_sftp::server::run(server, handler).await;
+        let remote = SftpHandle::new(
+            russh_sftp::client::SftpSession::new(client).await.unwrap(),
+            SftpSource::Direct("files.example".into(), 2222),
+        );
+        let (host, _events) = crate::ssh::test_support::headless_host();
+        let mut state = TransferState::default();
+        for attempt in 0..2 {
+            let result = transfer(
+                &NativeEndpoint,
+                source.to_str().unwrap(),
+                &remote,
+                "/target",
+                &mut state,
+                &host,
+                "failed-write",
+                CancellationToken::new(),
+            )
+            .await;
+            if attempt == 0 {
+                assert!(result.is_err());
+                // Wait for the server to process all the pipelined WRITEs.
+                let size = TransferEndpoint::stat(&remote, state.part_path().unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(size, Some(data.len() as u64));
+                assert!(std::fs::read(&part).unwrap().contains(&0));
+            } else {
+                assert_eq!(result.unwrap(), data.len() as u64);
+                assert!(std::fs::read(&part).unwrap() == data);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
