@@ -1,3 +1,10 @@
+<script module lang="ts">
+    import type { HTMLAttributes } from "svelte/elements";
+    import { t } from "../i18n/index.svelte.ts";
+
+    export { resizeHandle };
+</script>
+
 <script lang="ts">
     /**
      * Generic side-panel chrome shared by AI / SFTP / plugins: an aside docked
@@ -11,7 +18,6 @@
      * ChatPanel draws its own), and whether it stacks above a compact terminal.
      */
     import type { Snippet } from "svelte";
-    import { t } from "../i18n/index.svelte.ts";
     import BackScope from "./BackScope.svelte";
 
     let {
@@ -46,6 +52,25 @@
     } = $props();
 </script>
 
+{#snippet resizeHandle(
+    edge: "left" | "right",
+    start: (e: MouseEvent) => void,
+    reset: () => void,
+    attrs: HTMLAttributes<HTMLDivElement> = {},
+)}
+    <div
+        {...attrs}
+        class="resize-handle"
+        class:dock-right={edge === "right"}
+        onmousedown={start}
+        onpointerdown={(e) => { if (e.pointerType !== "mouse" && e.isPrimary) start(e); }}
+        ondblclick={reset}
+        role="separator"
+        aria-orientation="vertical"
+        title={t("common.resize_hint")}
+    ></div>
+{/snippet}
+
 <aside
     class="side-panel"
     class:bordered
@@ -55,14 +80,7 @@
     style="flex: 0 0 {width}px; width: {width}px; max-width: {width}px;"
     aria-label={label}
 >
-    <div
-        class="resize-handle"
-        onmousedown={onResizeStart}
-        ondblclick={onResetWidth}
-        role="separator"
-        aria-orientation="vertical"
-        title={t("common.resize_hint")}
-    ></div>
+    {@render resizeHandle(side, onResizeStart, onResetWidth)}
     {#each panes as p (p.id)}
         <div class="pane" class:visible={p.visible}>
             <BackScope active={!hidden && p.visible}>
@@ -102,11 +120,12 @@
         right: -3px;
         width: 6px;
         cursor: col-resize;
+        touch-action: none;
         z-index: 10;
         background: transparent;
         transition: background 0.12s ease;
     }
-    .dock-right .resize-handle {
+    .resize-handle.dock-right {
         right: auto;
         left: -3px;
     }

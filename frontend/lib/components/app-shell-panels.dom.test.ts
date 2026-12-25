@@ -54,7 +54,135 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+async function touchPointer(target: EventTarget, type: string, clientX: number, pointerId = 1) {
+  target.dispatchEvent(new PointerEvent(type, {
+    bubbles: true, cancelable: true, pointerType: "touch", isPrimary: pointerId === 1, pointerId, clientX,
+  }));
+  await settle();
+}
+
 describe("AppShell sidebar", () => {
+  it.each(["left", "right"] as const)("resizes the expanded %s sidebar without losing focus or the preferred width", async (side) => {
+    app.setSidebarPosition(side);
+    const target = document.createElement("div");
+    document.body.append(target);
+    component = mount(AppShell, { target });
+    await settle();
+    const shell = target.querySelector<HTMLElement>(".shell")!;
+    const toggle = target.querySelector<HTMLButtonElement>(".sidebar-footer button[aria-expanded]")!;
+    expect(shell.querySelector(".sidebar .resize-handle")).toBeNull();
+    toggle.click();
+    await settle();
+    const handle = shell.querySelector<HTMLElement>(".sidebar .resize-handle")!;
+    expect(handle).not.toBeNull();
+    expect(handle.title).toBe(t("common.resize_hint"));
+    const width = () => shell.style.getPropertyValue("--sb-width");
+    const dx = side === "left" ? 1 : -1;
+    expect(width()).toBe("240px");
+    const press = new MouseEvent("mousedown", { bubbles: true, cancelable: true, clientX: 400, buttons: 1 });
+    handle.dispatchEvent(press);
+    expect(press.defaultPrevented).toBe(true);
+    expect(document.body.classList.contains("panel-resizing")).toBe(true);
+    document.dispatchEvent(new MouseEvent("mousemove", { clientX: 400 + dx * 120, buttons: 1 }));
+    await settle();
+    expect(width()).toBe("360px");
+    expect(app.sidebarWidth("expanded")).toBe(240);
+    document.dispatchEvent(new MouseEvent("mouseup"));
+    expect(document.body.classList.contains("panel-resizing")).toBe(false);
+    expect(app.sidebarWidth("expanded")).toBe(360);
+
+    await resize(640);
+    expect(width()).toBe("320px");
+    const outward = side === "left" ? "ArrowRight" : "ArrowLeft";
+    handle.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: outward }));
+    await resize(900);
+    expect(width()).toBe("360px");
+    app.openSettings();
+    await settle();
+    expect(Number(handle.getAttribute("aria-valuenow"))).toBeLessThanOrEqual(900 - 230 - 320);
+    app.closeSettings();
+    await settle();
+    expect(width()).toBe("360px");
+    await touchPointer(handle, "pointerdown", 400);
+    await touchPointer(document, "pointermove", 400 - dx * 500, 2);
+    expect(width()).toBe("360px");
+    await touchPointer(document, "pointermove", 400 - dx * 500);
+    expect(width()).toBe("160px");
+    await touchPointer(document, "pointercancel", 400);
+    expect(document.body.classList.contains("panel-resizing")).toBe(false);
+    expect(width()).toBe("360px");
+    await touchPointer(document, "pointermove", 400 + dx * 100);
+    expect(width()).toBe("360px");
+    handle.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "ArrowRight" }));
+    await settle();
+    expect(width()).toBe(`${360 + dx * 24}px`);
+    handle.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await settle();
+    expect(width()).toBe("240px");
+    toggle.click();
+    await settle();
+    expect(width()).toBe("");
+  });
+
+  it("ends a sidebar drag when the mouse is released outside the window or the release is consumed", async () => {
+    app.setSidebarPosition("right");
+    const target = document.createElement("div");
+    document.body.append(target);
+    component = mount(AppShell, { target });
+    await settle();
+    const toggle = target.querySelector<HTMLButtonElement>(".sidebar-footer button[aria-expanded]")!;
+    toggle.click();
+    await settle();
+    const handle = target.querySelector<HTMLElement>(".sidebar .resize-handle")!;
+    const press = (detail: number) => handle.dispatchEvent(new MouseEvent("mousedown", {
+      bubbles: true, detail, clientX: 660, buttons: 1,
+    }));
+    press(1);
+    document.dispatchEvent(new MouseEvent("mousemove", { clientX: 300, buttons: 0 }));
+    await settle();
+    expect(document.body.classList.contains("panel-resizing")).toBe(false);
+    expect(handle.getAttribute("aria-valuenow")).toBe("240");
+
+    // A child consuming mouseup must not leave a drag active after the reset.
+    for (const detail of [1, 2]) {
+      press(detail);
+      handle.addEventListener("mouseup", e => e.stopPropagation(), { once: true });
+      handle.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, detail, clientX: 660 }));
+    }
+    handle.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2, clientX: 660 }));
+    expect(document.body.classList.contains("panel-resizing")).toBe(false);
+    document.dispatchEvent(new MouseEvent("mousemove", { clientX: 300 }));
+    await settle();
+    expect(handle.getAttribute("aria-valuenow")).toBe("240");
+    toggle.click();
+  });
+
+  it("resizes the compact drawer without triggering swipe-to-close or changing the expanded width", async () => {
+    await resize(390);
+    app.setSidebarPosition("left");
+    const target = document.createElement("div");
+    document.body.append(target);
+    component = mount(AppShell, { target });
+    await settle();
+    await swipeOpen(target, "left");
+    const drawer = target.querySelector<HTMLElement>(".sidebar.open")!;
+    const handle = drawer.querySelector<HTMLElement>(".resize-handle")!;
+    expect(handle).not.toBeNull();
+    const touch = (clientX: number) => new Touch({ identifier: 1, target: handle, clientX });
+    await touchPointer(handle, "pointerdown", 260);
+    handle.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, touches: [touch(260)] }));
+    await touchPointer(document, "pointermove", 180);
+    await touchPointer(document, "pointerup", 180);
+    handle.dispatchEvent(new TouchEvent("touchend", { bubbles: true, changedTouches: [touch(180)] }));
+    await settle();
+    expect(drawer.classList.contains("open")).toBe(true);
+    expect(drawer.style.width).toBe("180px");
+    expect(app.sidebarWidth("expanded")).toBe(240);
+    handle.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await settle();
+    expect(drawer.style.width).toBe("260px");
+  });
+
   async function swipeOpen(target: HTMLElement, side: "left" | "right") {
     const shell = target.querySelector(".shell")!;
     const touch = (x: number) => new Touch({
@@ -256,6 +384,11 @@ describe("AppShell compact panels", () => {
 
     const pluginPanel = target.querySelector(".region-header")!.closest("aside")!;
     const handle = pluginPanel.querySelector(".resize-handle")!;
+    await touchPointer(handle, "pointerdown", 100);
+    await touchPointer(document, "pointermove", side === "left" ? 130 : 70);
+    expect(plugins.sideWidth(tabId)).toBe(310);
+    await touchPointer(document, "pointercancel", 100);
+    expect(plugins.sideWidth(tabId)).toBe(280);
     handle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, clientX: 100 }));
     document.dispatchEvent(new MouseEvent("mousemove", { clientX: side === "left" ? 139 : 61 }));
     document.dispatchEvent(new MouseEvent("mouseup"));
