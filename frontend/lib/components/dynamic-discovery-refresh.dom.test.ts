@@ -856,6 +856,26 @@ describe("shared discovery refresh controls", () => {
     expect(invokeMock.mock.calls.some(([command]) => command === "dynamic_discovery_tool_status" || command === "list_dynamic_discovery_contexts")).toBe(false);
   });
 
+  it("saves a synced Docker source on a cloud-only host without probing it", async () => {
+    capabilities.localDiscovery = false;
+    capabilities.cloudDiscovery = true;
+    let sources = [{ id: "docker", name: "Development", enabled: false, platform: "docker", context: "default", shell: "sh" }];
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "list_dynamic_discovery_sources") return sources;
+      if (command === "save_dynamic_discovery_sources") sources = args.sources;
+      if (command === "discover_dynamic_targets") return { targets: [], errors: [] };
+      return [];
+    });
+    const settings = render(DynamicDiscoverySettings);
+    await settle();
+    const toggle = settings.querySelector<HTMLInputElement>(".item-row input")!;
+    toggle.click();
+    await settle();
+    expect(invokeMock.mock.calls.filter(([command]) => command === "list_dynamic_discovery_sources")).toHaveLength(2);
+    expect(sources[0].enabled).toBe(true);
+    expect(invokeMock.mock.calls.some(([command]) => command === "discover_dynamic_targets")).toBe(false);
+  });
+
   it("places manual and automatic controls below New source and publishes manual results to Home", async () => {
     invokeMock.mockImplementation(async command => {
       if (command === "list_dynamic_discovery_sources") return [{ id: "docker", name: "Development", enabled: true, platform: "docker", context: "default", shell: "sh" }];
@@ -910,6 +930,51 @@ describe("shared discovery refresh controls", () => {
     expect(discovery.preferences().auto_refresh).toBe(false);
   });
 
+  it("refreshes only the edited source even when Home shows another source and automatic refresh is off", async () => {
+    const dev = { id: target.source_id, name: target.source_name, enabled: true, platform: "docker", context: "default", shell: "sh" };
+    const keep = { ...target, id: "keep", source_id: "other", source_name: "Other", name: "untouched" };
+    let sources = [{ ...dev, id: keep.source_id, name: keep.source_name }, dev];
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "list_dynamic_discovery_sources") return sources;
+      if (command === "dynamic_discovery_tool_status") return { available: true, version: "1", error: null };
+      if (command === "save_dynamic_discovery_sources") sources = args.sources;
+      if (command === "discover_dynamic_targets") {
+        if (!args) return { targets: [keep, target], errors: [] };
+        await pending;
+        return { targets: [{ ...target, source_name: sources[1].name, name: "new-container" }], errors: [] };
+      }
+      return [];
+    });
+    await discovery.refresh();
+    invokeMock.mockClear();
+    const home = render(HomeScreen);
+    const settings = render(DynamicDiscoverySettings);
+    await settle();
+    expect(home.querySelector(".card-name")?.textContent).toBe(keep.name);
+    settings.querySelector<HTMLButtonElement>('[aria-label="Edit Development"]')!.click();
+    await settle();
+    const name = settings.querySelector<HTMLInputElement>('.inline-form input[type="text"]')!;
+    name.value = "Production";
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    settings.querySelector<HTMLButtonElement>(".form-actions .btn-accent")!.click();
+    await vi.waitFor(() => expect(settings.querySelector(".inline-form")).toBeNull());
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "discover_dynamic_targets"))
+      .toEqual([["discover_dynamic_targets", { sourceId: dev.id }]]);
+    expect(discovery.targets()).toEqual([keep]);
+    finish();
+    await settle();
+    expect(home.querySelector(".card-name")?.textContent).toBe(keep.name);
+    home.querySelector<HTMLButtonElement>(".source-trigger")!.click();
+    await settle();
+    home.querySelector<HTMLButtonElement>('[data-source="docker"]')!.click();
+    await settle();
+    expect(home.querySelector(".source-trigger")?.textContent).toContain("Production");
+    expect(home.querySelector(".card-name")?.textContent).toBe("new-container");
+  });
+
   it.each([false, true])("invalidates Home targets only after a source disable is saved (save fails=%s)", async (fails) => {
     const notify = vi.spyOn(localStorage, "setItem");
     let sources = [{ id: "docker", name: "Development", enabled: true, platform: "docker", context: "default", shell: "sh" }];
@@ -937,7 +1002,13 @@ describe("shared discovery refresh controls", () => {
     expect(invokeMock.mock.calls.some(([command]) => command === "discover_dynamic_targets")).toBe(false);
     const sourceChanges = notify.mock.calls.filter(([key]) => key === "dynamic_discovery_sources.changed");
     expect(sourceChanges).toHaveLength(fails ? 0 : 1);
-    if (!fails) expect(JSON.parse(sourceChanges[0][1])).toEqual({ ids: ["docker"], nonce: expect.any(String) });
+    if (fails) return;
+    expect(JSON.parse(sourceChanges[0][1])).toEqual({ ids: ["docker"], nonce: expect.any(String) });
+    await vi.waitFor(() => expect(toggle.disabled).toBe(false));
+    toggle.click();
+    await vi.waitFor(() => expect(home.textContent).toContain(target.name));
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "discover_dynamic_targets"))
+      .toEqual([["discover_dynamic_targets", { sourceId: target.source_id }]]);
   });
 
   it("blocks all source edits during a pending save and preserves both sequential disables", async () => {
