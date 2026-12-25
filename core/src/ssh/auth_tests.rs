@@ -617,6 +617,24 @@ async fn none_can_succeed_and_a_declined_interactive_start_can_leave_password_av
 }
 
 #[tokio::test]
+async fn a_saved_private_key_cannot_be_sent_as_a_password() {
+    let credential = Credential {
+        credential_type: CredentialType::Password,
+        secret: Some(encrypted_pem()),
+        ..password_credential()
+    };
+    let mut client = mfa_client(&[MethodKind::Password]).await;
+    let err = authenticate(&mut client, credential.clone(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "ssh_password_is_private_key");
+    let err = terminal_login(credential, &[MethodKind::KeyboardInteractive], None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "ssh_password_is_private_key");
+}
+
+#[tokio::test]
 async fn repeated_password_and_non_password_credentials_require_manual_input() {
     for credential_type in [
         CredentialType::Password,

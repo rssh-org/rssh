@@ -15,7 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -371,7 +371,6 @@ pub struct SsmHandle {
     pub(crate) capture: OutputTap,
     control: Arc<Control>,
     input: mpsc::Sender<Input>,
-    output: broadcast::Sender<Vec<u8>>,
     connector: Arc<ConnectorSpec>,
     target_key: Arc<str>,
 }
@@ -412,9 +411,6 @@ impl SsmHandle {
     }
     pub fn target_key(&self) -> &str {
         &self.target_key
-    }
-    pub fn subscribe_output(&self) -> broadcast::Receiver<Vec<u8>> {
-        self.output.subscribe()
     }
     pub fn cleanup(&self) -> CleanupHandle {
         CleanupHandle::new(self.control.clone())
@@ -474,7 +470,6 @@ async fn open_with_service(
         }
     };
     let (input, commands) = mpsc::channel(32);
-    let (output, _) = broadcast::channel(128);
     let capture = OutputTap::default();
     let reader_capture = capture.clone();
     let sink: SsmSink = Arc::new(move |id, event| match event {
@@ -488,7 +483,6 @@ async fn open_with_service(
     let channel = SessionChannel::Shell {
         id: id.clone(),
         input: commands,
-        output: output.clone(),
         sink,
         cols,
         rows,
@@ -500,7 +494,6 @@ async fn open_with_service(
                 capture,
                 control,
                 input,
-                output,
                 connector: Arc::new(connector),
                 target_key: target_key.into(),
             };
@@ -556,7 +549,6 @@ enum SessionChannel {
         cols: u16,
         rows: u16,
         input: mpsc::Receiver<Input>,
-        output: broadcast::Sender<Vec<u8>>,
         sink: SsmSink,
     },
     Port {
@@ -638,12 +630,7 @@ impl SessionChannel {
 
     fn write(&mut self, data: Vec<u8>) {
         match self {
-            Self::Shell {
-                id, sink, output, ..
-            } => {
-                let _ = output.send(data.clone());
-                sink(id, SsmOut::Data(data));
-            }
+            Self::Shell { id, sink, .. } => sink(id, SsmOut::Data(data)),
             Self::Port { output, .. } => output.extend(data),
         }
     }

@@ -431,7 +431,6 @@ function apply(p: Palette): void {
    ─────────────────────────────────────────────────────────────── */
 
 export function paletteId(): PaletteId { return _paletteId; }
-export function currentPalette(): Palette { return paletteById(_paletteId); }
 export function listPalettes(): readonly Palette[] { return PALETTES; }
 
 export async function setPalette(id: PaletteId): Promise<void> {

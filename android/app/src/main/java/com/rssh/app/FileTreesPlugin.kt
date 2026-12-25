@@ -237,7 +237,7 @@ class FileTreesPlugin(private val host: Activity) : Plugin(host) {
         if(a.op == "stat" && doc == null) return JSObject().put("absent",true)
         requireNotNull(doc) { "Document no longer exists" }
         regular(doc,a.write)
-        if(a.op == "stat") return JSObject().put("identity","${p.grant.uri.authority}:${doc.id}").put("size",doc.size ?: throw IllegalStateException("Provider does not report source size")).put("modified",doc.modified)
+        if(a.op == "stat") return JSObject().put("size",doc.size ?: throw IllegalStateException("Provider does not report source size"))
         if(a.op == "open") return JSObject().put("uri",doc.uri.toString())
         if(a.op == "remove") { check(Docs.deleteDocument(resolver,doc.uri)); return JSObject() }
         if(a.op != "rename") throw IllegalArgumentException("Unknown document operation")

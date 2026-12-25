@@ -102,11 +102,6 @@ pub fn delete(db: &Db, id: &str) -> AppResult<()> {
     Ok(())
 }
 
-pub fn clear_all_tx(conn: &rusqlite::Connection) -> AppResult<()> {
-    conn.execute("DELETE FROM serial_profiles", [])?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

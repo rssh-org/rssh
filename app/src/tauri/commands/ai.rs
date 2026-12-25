@@ -366,24 +366,6 @@ pub async fn ai_cancel_stream(
 }
 
 #[tauri::command]
-pub async fn ai_audit_save(
-    window: tauri::Window,
-    state: State<'_, Arc<AppState>>,
-    tab_id: String,
-    file_path: String,
-    instance_id: Option<String>,
-) -> AppResult<()> {
-    rssh_core::ai::commands::ai_audit_save(
-        rssh_core::state::SessionOwner::Window(window.label().to_owned()),
-        state.inner().as_ref(),
-        tab_id,
-        file_path,
-        instance_id,
-    )
-    .await
-}
-
-#[tauri::command]
 pub async fn ai_audit_log_text(
     window: tauri::Window,
     state: State<'_, Arc<AppState>>,
@@ -411,18 +393,6 @@ pub async fn ai_audit_get(
         state.inner().as_ref(),
         tab_id,
         instance_id,
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn ai_list_sessions(
-    window: tauri::Window,
-    state: State<'_, Arc<AppState>>,
-) -> AppResult<Vec<AiSessionInfo>> {
-    rssh_core::ai::commands::ai_list_sessions(
-        rssh_core::state::SessionOwner::Window(window.label().to_owned()),
-        state.inner().as_ref(),
     )
     .await
 }

@@ -42,6 +42,7 @@ export interface OutputFeeder {
      * flood bytes; only a quiet gap proves the pipe is drained.
      */
     armQuiescentDrop(windowMs: number): void;
+    cancelQuiescentDrop(): void;
     dispose(): void;
 }
 
@@ -62,6 +63,18 @@ export function createOutputFeeder(opts: OutputFeederOptions): OutputFeeder {
     let quiesceMs = 0;
     let quiesceTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
+
+    function cancelQuiescentDrop() {
+        if (quiesceTimer !== null) clearTimer(quiesceTimer);
+        quiesceTimer = null;
+    }
+
+    function armQuiescentDrop(windowMs: number) {
+        if (disposed) return;
+        cancelQuiescentDrop();
+        quiesceMs = windowMs;
+        quiesceTimer = setTimer(() => { quiesceTimer = null; }, windowMs);
+    }
 
     function settleWaiters() {
         if (!disposed && (inflight !== null || queue.length > 0)) return;
@@ -91,8 +104,7 @@ export function createOutputFeeder(opts: OutputFeederOptions): OutputFeeder {
             if (quiesceTimer !== null) {
                 // Stale flood still draining downstream: extend the silence
                 // window and drop it.
-                clearTimer(quiesceTimer);
-                quiesceTimer = setTimer(() => { quiesceTimer = null; }, quiesceMs);
+                armQuiescentDrop(quiesceMs);
                 return;
             }
             const chunk = { data, size: chunkSize(data) };
@@ -124,22 +136,15 @@ export function createOutputFeeder(opts: OutputFeederOptions): OutputFeeder {
             queuedBytes = 0;
             settleWaiters();
         },
-        armQuiescentDrop(windowMs) {
-            if (disposed) return;
-            quiesceMs = windowMs;
-            if (quiesceTimer !== null) clearTimer(quiesceTimer);
-            quiesceTimer = setTimer(() => { quiesceTimer = null; }, windowMs);
-        },
+        armQuiescentDrop,
+        cancelQuiescentDrop,
         dispose() {
             disposed = true;
             queue.length = 0;
             queuedBytes = 0;
             inflight = null;
             settleWaiters();
-            if (quiesceTimer !== null) {
-                clearTimer(quiesceTimer);
-                quiesceTimer = null;
-            }
+            cancelQuiescentDrop();
         },
     };
 }

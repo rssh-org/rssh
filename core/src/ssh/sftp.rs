@@ -6,6 +6,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::{AppError, AppResult};
+use crate::files::atomic::AtomicDownload;
 use crate::models::Credential;
 use crate::ssh::client;
 
@@ -56,37 +57,6 @@ pub struct WalkEntry {
 /// pathological server-side trees.
 const WALK_DEPTH_CAP: u32 = 32;
 
-/// Owns an AI download's deterministic `.part` path. Dropping the future at
-/// any await point drops this guard after the open file, so cancellation cannot
-/// leave a partial artifact behind.
-struct PartialDownloadGuard {
-    path: PathBuf,
-    committed: bool,
-}
-
-impl PartialDownloadGuard {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            committed: false,
-        }
-    }
-
-    fn commit(mut self, local_path: &Path) -> std::io::Result<()> {
-        std::fs::rename(&self.path, local_path)?;
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for PartialDownloadGuard {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
 /// Join a remote path segment. Special-cases dir == "/" so the result never
 /// contains "//foo"; matches the convention used by the existing callers.
 fn join_remote(dir: &str, name: &str) -> String {
@@ -100,6 +70,9 @@ fn join_remote(dir: &str, name: &str) -> String {
 pub struct SftpHandle {
     sftp: russh_sftp::client::SftpSession,
     source: SftpSource,
+    // set_timeout affects the entire subsystem. Browsing can share a channel,
+    // but each queue transfer needs its own (as opened by the transfer store).
+    usage: tokio::sync::RwLock<()>,
 }
 
 enum SftpSource {
@@ -108,6 +81,26 @@ enum SftpSource {
 }
 
 impl SftpHandle {
+    fn new(sftp: russh_sftp::client::SftpSession, source: SftpSource) -> Self {
+        Self {
+            sftp,
+            source,
+            usage: Default::default(),
+        }
+    }
+
+    pub(crate) fn reserve_operation(&self) -> AppResult<tokio::sync::RwLockReadGuard<'_, ()>> {
+        self.usage
+            .try_read()
+            .map_err(|_| AppError::sftp("transfer_busy", json!({})))
+    }
+
+    pub(crate) fn reserve_transfer(&self) -> AppResult<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        self.usage
+            .try_write()
+            .map_err(|_| AppError::sftp("transfer_busy", json!({})))
+    }
+
     pub fn parent_ssh_id(&self) -> Option<&str> {
         match &self.source {
             SftpSource::SharedSsh(id) => Some(id),
@@ -148,10 +141,7 @@ impl SftpHandle {
             .await
             .map_err(|e| AppError::sftp("sftp_init_failed", json!({ "err": e.to_string() })))?;
 
-        Ok(Self {
-            sftp,
-            source: SftpSource::SharedSsh(parent_ssh_id),
-        })
+        Ok(Self::new(sftp, SftpSource::SharedSsh(parent_ssh_id)))
     }
 
     pub async fn connect(
@@ -191,10 +181,7 @@ impl SftpHandle {
             .await
             .map_err(|e| AppError::sftp("sftp_init_failed", json!({ "err": e.to_string() })))?;
 
-        Ok(Self {
-            sftp,
-            source: SftpSource::Direct(host, port),
-        })
+        Ok(Self::new(sftp, SftpSource::Direct(host, port)))
     }
 
     pub async fn home_dir(&self) -> AppResult<String> {
@@ -301,33 +288,6 @@ impl SftpHandle {
             }
         }
         Ok(result)
-    }
-
-    pub async fn download(&self, remote_path: &str) -> AppResult<Vec<u8>> {
-        self.sftp.read(remote_path).await.map_err(|e| {
-            AppError::sftp(
-                "sftp_io_failed",
-                json!({ "op": "read", "err": e.to_string() }),
-            )
-        })
-    }
-
-    pub async fn upload(&self, remote_path: &str, data: &[u8]) -> AppResult<()> {
-        self.sftp.write(remote_path, data).await.map_err(|e| {
-            AppError::sftp(
-                "sftp_io_failed",
-                json!({ "op": "write", "err": e.to_string() }),
-            )
-        })
-    }
-
-    pub async fn mkdir(&self, path: &str) -> AppResult<()> {
-        self.sftp.create_dir(path).await.map_err(|e| {
-            AppError::sftp(
-                "sftp_io_failed",
-                json!({ "op": "create_dir", "err": e.to_string() }),
-            )
-        })
     }
 
     pub async fn remove_file(&self, path: &str) -> AppResult<()> {
@@ -439,99 +399,70 @@ impl SftpHandle {
         })
     }
 
-    /// Stream-download a remote file to a local path with a hard size cap.
-    /// 优先用 metadata.size 早期 bail；metadata.size=None 或服务器撒谎时，
-    /// 流式 cap 也会在超限的瞬间中止下载。
-    ///
-    /// 原子性：下载先写入 `<local_path>.part`，全部成功后 rename 到 local_path。
-    /// 任何失败路径（size cap、IO error、metadata 错误）都会清理 .part，
-    /// **不会污染 local_path**。无前端进度事件——AI 排障流程用。
+    /// AI downloads share the atomic local destination with PTY and connector
+    /// downloads. Check the stream as well as metadata: size may be missing or stale.
     pub async fn download_to_path(
         &self,
         remote_path: &str,
         local_path: &Path,
         max_bytes: u64,
     ) -> AppResult<u64> {
-        // 预检：metadata 已知大小且超限就早 bail，省一次 open。size=None
-        // 时不能假装它是 0（之前的 unwrap_or(0) 会让任何"未声明大小"的文件
-        // 直接绕过 max_bytes）—— 交给下面的 streaming cap 兜底。
-        let meta = self.sftp.metadata(remote_path).await.map_err(|e| {
+        let _transfer = self.reserve_transfer()?;
+        let too_large = |size: u64| {
             AppError::sftp(
-                "sftp_io_failed",
-                json!({ "op": "metadata", "err": e.to_string() }),
+                "sftp_file_too_large",
+                json!({ "path": remote_path, "size": size, "limit": max_bytes }),
             )
-        })?;
-        if let Some(size) = meta.size {
-            if size > max_bytes {
-                return Err(AppError::sftp(
-                    "sftp_file_too_large",
-                    json!({ "path": remote_path, "size": size, "limit": max_bytes }),
-                ));
-            }
+        };
+        let meta = self
+            .sftp
+            .metadata(remote_path)
+            .await
+            .map_err(|e| sftp_transfer_error("metadata", remote_path, e))?;
+        if let Some(size) = meta.size.filter(|size| *size > max_bytes) {
+            return Err(too_large(size));
         }
 
-        // tmp_path = "<local_path>.part"。用 with_file_name 保留目录前缀。
-        let file_name = local_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| {
-                AppError::sftp(
-                    "sftp_io_failed",
-                    json!({ "op": "create", "err": "invalid local path" }),
-                )
-            })?;
-        let tmp_path = local_path.with_file_name(format!("{file_name}.part"));
-        let partial = PartialDownloadGuard::new(tmp_path.clone());
-        let mut remote_file = self.sftp.open(remote_path).await.map_err(|e| {
-            AppError::sftp(
-                "sftp_io_failed",
-                json!({ "op": "open", "err": e.to_string() }),
-            )
-        })?;
-        // `tokio::fs::File::create` runs on the blocking pool; dropping its
-        // future cannot cancel an already-started create, so it could recreate
-        // `.part` after the guard had removed it. The syscall is tiny: perform
-        // it in this poll, then hand the open descriptor to Tokio for writes.
-        let local_file = std::fs::File::create(&tmp_path)?;
-        let mut local_file = tokio::fs::File::from_std(local_file);
-
-        let mut transferred: u64 = 0;
-        let mut buf = vec![0u8; 32768];
-        loop {
-            let n = remote_file.read(&mut buf).await.map_err(|e| {
-                AppError::sftp(
-                    "sftp_io_failed",
-                    json!({ "op": "read", "err": e.to_string() }),
-                )
-            })?;
-            if n == 0 {
-                break;
+        let mut remote = self
+            .sftp
+            .open(remote_path)
+            .await
+            .map_err(|e| sftp_transfer_error("open", remote_path, e))?;
+        let mut target = AtomicDownload::create(local_path)?;
+        let result = async {
+            let _reading = super::transfer::Streaming::begin(self);
+            let mut transferred = 0;
+            let mut buf = vec![0u8; 32_768];
+            loop {
+                let n = remote
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| sftp_transfer_error("read", remote_path, e))?;
+                if n == 0 {
+                    return Ok(transferred);
+                }
+                transferred += n as u64;
+                if transferred > max_bytes {
+                    return Err(too_large(transferred));
+                }
+                target.stream().write_all(&buf[..n]).await?;
             }
-            // 运行时 cap：metadata 缺失 / 撒谎 / 下载途中文件增长都靠这里兜底。
-            // 这是 max_bytes 的唯一权威检查点，预检只是优化。
-            let next = transferred + n as u64;
-            if next > max_bytes {
-                // 主动关闭 server-side handle，免得让远端 fd 等到 session drop 才回收。
-                let _ = remote_file.shutdown().await;
-                return Err(AppError::sftp(
-                    "sftp_file_too_large",
-                    json!({ "path": remote_path, "size": next, "limit": max_bytes }),
-                ));
-            }
-            local_file.write_all(&buf[..n]).await?;
-            transferred = next;
         }
-
-        remote_file.shutdown().await.map_err(|e| {
-            AppError::sftp(
-                "sftp_io_failed",
-                json!({ "op": "close", "err": e.to_string() }),
-            )
-        })?;
-        local_file.shutdown().await?;
-        drop(local_file);
-        partial.commit(local_path)?;
-        Ok(transferred)
+        .await;
+        let close = remote
+            .shutdown()
+            .await
+            .map_err(|e| sftp_transfer_error("close", remote_path, e));
+        match result.and_then(|bytes| close.map(|()| bytes)) {
+            Ok(bytes) => {
+                target.commit().await?;
+                Ok(bytes)
+            }
+            Err(error) => {
+                target.abort().await;
+                Err(error)
+            }
+        }
     }
 
     /// Remote `mkdir -p`: ensure every ancestor directory of `path` exists.
@@ -580,43 +511,17 @@ impl SftpHandle {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn dropping_partial_download_removes_the_temporary_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let tmp_path = dir.path().join("artifact.part");
-        std::fs::write(&tmp_path, b"partial").unwrap();
-
-        {
-            let _partial = PartialDownloadGuard::new(tmp_path.clone());
-        }
-
-        assert!(!tmp_path.exists());
-    }
-
-    #[test]
-    fn committing_partial_download_replaces_the_existing_target() {
-        let dir = tempfile::tempdir().unwrap();
-        let local_path = dir.path().join("artifact");
-        let tmp_path = dir.path().join("artifact.part");
-        std::fs::write(&local_path, b"old").unwrap();
-        std::fs::write(&tmp_path, b"new").unwrap();
-
-        PartialDownloadGuard::new(tmp_path.clone())
-            .commit(&local_path)
-            .unwrap();
-
-        assert_eq!(std::fs::read(&local_path).unwrap(), b"new");
-        assert!(!tmp_path.exists());
-    }
-}
-
 // The queue uses the same storage contract as local files/document trees. Raw
 // SFTP status is retained here until collision classification is complete.
 #[async_trait::async_trait]
 impl crate::files::transfer::TransferEndpoint for SftpHandle {
+    fn set_streaming(&self, active: bool) {
+        // russh-sftp captures the timeout when enqueuing a request. Queued
+        // WRITEs retain the maximum while shutdown sends CLOSE with 10 seconds.
+        self.sftp
+            .set_timeout(if active { u64::from(u32::MAX) } else { 10 });
+    }
+
     async fn resolve_source(&self, path: &str) -> AppResult<String> {
         self.resolve_download_source(path).await
     }
@@ -651,7 +556,7 @@ impl crate::files::transfer::TransferEndpoint for SftpHandle {
         ))
     }
 
-    async fn stat(&self, path: &str) -> AppResult<Option<crate::files::transfer::FileIdentity>> {
+    async fn stat(&self, path: &str) -> AppResult<Option<u64>> {
         use russh_sftp::{client::error::Error, protocol::StatusCode};
         let meta = match self.sftp.symlink_metadata(path).await {
             Ok(meta) => meta,
@@ -666,15 +571,9 @@ impl crate::files::transfer::TransferEndpoint for SftpHandle {
                 json!({"path": path}),
             ));
         }
-        Ok(Some(crate::files::transfer::FileIdentity {
-            size: meta.size.ok_or_else(|| {
-                AppError::sftp("sftp_transfer_invalid_file", json!({"path": path}))
-            })?,
-            modified: meta.mtime.map(|time| u64::from(time) * 1_000_000_000),
-            // SFTP v3 supplies no inode or file ID. Canonical namespace, source
-            // SHA-256 and strict prefix read-back jointly validate this endpoint.
-            stable_id: None,
-        }))
+        meta.size
+            .map(Some)
+            .ok_or_else(|| AppError::sftp("sftp_transfer_invalid_file", json!({"path": path})))
     }
 
     async fn open(
@@ -686,10 +585,8 @@ impl crate::files::transfer::TransferEndpoint for SftpHandle {
         use russh_sftp::protocol::OpenFlags;
         let flags = match mode {
             TransferMode::Read => OpenFlags::READ,
-            TransferMode::ReadWrite => OpenFlags::READ | OpenFlags::WRITE,
-            TransferMode::CreateNew => {
-                OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE
-            }
+            TransferMode::ReadWrite => OpenFlags::WRITE,
+            TransferMode::CreateNew => OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
         };
         let file = self
             .sftp
@@ -711,7 +608,21 @@ impl crate::files::transfer::TransferEndpoint for SftpHandle {
             // rename is an atomic replacement, so no backup dance is needed.
             match self.sftp.posix_rename(from, to).await {
                 Ok(true) => return Ok(()),
-                Ok(false) => {}
+                Ok(false) => {
+                    // Plain SFTP v3 RENAME requires a free target name. Pick
+                    // the two-step replacement only for an existing file.
+                    if crate::files::transfer::TransferEndpoint::stat(self, to)
+                        .await
+                        .map_err(RenameError::Other)?
+                        .is_some()
+                    {
+                        return Err(RenameError::Conflict(sftp_transfer_error(
+                            "rename",
+                            to,
+                            std::io::ErrorKind::AlreadyExists,
+                        )));
+                    }
+                }
                 Err(error) => {
                     return Err(RenameError::Other(sftp_transfer_error("rename", to, error)))
                 }
@@ -733,7 +644,7 @@ impl crate::files::transfer::TransferEndpoint for SftpHandle {
     }
 }
 
-fn sftp_transfer_error(op: &str, path: &str, error: russh_sftp::client::error::Error) -> AppError {
+fn sftp_transfer_error(op: &str, path: &str, error: impl std::fmt::Display) -> AppError {
     AppError::sftp(
         "sftp_io_failed",
         json!({"op": op, "path": path, "err": error.to_string()}),
@@ -742,8 +653,7 @@ fn sftp_transfer_error(op: &str, path: &str, error: russh_sftp::client::error::E
 
 impl SftpHandle {
     /// A source symlink may be followed without granting authority to replace
-    /// a receiver symlink. The engine records this resolved source location,
-    /// so retargeting the link between attempts invalidates the checkpoint.
+    /// a receiver symlink.
     pub async fn resolve_download_source(&self, path: &str) -> AppResult<String> {
         self.sftp
             .canonicalize(path)
@@ -763,6 +673,13 @@ impl SftpHandle {
 
 #[async_trait::async_trait]
 impl crate::files::transfer::TransferStream for russh_sftp::client::fs::File {
+    fn write_window_bytes(&self) -> u64 {
+        // SftpSession::new uses this config. Once the queue is full, each
+        // further WRITE waits for the oldest request to succeed.
+        let config = russh_sftp::client::Config::default();
+        config.max_concurrent_writes as u64 * u64::from(config.max_write_packet_len)
+    }
+
     async fn close(mut self: Box<Self>) -> AppResult<()> {
         self.shutdown().await?;
         drop(self);
@@ -775,7 +692,323 @@ mod transfer_protocol_tests {
     use super::*;
     use crate::files::transfer::{NativeEndpoint, RenameError, TransferEndpoint};
     use crate::ssh::transfer::{transfer, TransferState};
-    use std::sync::{atomic::AtomicBool, Arc};
+    use russh_sftp::protocol::{
+        Attrs, Data, FileAttributes, Handle, OpenFlags, SftpHandle as FileHandle, Status,
+        StatusCode,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    struct SlowServer(CancellationToken);
+
+    impl russh_sftp::server::Handler for SlowServer {
+        type Error = StatusCode;
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+
+        async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+            if path == "/part" {
+                return Err(StatusCode::NoSuchFile);
+            }
+            let mut attrs = FileAttributes {
+                size: Some(1),
+                ..Default::default()
+            };
+            attrs.set_regular(true);
+            Ok(Attrs { id, attrs })
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            name: String,
+            _: OpenFlags,
+            _: FileAttributes,
+        ) -> Result<Handle, StatusCode> {
+            Ok(Handle {
+                id,
+                handle: name.into(),
+            })
+        }
+        async fn read(
+            &mut self,
+            id: u32,
+            handle: FileHandle,
+            offset: u64,
+            _: u32,
+        ) -> Result<Data, StatusCode> {
+            if handle.as_bytes() == b"/cancel" {
+                self.0.cancel();
+            }
+            if handle.as_bytes() == b"/denied" {
+                return Err(StatusCode::PermissionDenied);
+            }
+            if offset != 0 {
+                return Err(StatusCode::Eof);
+            }
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            Ok(Data { id, data: vec![42] })
+        }
+        async fn write(
+            &mut self,
+            _: u32,
+            _: FileHandle,
+            _: u64,
+            data: Vec<u8>,
+        ) -> Result<Status, StatusCode> {
+            assert_eq!(data, [42]);
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            Err(StatusCode::Ok)
+        }
+        async fn close(&mut self, _: u32, handle: FileHandle) -> Result<Status, StatusCode> {
+            if handle.as_bytes() == b"/slow-close" {
+                tokio::time::sleep(Duration::from_secs(12)).await;
+            }
+            Err(StatusCode::Ok)
+        }
+        async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+            if path != "/slow" {
+                return self.lstat(id, path).await;
+            }
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            Err(StatusCode::NoSuchFile)
+        }
+        async fn rename(&mut self, _: u32, _: String, _: String) -> Result<Status, StatusCode> {
+            Err(StatusCode::Ok)
+        }
+    }
+
+    async fn slow_server(cancel: CancellationToken) -> SftpHandle {
+        let (client, server) = tokio::io::duplex(4096);
+        russh_sftp::server::run(server, SlowServer(cancel)).await;
+        SftpHandle::new(
+            russh_sftp::client::SftpSession::new(client).await.unwrap(),
+            SftpSource::Direct("files.example".into(), 2222),
+        )
+    }
+
+    // Reject one WRITE but let subsequent, already queued offsets reach disk.
+    struct FailedWriteServer {
+        part: std::fs::File,
+        writes: usize,
+    }
+
+    impl russh_sftp::server::Handler for FailedWriteServer {
+        type Error = StatusCode;
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+
+        async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+            if path == "/target" {
+                return Err(StatusCode::NoSuchFile);
+            }
+            let mut attrs = FileAttributes {
+                size: Some(self.part.metadata().unwrap().len()),
+                ..Default::default()
+            };
+            attrs.set_regular(true);
+            Ok(Attrs { id, attrs })
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            name: String,
+            _: OpenFlags,
+            _: FileAttributes,
+        ) -> Result<Handle, StatusCode> {
+            Ok(Handle {
+                id,
+                handle: name.into(),
+            })
+        }
+
+        async fn write(
+            &mut self,
+            _: u32,
+            _: FileHandle,
+            offset: u64,
+            data: Vec<u8>,
+        ) -> Result<Status, StatusCode> {
+            use std::io::{Seek, SeekFrom, Write};
+            self.writes += 1;
+            if self.writes == 2 {
+                return Err(StatusCode::Failure);
+            }
+            self.part.seek(SeekFrom::Start(offset)).unwrap();
+            self.part.write_all(&data).unwrap();
+            Err(StatusCode::Ok)
+        }
+
+        async fn close(&mut self, _: u32, _: FileHandle) -> Result<Status, StatusCode> {
+            Err(StatusCode::Ok)
+        }
+
+        async fn rename(&mut self, _: u32, _: String, _: String) -> Result<Status, StatusCode> {
+            Err(StatusCode::Ok)
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_retry_repairs_a_missing_write_even_when_the_part_is_full_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let part = dir.path().join("part");
+        let data = vec![42; 256 * 1024];
+        std::fs::write(&source, &data).unwrap();
+        let (client, server) = tokio::io::duplex(4096);
+        let handler = FailedWriteServer {
+            part: std::fs::File::create(&part).unwrap(),
+            writes: 0,
+        };
+        russh_sftp::server::run(server, handler).await;
+        let remote = SftpHandle::new(
+            russh_sftp::client::SftpSession::new(client).await.unwrap(),
+            SftpSource::Direct("files.example".into(), 2222),
+        );
+        let (host, _events) = crate::ssh::test_support::headless_host();
+        let mut state = TransferState::default();
+        for attempt in 0..2 {
+            let result = transfer(
+                &NativeEndpoint,
+                source.to_str().unwrap(),
+                &remote,
+                "/target",
+                &mut state,
+                &host,
+                "failed-write",
+                CancellationToken::new(),
+            )
+            .await;
+            if attempt == 0 {
+                assert!(result.is_err());
+                // Wait for the server to process all the pipelined WRITEs.
+                let size = TransferEndpoint::stat(&remote, state.part_path().unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(size, Some(data.len() as u64));
+                assert!(std::fs::read(&part).unwrap().contains(&0));
+            } else {
+                assert_eq!(result.unwrap(), data.len() as u64);
+                assert!(std::fs::read(&part).unwrap() == data);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_read_and_last_write_complete_but_close_and_stat_still_time_out() {
+        let remote = slow_server(CancellationToken::new()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        let local = path.to_str().unwrap();
+        let (host, _events) = crate::ssh::test_support::headless_host();
+        for (source, from, receiver, to) in [
+            (
+                &remote as &dyn TransferEndpoint,
+                "/source",
+                &NativeEndpoint as &dyn TransferEndpoint,
+                local,
+            ),
+            (&NativeEndpoint, local, &remote, "/part"),
+        ] {
+            let copied = transfer(
+                source,
+                from,
+                receiver,
+                to,
+                &mut TransferState::default(),
+                &host,
+                "slow-data",
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(copied, 1);
+            assert_eq!(std::fs::read(&path).unwrap(), [42]);
+        }
+
+        std::fs::write(&path, b"old").unwrap();
+        let error = transfer(
+            &remote,
+            "/slow-close",
+            &NativeEndpoint,
+            local,
+            &mut TransferState::default(),
+            &host,
+            "slow-close",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("Timeout"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_stat_timeout(&remote).await;
+    }
+
+    async fn assert_stat_timeout(remote: &SftpHandle) {
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            remote.sftp.metadata("/slow").await,
+            Err(russh_sftp::client::error::Error::Timeout)
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_read_restores_the_operation_timeout() {
+        let token = CancellationToken::new();
+        let remote = slow_server(token.clone()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        let (host, _events) = crate::ssh::test_support::headless_host();
+        let error = transfer(
+            &remote,
+            "/cancel",
+            &NativeEndpoint,
+            path.to_str().unwrap(),
+            &mut TransferState::default(),
+            &host,
+            "cancel",
+            token,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), CANCELLED_CODE);
+        assert!(!path.exists());
+        assert_stat_timeout(&remote).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ai_download_restores_timeout_on_success_and_read_error() {
+        let remote = slow_server(CancellationToken::new()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        assert_eq!(
+            remote.download_to_path("/source", &path, 5).await.unwrap(),
+            1
+        );
+        assert_stat_timeout(&remote).await;
+        assert!(remote.download_to_path("/denied", &path, 5).await.is_err());
+        assert_stat_timeout(&remote).await;
+        assert_eq!(std::fs::read(&path).unwrap(), [42]);
+    }
+
+    #[tokio::test]
+    async fn only_transfers_need_exclusive_use_of_their_own_subsystem() {
+        let transfer = slow_server(CancellationToken::new()).await;
+        let browser = slow_server(CancellationToken::new()).await;
+        let active = transfer.reserve_transfer().unwrap();
+        assert!(transfer.reserve_operation().is_err());
+        assert!(transfer.reserve_transfer().is_err());
+        let _listing = browser.reserve_operation().unwrap();
+        assert!(browser.reserve_operation().is_ok());
+        assert!(browser.reserve_transfer().is_err());
+        drop(active);
+        assert!(transfer.reserve_operation().is_ok());
+    }
 
     struct Denied(russh_sftp::protocol::StatusCode);
     impl russh_sftp::server::Handler for Denied {
@@ -796,8 +1029,11 @@ mod transfer_protocol_tests {
         async fn lstat(
             &mut self,
             id: u32,
-            _: String,
+            path: String,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            if path == "/absent" {
+                return Err(StatusCode::NoSuchFile);
+            }
             let mut attrs = russh_sftp::protocol::FileAttributes {
                 size: Some(3),
                 ..Default::default()
@@ -810,10 +1046,10 @@ mod transfer_protocol_tests {
     async fn denied(code: russh_sftp::protocol::StatusCode) -> SftpHandle {
         let (client, server) = tokio::io::duplex(4096);
         russh_sftp::server::run(server, Denied(code)).await;
-        SftpHandle {
-            sftp: russh_sftp::client::SftpSession::new(client).await.unwrap(),
-            source: SftpSource::Direct("files.example".into(), 2222),
-        }
+        SftpHandle::new(
+            russh_sftp::client::SftpSession::new(client).await.unwrap(),
+            SftpSource::Direct("files.example".into(), 2222),
+        )
     }
 
     #[tokio::test]
@@ -840,6 +1076,15 @@ mod transfer_protocol_tests {
     }
 
     #[tokio::test]
+    async fn plain_v3_existing_target_needs_the_non_replacing_rename_path() {
+        let handle = denied(StatusCode::Failure).await;
+        assert!(matches!(
+            TransferEndpoint::rename(&handle, "/owned.part", "/existing", true).await,
+            Err(RenameError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn remote_generic_and_permission_failures_are_never_classified_as_collision() {
         for code in [
             russh_sftp::protocol::StatusCode::Failure,
@@ -847,7 +1092,7 @@ mod transfer_protocol_tests {
         ] {
             let handle = denied(code).await;
             assert!(matches!(
-                TransferEndpoint::rename(&handle, "/owned.part", "/original", true).await,
+                TransferEndpoint::rename(&handle, "/owned.part", "/absent", true).await,
                 Err(RenameError::Other(_))
             ));
         }
@@ -873,8 +1118,7 @@ mod transfer_protocol_tests {
             &mut state,
             &host,
             "denied-transfer",
-            Arc::new(AtomicBool::new(false)),
-            &tokio::sync::Mutex::new(()),
+            CancellationToken::new(),
         )
         .await
         .is_err());

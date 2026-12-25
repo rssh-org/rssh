@@ -295,6 +295,26 @@ pub struct Credential {
     pub save_to_remote: bool,
 }
 
+impl Credential {
+    /// Older editors could leave a PEM in the password field after a type
+    /// change. Check saved credentials too, before password or PAM can use it.
+    pub(crate) fn validate_secret(&self) -> AppResult<()> {
+        if self.credential_type == CredentialType::Password
+            && self.secret.as_deref().is_some_and(|value| {
+                value.contains("-----BEGIN ")
+                    && value.contains("PRIVATE KEY-----")
+                    && value.contains("-----END ")
+            })
+        {
+            return Err(AppError::config(
+                "ssh_password_is_private_key",
+                serde_json::json!({}),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ForwardType {

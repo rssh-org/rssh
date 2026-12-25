@@ -122,10 +122,7 @@ export async function run(signal?: AbortSignal): Promise<void> {
         app.addTab({ id: `local:${crypto.randomUUID()}`, type: "local", label: "Local" });
       } else if (entry.type === "ssh") {
         const profile = ssh.find((profile) => profile.id === entry.profileId);
-        if (profile) app.addTab({
-          id: `ssh:${crypto.randomUUID()}`, type: "ssh", label: profile.name,
-          meta: { profileId: profile.id, host: profile.host, port: String(profile.port) },
-        });
+        if (profile) app.connectSshProfile(profile);
       } else if (entry.type === "telnet") {
         const profile = telnet.find((profile) => profile.id === entry.profileId);
         if (profile) app.connectTelnetProfile(profile);

@@ -47,6 +47,28 @@ afterEach(async () => {
   setLocale("en");
 });
 
+it("shows downloaded bytes and waits for replacement before marking the file done", async () => {
+  const completion = deferred();
+  releasePending.push(() => completion.resolve());
+  mocks.invoke.mockImplementation(async (name: string) => {
+    if (name === "sftp_connect_session") return "sftp";
+    if (name === "sftp_download_to") return completion.promise;
+  });
+  await transfers.startDownload({ sessionId: "ssh", remotePath: "/remote/file", localPath: "/local/file" });
+  await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("sftp_download_to", expect.any(Object)));
+  const total = 5 * 1024 * 1024;
+  progress({ payload: { transferred: total / 2, total, phase: "transferring" } });
+  flushSync();
+  expect(document.body.textContent).toContain(t("downloads.phase.transferring"));
+  expect(document.body.textContent).toContain("2.5 M / 5.0 M");
+  progress({ payload: { transferred: total, total, phase: "committing" } });
+  flushSync();
+  expect(document.body.textContent).toContain(t("downloads.phase.committing"));
+  expect(document.body.textContent).toContain("5.0 M / 5.0 M");
+  completion.resolve();
+  await vi.waitFor(() => expect(document.body.textContent).toContain(t("downloads.status.done")));
+});
+
 const recoveries = [
   { code: "sftp_transfer_backup_preserved", params: { backup: "/local/owned.bak", part: "/local/owned.part" }, path: "/local/owned.bak", chinese: "旧内容保留在", endpointFailure: false },
   { code: "sftp_transfer_backup_location_unknown", params: { backup: "/local/uncertain.bak", part: "/local/owned.part", destination: "/local/file" }, path: "/local/uncertain.bak", chinese: "无法确认替换或清理结果", endpointFailure: false },

@@ -5903,6 +5903,7 @@ dependencies = [
  "tokio",
  "tokio-socks",
  "tokio-tungstenite",
+ "tokio-util",
  "tree-sitter",
  "tree-sitter-bash",
  "url",

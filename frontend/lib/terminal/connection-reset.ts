@@ -16,6 +16,8 @@ export async function resetTerminalConnection(
   // The caller has detached the old peer. Its queued DECSET must finish before
   // the reset, otherwise it could put the replacement shell back in alt mode.
   if (!await output.flush() || signal.aborted) return false;
+  // Ctrl+C suppresses only the old peer's flood, never the new shell prompt.
+  output.cancelQuiescentDrop();
   return new Promise(resolve => {
     const abort = () => resolve(false);
     signal.addEventListener("abort", abort, { once: true });

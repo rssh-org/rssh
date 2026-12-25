@@ -30,6 +30,7 @@ tokio = { workspace = true, features = ["sync", "macros", "net", "io-util", "rt"
 async-trait = { workspace = true }
 
 # SFTP
+tokio-util = { version = "0.7", features = ["rt"] }
 russh-sftp = "4"
 
 # Plugin packages are user-supplied zips (manifest.json + index.html + assets).

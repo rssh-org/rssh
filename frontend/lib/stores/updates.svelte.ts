@@ -19,9 +19,6 @@ let _intervalTimer: ReturnType<typeof setInterval> | null = null;
 
 export function state(): UpdateState { return _state; }
 export function hasUpdate(): boolean { return _state.kind === "outdated"; }
-export function latestVersion(): string | null {
-  return _state.kind === "outdated" ? _state.latest : null;
-}
 
 function parseVersion(v: string): number[] {
   return v.replace(/^v/i, "").split(/[.\-+]/).map(s => parseInt(s, 10) || 0);

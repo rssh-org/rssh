@@ -8,6 +8,11 @@ use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite};
 
 #[async_trait::async_trait]
 pub trait TransferStream: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send {
+    /// Maximum tail a pipelined writer may have accepted without confirmation.
+    fn write_window_bytes(&self) -> u64 {
+        0
+    }
+
     /// Wait for outstanding work and close the actual descriptor before rename.
     async fn close(self: Box<Self>) -> AppResult<()>;
 }
@@ -20,14 +25,6 @@ impl TransferStream for tokio::fs::File {
         drop(self.into_std().await);
         result.map_err(Into::into)
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileIdentity {
-    pub size: u64,
-    /// Nanoseconds since the Unix epoch, when supplied by the storage backend.
-    pub modified: Option<u64>,
-    pub stable_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -62,8 +59,11 @@ pub trait TransferEndpoint: Send + Sync {
     }
     async fn canonicalize_target(&self, path: &str) -> AppResult<String>;
     async fn sibling(&self, path: &str, name: &str) -> AppResult<String>;
-    async fn stat(&self, path: &str) -> AppResult<Option<FileIdentity>>;
+    /// File length in bytes, or None if the path does not exist.
+    async fn stat(&self, path: &str) -> AppResult<Option<u64>>;
     async fn open(&self, path: &str, mode: TransferMode) -> AppResult<Box<dyn TransferStream>>;
+    /// Only the data copy runs in this mode. Open, close and rename use normal timeouts.
+    fn set_streaming(&self, _active: bool) {}
     async fn rename(&self, from: &str, to: &str, replace: bool) -> Result<(), RenameError>;
     async fn remove(&self, path: &str) -> AppResult<()>;
 }
@@ -107,7 +107,7 @@ impl TransferEndpoint for NativeEndpoint {
             .into_owned())
     }
 
-    async fn stat(&self, path: &str) -> AppResult<Option<FileIdentity>> {
+    async fn stat(&self, path: &str) -> AppResult<Option<u64>> {
         let meta = match tokio::fs::symlink_metadata(path).await {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -116,22 +116,7 @@ impl TransferEndpoint for NativeEndpoint {
         if !meta.is_file() || meta.file_type().is_symlink() {
             return Err(invalid_file(path));
         }
-        #[cfg(any(linux, macos, android, ios, ohos))]
-        let stable_id = {
-            use std::os::unix::fs::MetadataExt;
-            Some(format!("{}:{}", meta.dev(), meta.ino()))
-        };
-        #[cfg(windows)]
-        let stable_id = None;
-        Ok(Some(FileIdentity {
-            size: meta.len(),
-            modified: meta
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .and_then(|time| time.as_nanos().try_into().ok()),
-            stable_id,
-        }))
+        Ok(Some(meta.len()))
     }
 
     async fn open(&self, path: &str, mode: TransferMode) -> AppResult<Box<dyn TransferStream>> {
@@ -230,7 +215,7 @@ fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn exclusive_creation_and_rename_preserve_existing_files() {
@@ -259,21 +244,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reopened_stream_supports_prefix_readback_and_exact_resume_offset() {
+    async fn reopened_stream_resumes_at_the_actual_partial_file_length() {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("owned.part").to_string_lossy().into_owned();
+        assert_eq!(NativeEndpoint.stat(&part).await.unwrap(), None);
         std::fs::write(&part, b"prefix").unwrap();
+        let offset = NativeEndpoint.stat(&part).await.unwrap().unwrap();
+        assert_eq!(offset, 6);
         let mut stream = NativeEndpoint
             .open(&part, TransferMode::ReadWrite)
             .await
             .unwrap();
-        let mut prefix = [0; 6];
-        stream.read_exact(&mut prefix).await.unwrap();
-        assert_eq!(&prefix, b"prefix");
-        stream.seek(std::io::SeekFrom::Start(6)).await.unwrap();
+        stream.seek(std::io::SeekFrom::Start(offset)).await.unwrap();
         stream.write_all(b"tail").await.unwrap();
-        stream.shutdown().await.unwrap();
-        drop(stream);
+        stream.close().await.unwrap();
         assert_eq!(std::fs::read(&part).unwrap(), b"prefixtail");
     }
 }

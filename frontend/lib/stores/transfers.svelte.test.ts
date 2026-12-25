@@ -40,7 +40,7 @@ function emit(id: string, payload: Record<string, unknown>) { progress.get(`sftp
 for (const kind of ["download", "upload"] as const) {
   describe(`${kind} resume in the existing queue`, () => {
     const command = kind === "download" ? "sftp_download_to" : "sftp_upload_from";
-    it("keeps its ID and bytes through reconnect, then displays verified progress until commit succeeds", async () => {
+    it("resumes under the same ID at the partial file size and waits for replacement to finish", async () => {
       const attempts = [deferred(), deferred()];
       let attempt = 0;
       mocks.invoke.mockImplementation(async (name: string) => {
@@ -63,8 +63,10 @@ for (const kind of ["download", "upload"] as const) {
       expect(mocks.invoke).toHaveBeenCalledWith("sftp_connect_session", { sessionId: "ssh-reconnected", transferId: id });
       expect(mocks.invoke.mock.calls.filter(([name]) => name === command).map(([, params]) => params.transferId)).toEqual([id, id]);
 
-      emit(id, { transferred: 320, total: 1000, phase: "verifying", verified: 160, verificationTotal: 320 });
-      expect(store.list()[0]).toMatchObject({ transferred: 320, phase: "verifying", verified: 160, verificationTotal: 320 });
+      emit(id, { transferred: 320, total: 1000, phase: "transferring" });
+      expect(store.list()[0]).toMatchObject({ transferred: 320, phase: "transferring" });
+      emit(id, { transferred: 1000, total: 1000, phase: "transferring" });
+      expect(store.list()[0].status).toBe("running");
       emit(id, { transferred: 1000, total: 1000, phase: "committing" });
       expect(store.list()[0]).toMatchObject({ status: "running", phase: "committing", transferred: 1000 });
       attempts[1].resolve();

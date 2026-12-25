@@ -3369,13 +3369,17 @@ mod tests {
             id: u32,
             path: String,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
-            if path != DOWNLOAD_REMOTE_PATH && path != "/home/test/pending.log" {
-                return Err(russh_sftp::protocol::StatusCode::NoSuchFile);
-            }
+            let size = match path.as_str() {
+                DOWNLOAD_REMOTE_PATH | "/home/test/pending.log" => {
+                    Some(DOWNLOAD_BYTES.len() as u64)
+                }
+                "/home/test/unknown-size.log" => None,
+                _ => return Err(russh_sftp::protocol::StatusCode::NoSuchFile),
+            };
             Ok(russh_sftp::protocol::Attrs {
                 id,
                 attrs: russh_sftp::protocol::FileAttributes {
-                    size: Some(DOWNLOAD_BYTES.len() as u64),
+                    size,
                     ..Default::default()
                 },
             })
@@ -3388,11 +3392,14 @@ mod tests {
             flags: russh_sftp::protocol::OpenFlags,
             _: russh_sftp::protocol::FileAttributes,
         ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
-            assert!(path == DOWNLOAD_REMOTE_PATH || path == "/home/test/pending.log");
+            let handle = match path.as_str() {
+                "/home/test/unknown-size.log" => DOWNLOAD_REMOTE_PATH.to_owned(),
+                _ => path,
+            };
             assert_eq!(flags.bits(), russh_sftp::protocol::OpenFlags::READ.bits());
             Ok(russh_sftp::protocol::Handle {
                 id,
-                handle: path.into(),
+                handle: handle.into(),
             })
         }
 
@@ -3495,6 +3502,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ssh_download_checks_metadata_and_stream_limits_before_replacing_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let handle = download_ssh_handle(directory.path()).await;
+        let sftp = SftpHandle::from_handle(&handle, "test".into())
+            .await
+            .unwrap();
+        let local = directory.path().join("artifact.log");
+        std::fs::write(&local, b"original").unwrap();
+        let count = std::fs::read_dir(directory.path()).unwrap().count();
+        for path in [DOWNLOAD_REMOTE_PATH, "/home/test/unknown-size.log"] {
+            let error = sftp.download_to_path(path, &local, 1).await.unwrap_err();
+            assert_eq!(error.code(), "sftp_file_too_large");
+            assert_eq!(std::fs::read(&local).unwrap(), b"original");
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), count);
+        }
+    }
+
+    #[tokio::test]
     async fn mcp_download_reuses_approval_cancellation_sftp_and_audit() {
         let directory = tempfile::Builder::new()
             .prefix("secret-token")
@@ -3540,6 +3565,11 @@ mod tests {
         );
         assert!(!local_path.parent().unwrap().exists());
 
+        let download_dir = local_path.parent().unwrap();
+        std::fs::create_dir_all(download_dir).unwrap();
+        std::fs::write(&local_path, b"old artifact").unwrap();
+        let unrelated_part = local_path.with_extension("log.part");
+        std::fs::write(&unrelated_part, b"user data").unwrap();
         let accepted = request_download(&session, "download-accepted", "~/artifact.log");
         assert_eq!(
             next_event(&mut events, "download_proposed").await["id"],
@@ -3570,7 +3600,8 @@ mod tests {
         assert_eq!(result.local_path.as_deref(), local_path.to_str());
         assert_eq!(result.bytes, Some(DOWNLOAD_BYTES.len() as u64));
         assert_eq!(std::fs::read(&local_path).unwrap(), DOWNLOAD_BYTES);
-        assert!(!local_path.with_extension("log.part").exists());
+        assert_eq!(std::fs::read(&unrelated_part).unwrap(), b"user data");
+        assert_eq!(std::fs::read_dir(download_dir).unwrap().count(), 2);
         let completed = next_event(&mut events, "download_completed").await;
         assert_eq!(completed["id"], "download-accepted");
         assert_eq!(completed["local_path"], result.local_path.unwrap());
@@ -3584,6 +3615,7 @@ mod tests {
 
         let pending_path = local_path.with_file_name("pending.log");
         std::fs::write(&pending_path, b"existing artifact").unwrap();
+        let files_before_transfer = std::fs::read_dir(download_dir).unwrap().count();
         let transferring = request_download(&session, "download-transferring", "~/pending.log");
         next_event(&mut events, "download_proposed").await;
         session
@@ -3597,9 +3629,8 @@ mod tests {
                 ack: None,
             })
             .unwrap();
-        let partial_path = pending_path.with_extension("log.part");
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !partial_path.exists() {
+            while std::fs::read_dir(download_dir).unwrap().count() == files_before_transfer {
                 tokio::task::yield_now().await;
             }
         })
@@ -3610,7 +3641,13 @@ mod tests {
             next_event(&mut events, "command_rejected").await["id"],
             "download-transferring"
         );
-        assert!(!partial_path.exists());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while std::fs::read_dir(download_dir).unwrap().count() != files_before_transfer {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(std::fs::read(&pending_path).unwrap(), b"existing artifact");
 
         let shutdown = request_download(&session, "download-shutdown", "~/artifact.log");

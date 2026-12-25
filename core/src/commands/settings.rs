@@ -48,10 +48,6 @@ pub async fn load_snippets(state: &AppState) -> AppResult<Vec<Snippet>> {
     run_data_dir_task(state, snippet::load).await?
 }
 
-pub async fn save_snippets(state: &AppState, snippets: Vec<Snippet>) -> AppResult<()> {
-    run_data_dir_task(state, move |dir| snippet::save(dir, &snippets)).await?
-}
-
 pub async fn update_snippet(
     state: &AppState,
     index: Option<usize>,

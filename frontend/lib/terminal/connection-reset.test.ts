@@ -52,6 +52,22 @@ it.each(["barrier", "reset"])("settles a pending %s when the terminal is destroy
   feeder.dispose();
 });
 
+it("ends the previous peer's Ctrl+C suppression before the next prompt", async () => {
+  const terminal = new Terminal({ allowProposedApi: true });
+  const feeder = createOutputFeeder({ write: (data, cb) => terminal.write(data, cb), maxPendingBytes: 100 });
+  try {
+    feeder.armQuiescentDrop(10_000);
+    feeder.push("late flood");
+    await resetTerminalConnection(terminal, feeder, new AbortController().signal);
+    feeder.push("fresh shell$ ");
+    await feeder.flush();
+    expect(terminal.buffer.normal.getLine(0)!.translateToString(true)).toBe("fresh shell$ ");
+  } finally {
+    feeder.dispose();
+    terminal.dispose();
+  }
+});
+
 it("keeps a full-width last line when the fresh prompt wraps", async () => {
   const terminal = new Terminal({ allowProposedApi: true, cols: 5, rows: 3 });
   const feeder = createOutputFeeder({ write: (data, cb) => terminal.write(data, cb), maxPendingBytes: 100 });

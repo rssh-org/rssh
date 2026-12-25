@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 use crate::emitter::Host;
 use crate::error::{locked, AppError, AppResult};
@@ -106,19 +107,6 @@ impl TransferRegistry {
         Ok(lock)
     }
 
-    fn commit_lock(&self, direction: Direction) -> AppResult<Arc<tokio::sync::Mutex<()>>> {
-        // Canonical parent + basename does not resolve every filesystem alias
-        // (case, Unicode normalization, provider names). Serialize commits in
-        // the receiver namespace without guessing a platform's name rules.
-        // A remote filesystem can also be reached through different verified
-        // host keys or aliases. Serialize all remote commits conservatively;
-        // source streaming remains parallel and rebind identity stays strict.
-        self.destination(match direction {
-            Direction::Download => "commit:local".into(),
-            Direction::Upload => "commit:remote".into(),
-        })
-    }
-
     pub fn validate_rebind(
         &self,
         owner: &SessionOwner,
@@ -171,11 +159,11 @@ impl TransferRegistry {
         uuid::Uuid::parse_str(id)
             .map_err(|_| AppError::sftp("transfer_identity_changed", json!({})))?;
         self.validate_owner(owner, id)?;
-        // Keep the active-flag lock until the pending request is recorded. A
+        // Keep the active transfer lock until the pending request is recorded. A
         // new attempt cannot register/apply cancellation in the gap.
         let active = locked(&state.transfer_cancels)?;
         if let Some(flag) = active.get(id) {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            flag.cancel();
         } else {
             let mut pending = locked(&self.pending_cancels)?;
             if pending.get(id).is_some_and(|existing| existing != owner) {
@@ -190,7 +178,7 @@ impl TransferRegistry {
         &self,
         owner: &SessionOwner,
         id: &str,
-        flag: &std::sync::atomic::AtomicBool,
+        flag: &CancellationToken,
     ) -> AppResult<()> {
         let mut pending = locked(&self.pending_cancels)?;
         if let Some(requester) = pending.get(id) {
@@ -198,7 +186,7 @@ impl TransferRegistry {
                 return Err(AppError::sftp("transfer_identity_changed", json!({})));
             }
             pending.remove(id);
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            flag.cancel();
         }
         Ok(())
     }
@@ -320,6 +308,7 @@ pub async fn run(
     state
         .sftp_transfers
         .apply_pending_cancel(owner, transfer_id, &cancel)?;
+    let _transfer = sftp.reserve_transfer()?;
     if direction == Direction::Upload {
         sftp.prepare_upload(remote_path).await?;
     }
@@ -336,7 +325,6 @@ pub async fn run(
     let _destination = destination_lock
         .try_lock()
         .map_err(|_| AppError::sftp("transfer_target_busy", json!({})))?;
-    let commit_lock = state.sftp_transfers.commit_lock(direction)?;
     crate::ssh::transfer::transfer(
         source,
         &transfer_source,
@@ -346,7 +334,6 @@ pub async fn run(
         host,
         transfer_id,
         cancel,
-        &commit_lock,
     )
     .await
     .map(|_| ())
@@ -580,48 +567,21 @@ mod tests {
     }
 
     #[test]
-    fn commit_lock_is_shared_across_remote_keys_aliases_and_servers() {
+    fn different_targets_do_not_block_each_other() {
         let registry = TransferRegistry::default();
-        let local = registry.commit_lock(Direction::Download).unwrap();
-        let remote = registry.commit_lock(Direction::Upload).unwrap();
-        // One SSH server can offer several independently verified host keys.
-        // Neither its negotiated key nor its hostname identifies a filesystem.
-        let mut different_key = identity();
-        different_key.host_key = "SHA256:another-key-algorithm".into();
-        let mut alias = different_key.clone();
-        alias.username = "other-account".into();
-        alias.host = "other-alias".into();
-        let mut other_server = identity();
-        other_server.host = "other-server".into();
-        other_server.port = 2222;
-        other_server.host_key = "SHA256:other-server".into();
-        for endpoint in [different_key, alias, other_server] {
-            let id = uuid::Uuid::new_v4().to_string();
-            registry.register(&owner(), &id, &endpoint).unwrap();
-            // Broad commit exclusion must not weaken any transfer's identity.
-            assert!(registry.validate_rebind(&owner(), &id, &endpoint).is_ok());
+        let target = registry.destination("remote:host:/file".into()).unwrap();
+        let _busy = target.try_lock().unwrap();
+        for other in ["remote:host:/other", "remote:other:/file", "local:/file"] {
             assert!(registry
-                .validate_rebind(&owner(), &id, &identity())
-                .is_err());
-            assert!(Arc::ptr_eq(
-                &remote,
-                &registry.commit_lock(Direction::Upload).unwrap()
-            ));
-            assert!(Arc::ptr_eq(
-                &local,
-                &registry.commit_lock(Direction::Download).unwrap()
-            ));
+                .destination(other.into())
+                .unwrap()
+                .try_lock()
+                .is_ok());
         }
-        assert!(!Arc::ptr_eq(&local, &remote));
-        assert!(!Arc::ptr_eq(
-            &local,
-            &registry.destination("local:/target".into()).unwrap()
-        ));
     }
 
     #[test]
     fn early_cancellation_is_owner_scoped_consumed_once_and_forgotten_with_the_row() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         let (host, _events) = crate::ssh::test_support::headless_host();
         let state = host.state();
         let registry = &state.sftp_transfers;
@@ -631,14 +591,14 @@ mod tests {
         assert!(registry.cancel(state, &owner, &id).is_err());
         registry.register(&owner, &id, &identity()).unwrap();
         registry.cancel(state, &owner, &id).unwrap();
-        let flag = AtomicBool::new(false);
+        let flag = CancellationToken::new();
         assert!(registry.apply_pending_cancel(&other, &id, &flag).is_err());
-        assert!(!flag.load(Ordering::SeqCst));
+        assert!(!flag.is_cancelled());
         registry.apply_pending_cancel(&owner, &id, &flag).unwrap();
-        assert!(flag.load(Ordering::SeqCst));
-        let retry = AtomicBool::new(false);
+        assert!(flag.is_cancelled());
+        let retry = CancellationToken::new();
         registry.apply_pending_cancel(&owner, &id, &retry).unwrap();
-        assert!(!retry.load(Ordering::SeqCst));
+        assert!(!retry.is_cancelled());
 
         // If the frontend cancelled while connecting, no transfer body consumed
         // that request. Starting the next attempt clears it, while a later
@@ -647,17 +607,17 @@ mod tests {
         assert!(registry.begin_attempt(&other, &id).is_err());
         registry.begin_attempt(&owner, &id).unwrap();
         registry.apply_pending_cancel(&owner, &id, &retry).unwrap();
-        assert!(!retry.load(Ordering::SeqCst));
+        assert!(!retry.is_cancelled());
         registry.cancel(state, &owner, &id).unwrap();
         registry.apply_pending_cancel(&owner, &id, &retry).unwrap();
-        assert!(retry.load(Ordering::SeqCst));
-        retry.store(false, Ordering::SeqCst);
+        assert!(retry.is_cancelled());
+        let retry = CancellationToken::new();
 
         registry.cancel(state, &owner, &id).unwrap();
         assert!(registry.forget(&other, &id).is_err());
         registry.forget(&owner, &id).unwrap();
         registry.apply_pending_cancel(&owner, &id, &retry).unwrap();
-        assert!(!retry.load(Ordering::SeqCst));
+        assert!(!retry.is_cancelled());
     }
 }
 

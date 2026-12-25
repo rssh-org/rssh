@@ -173,6 +173,34 @@ it("keeps discovery settings open when the Home button click bubbles to its spli
   expect(app.terminalConnectionStatus(rootId)).toBe("connected");
 });
 
+it.each([false, true])("drains the final SSH output before the disconnect banner (immediate reconnect=%s)", async reconnect => {
+  const terminal = mocks.Terminal.instances[0];
+  const sessionId = app.sessionIdForTab(rootId);
+  const receive = (name: string, payload?: string) => mocks.listen.mock.calls
+    .find(([event]) => event === `ssh:${name}:${sessionId}`)![1]({ payload });
+  const write = terminal.write.bind(terminal);
+  let parsed!: () => void;
+  vi.spyOn(terminal, "write").mockImplementationOnce((data, callback) => {
+    write(data);
+    parsed = callback!;
+  });
+  receive("data", btoa("result: "));
+  receive("data", btoa("last line\r\n"));
+  receive("close");
+  receive("data", btoa("stale output"));
+  if (reconnect) terminal.input("\r");
+  expect(terminal.output.textContent).not.toContain("Disconnected");
+  expect(terminal.output.textContent).not.toContain("Reconnecting");
+  parsed();
+  await vi.waitFor(() => expect(terminal.output.textContent).toMatch(/result: last line[\s\S]*Disconnected/));
+  expect(terminal.output.textContent).not.toContain("stale output");
+  if (reconnect) {
+    await vi.waitFor(() => expect(app.terminalConnectionStatus(rootId)).toBe("connected"));
+    expect(app.sessionIdForTab(rootId)).not.toBe(sessionId);
+    expect(terminal.output.textContent).toMatch(/Disconnected[\s\S]*Reconnecting/);
+  }
+});
+
 it("opens native AWS without a local PTY and routes input, output, errors, and close by session", async () => {
   const previous = mocks.invoke.getMockImplementation()!;
   mocks.invoke.mockImplementation(async (command, args) => command === "aws_ssm_open" ? args.sessionId : previous(command, args));

@@ -222,10 +222,7 @@ impl rssh_core::files::transfer::TransferEndpoint for SelectedSource {
     async fn sibling(&self, _path: &str, _name: &str) -> AppResult<String> {
         Err(folder_required())
     }
-    async fn stat(
-        &self,
-        path: &str,
-    ) -> AppResult<Option<rssh_core::files::transfer::FileIdentity>> {
+    async fn stat(&self, path: &str) -> AppResult<Option<u64>> {
         let file = open_file(&self.app, path.to_owned(), false).await?;
         let meta = file.metadata().await?;
         rssh_core::files::transfer::TransferStream::close(Box::new(file)).await?;
@@ -235,34 +232,7 @@ impl rssh_core::files::transfer::TransferEndpoint for SelectedSource {
                 serde_json::json!({"path":path}),
             ));
         }
-        #[cfg(any(linux, macos, android, ios, ohos))]
-        let stable_id = {
-            use std::os::unix::fs::MetadataExt;
-            Some(format!("{}:{}", meta.dev(), meta.ino()))
-        };
-        #[cfg(windows)]
-        let stable_id = None;
-        // A provider may materialize a fresh descriptor for the same document.
-        // Its temporary inode/mtime are not the selected document's identity;
-        // the transfer engine verifies the complete source hash separately.
-        let provider_document = path.starts_with("content://");
-        let stable_id = if provider_document {
-            Some(path.to_owned())
-        } else {
-            stable_id
-        };
-        Ok(Some(rssh_core::files::transfer::FileIdentity {
-            size: meta.len(),
-            modified: if provider_document {
-                None
-            } else {
-                meta.modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .and_then(|time| time.as_nanos().try_into().ok())
-            },
-            stable_id,
-        }))
+        Ok(Some(meta.len()))
     }
     async fn open(
         &self,

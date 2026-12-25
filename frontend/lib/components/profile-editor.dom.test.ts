@@ -4,12 +4,14 @@ import ProfileEditor from "./ProfileEditor.svelte";
 import ForwardEditor from "./ForwardEditor.svelte";
 import SerialProfileEditor from "./SerialProfileEditor.svelte";
 import TelnetProfileEditor from "./TelnetProfileEditor.svelte";
+import CredentialEditor from "./CredentialEditor.svelte";
 import { setLocale } from "../i18n/index.svelte.ts";
 import type { Profile } from "../stores/app.svelte.ts";
 
 const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
 vi.mock("../stores/app.svelte.ts", () => ({
+  capabilities: () => ({ sshAgent: true, defaultKeyFiles: true }),
   loadCredentials: async () => [{ id: "credential", name: "Login", username: "root" }],
   loadProfiles: async () => [{ id: "jump", name: "Jump", host: "jump.example", port: 22 }],
   loadGroups: async () => [{ id: "work", name: "Work" }],
@@ -90,6 +92,46 @@ afterEach(async () => {
 function formSections() {
   return [...document.querySelectorAll(".form > fieldset")];
 }
+
+it("keeps a key on same-type selection but never reuses it as a password", async () => {
+  invokeMock.mockResolvedValueOnce({
+    id: "c", name: "Login", username: "root", type: "key", secret: "old key", save_to_remote: false,
+  }).mockResolvedValueOnce(null);
+  component = mount(CredentialEditor, { target: document.body, props: { id: "c" } });
+  await settle();
+  await select("credential-type", "Private Key (PEM)");
+  expect(document.querySelector("textarea")!.value).toBe("old key");
+  await select("credential-type", "Password");
+  const password = document.querySelector<HTMLInputElement>('input[type="password"]')!;
+  expect(password.value).toBe("");
+  password.value = " new password ";
+  password.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  document.querySelector<HTMLButtonElement>(".form .btn-accent")!.click();
+  await settle();
+  expect(invokeMock).toHaveBeenCalledWith("update_credential", {
+    credential: expect.objectContaining({ type: "password", secret: " new password " }),
+  });
+});
+
+it("does not let a pending default key read race a type change or save", async () => {
+  let resolveKey!: (key: string) => void;
+  invokeMock.mockResolvedValueOnce({
+    id: "c", name: "Login", username: "root", type: "key", secret: null, save_to_remote: false,
+  }).mockReturnValueOnce(new Promise<string>(resolve => { resolveKey = resolve; }));
+  component = mount(CredentialEditor, { target: document.body, props: { id: "c" } });
+  await settle();
+  document.querySelector<HTMLButtonElement>(".key-quick .chip")!.click();
+  await settle();
+  expect(document.querySelector<HTMLButtonElement>(".rssh-select-trigger")!.disabled).toBe(true);
+  expect(document.querySelector<HTMLButtonElement>(".form .btn-accent")!.disabled).toBe(true);
+  resolveKey("new key");
+  await settle();
+  expect(document.querySelector("textarea")!.value).toBe("new key");
+  await select("credential-type", "None");
+  await select("credential-type", "Private Key (PEM)");
+  expect(document.querySelector("textarea")!.value).toBe("");
+});
 
 it("keeps forwarding details together and numbers each new rule separately", async () => {
   await render({}, ForwardEditor);

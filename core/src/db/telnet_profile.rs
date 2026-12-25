@@ -410,11 +410,6 @@ pub(crate) fn delete_with_script_version(db: &Db, id: &str) -> AppResult<Option<
     Ok(old_state.version)
 }
 
-pub fn clear_all_tx(conn: &rusqlite::Connection) -> AppResult<()> {
-    conn.execute("DELETE FROM telnet_profiles", [])?;
-    Ok(())
-}
-
 pub(crate) fn login_script_state(db: &Db, id: &str) -> AppResult<LoginScriptState> {
     let conn = db.lock()?;
     conn.query_row(

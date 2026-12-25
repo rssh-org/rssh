@@ -26,9 +26,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::commands::{incident_report, run_data_dir_task};
 use crate::error::{locked, AppError, AppResult};
-use crate::models::{
-    Credential, Forward, Group, HighlightRule, ProfileInput, SerialProfile, TelnetProfile,
-};
+use crate::models::{Forward, Group, HighlightRule, ProfileInput, SerialProfile, TelnetProfile};
 use crate::state::{AppState, SessionKind, SessionOwner};
 use crate::terminal::pty::{self, PtyOut, PtySink};
 use crate::terminal::serial::{self, SerialOut, SerialSink};
@@ -288,8 +286,6 @@ fn dispatch(
             &arg::<String>(&args, "id")?,
         )),
         "ssh_algorithm_catalog" => ok(Ok::<_, AppError>(crate::ssh::algorithms::catalog())),
-        // List the local shells the host offers (pure engine, no UI).
-        "refresh_shells" => ok(crate::commands::pty::refresh_shells()),
 
         // ---- dynamic discovery sources (CLI probes live in dispatch_async) ----
         "list_discovery_tags" => ok(crate::commands::discovery::list_discovery_tags(state)),
@@ -298,35 +294,23 @@ fn dispatch(
         ),
 
         // ---- credentials (secret via SecretStore, metadata via DB) ----
-        "list_credentials" => ok(crate::db::credential::list(&state.db)),
-        "get_credential" => {
-            let id: String = arg(&args, "id")?;
-            let mut cred = crate::db::credential::get(&state.db, &id).map_err(err_value)?;
-            cred.secret = state
-                .secret_store
-                .get(&crate::secret::cred_secret_key(&id))
-                .map_err(err_value)?;
-            ok::<Credential>(Ok(cred))
-        }
-        "create_credential" => {
-            let c: Credential = arg(&args, "credential")?;
-            crate::db::credential::insert(&state.db, &c).map_err(err_value)?;
-            save_cred_secret(state, &c).map(|_| Value::Null)
-        }
-        "update_credential" => {
-            let c: Credential = arg(&args, "credential")?;
-            crate::db::credential::update(&state.db, &c).map_err(err_value)?;
-            save_cred_secret(state, &c).map(|_| Value::Null)
-        }
-        "delete_credential" => {
-            let id: String = arg(&args, "id")?;
-            crate::db::credential::delete(&state.db, &id).map_err(err_value)?;
-            state
-                .secret_store
-                .delete(&crate::secret::cred_secret_key(&id))
-                .map_err(err_value)?;
-            Ok(Value::Null)
-        }
+        "list_credentials" => ok(crate::commands::profile::list_credentials(state)),
+        "get_credential" => ok(crate::commands::profile::get_credential(
+            state,
+            arg(&args, "id")?,
+        )),
+        "create_credential" => ok(crate::commands::profile::create_credential(
+            state,
+            arg(&args, "credential")?,
+        )),
+        "update_credential" => ok(crate::commands::profile::update_credential(
+            state,
+            arg(&args, "credential")?,
+        )),
+        "delete_credential" => ok(crate::commands::profile::delete_credential(
+            state,
+            arg(&args, "id")?,
+        )),
 
         // ---- groups ----
         "list_groups" => ok(crate::db::group::list(&state.db)),
@@ -469,10 +453,10 @@ fn dispatch(
             &arg::<HighlightRule>(&args, "rule")?,
         )),
         "reset_highlights" => ok(crate::db::highlight::reset_defaults(&state.db)),
-        "secret_backend" => Ok(json!(state.secret_store.backend_name())),
+        "secret_backend" => Ok(json!(crate::commands::settings::secret_backend(state))),
 
         // ---- local PTY ----
-        "list_shells" => Ok(json!(pty::available_shells())),
+        "list_shells" => ok(crate::commands::pty::list_shells()),
         "pty_spawn" => {
             let cols = checked_u16_arg(&args, "cols", 80)?;
             let rows = checked_u16_arg(&args, "rows", 24)?;
@@ -551,18 +535,6 @@ fn dispatch(
                 .cloned();
             match handle {
                 Some(h) => h.write(&data).map(|_| Value::Null).map_err(err_value),
-                None => Err(json!("telnet_not_found")),
-            }
-        }
-        "telnet_write_line" => {
-            let sid: String = arg(&args, "sessionId")?;
-            let text: String = arg(&args, "text")?;
-            let handle = locked(&state.telnet_sessions)
-                .map_err(err_value)?
-                .get(&sid)
-                .cloned();
-            match handle {
-                Some(h) => h.write_line(&text).map(|_| Value::Null).map_err(err_value),
                 None => Err(json!("telnet_not_found")),
             }
         }
@@ -686,22 +658,6 @@ fn dispatch(
         "cli_status" => ok(Ok::<_, AppError>(crate::cli::cli_status_headless())),
         "cli_install" => Err(json!("cli_install_not_applicable_embedded")),
 
-        // ---- AI: audit save to a server-side path ----
-        "ai_audit_save" => {
-            let tab_id: String = arg(&args, "tabId")?;
-            let file_path: String = arg(&args, "filePath")?;
-            let audit = crate::ai::commands::ai_audit_handle(
-                state,
-                &tab_id,
-                owner,
-                args.get("instanceId").and_then(Value::as_str),
-            )
-            .map_err(err_value)?;
-            let g = audit.lock().map_err(|_| err_value(AppError::Lock))?;
-            g.save_to_file(&std::path::PathBuf::from(file_path))
-                .map_err(|error| err_value(error.into()))?;
-            Ok(Value::Null)
-        }
         // `getVersion()` (@tauri-apps/api/app) → plugin:app|version. Desktop has
         // the Tauri app plugin; headless answers with the crate version (synced
         // across manifests at release) so About + update checks work embedded.
@@ -753,9 +709,6 @@ async fn dispatch_async(
             .await
         }
         "load_snippets" => ok(crate::commands::settings::load_snippets(state).await),
-        "save_snippets" => {
-            ok(crate::commands::settings::save_snippets(state, arg(&args, "snippets")?).await)
-        }
         "update_snippet" => ok(crate::commands::settings::update_snippet(
             state,
             arg(&args, "index")?,
@@ -1086,7 +1039,17 @@ async fn dispatch_async(
             }
         }
 
-        "ssh_connect" => ssh_connect(state, owner, args, tx).await,
+        "ssh_connect" => ok(crate::commands::session::ssh_connect(
+            headless_host(state, tx),
+            owner.clone(),
+            state,
+            crate::commands::session::SshTarget::Profile(arg(&args, "profileId")?),
+            arg(&args, "logSessionId")?,
+            arg::<Option<u32>>(&args, "cols")?.unwrap_or(80),
+            arg::<Option<u32>>(&args, "rows")?.unwrap_or(24),
+            optional_string_arg(&args, "sessionId")?,
+        )
+        .await),
         // Async like the Tauri command, for the same reason: DNS + TCP connect
         // can block up to 10s per address and must not stall the ws event loop.
         "telnet_open" => {
@@ -1175,59 +1138,72 @@ async fn dispatch_async(
             let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(24) as u32;
             ok(crate::commands::session::ssh_resize(owner, state, sid, cols, rows).await)
         }
-        "ssh_disconnect" => {
-            let sid: String = arg(&args, "sessionId")?;
-            crate::commands::lifecycle::close_resource_and_wait(
-                state,
-                &sid,
-                SessionKind::Ssh,
-                owner,
-            )
-            .await
-            .map_err(err_value)?;
-            if let Some(tid) = args.get("tabId").and_then(Value::as_str) {
-                if tid != sid {
-                    let _ = waiter_cancel_owned(&state.auth_waiters, tid, owner);
-                    let _ = waiter_cancel_owned(&state.passphrase_waiters, tid, owner);
-                    let _ = waiter_cancel_owned(&state.host_key_waiters, tid, owner);
-                }
-            }
-            Ok(Value::Null)
-        }
-        "ssh_auth_respond" => {
-            let prompt_id: String = arg(&args, "tabId")?;
-            let responses: Vec<String> = arg(&args, "responses")?;
-            let w = take_waiter_owned(&state.auth_waiters, &prompt_id, owner).map_err(err_value)?;
-            w.send(responses)
-                .map(|_| Value::Null)
-                .map_err(|_| json!("auth_channel_closed"))
-        }
-        "ssh_passphrase_respond" => {
-            let prompt_id: String = arg(&args, "tabId")?;
-            let passphrase: String = arg(&args, "passphrase")?;
-            let w = take_waiter_owned(&state.passphrase_waiters, &prompt_id, owner)
-                .map_err(err_value)?;
-            w.send(passphrase)
-                .map(|_| Value::Null)
-                .map_err(|_| json!("passphrase_channel_closed"))
-        }
-        "ssh_host_key_respond" => {
-            let prompt_id: String = arg(&args, "tabId")?;
-            let answer: String = arg(&args, "answer")?;
-            let w =
-                take_waiter_owned(&state.host_key_waiters, &prompt_id, owner).map_err(err_value)?;
-            w.send(answer)
-                .map(|_| Value::Null)
-                .map_err(|_| json!("hostkey_channel_closed"))
-        }
-        "ssh_auth_cancel" => waiter_cancel(&state.auth_waiters, &args, owner),
-        "ssh_passphrase_cancel" => waiter_cancel(&state.passphrase_waiters, &args, owner),
-        "ssh_host_key_cancel" => waiter_cancel(&state.host_key_waiters, &args, owner),
+        "ssh_disconnect" => ok(crate::commands::session::ssh_disconnect(
+            owner.clone(),
+            state,
+            arg(&args, "sessionId")?,
+            arg(&args, "tabId")?,
+        )
+        .await),
+        "ssh_auth_respond" => ok(crate::commands::session::ssh_auth_respond(
+            owner.clone(),
+            state,
+            arg(&args, "tabId")?,
+            arg(&args, "responses")?,
+        )
+        .await),
+        "ssh_auth_cancel" => ok(crate::commands::session::ssh_auth_cancel(
+            owner.clone(),
+            state,
+            arg(&args, "tabId")?,
+        )
+        .await),
+        "ssh_passphrase_respond" => ok(crate::commands::session::ssh_passphrase_respond(
+            owner.clone(),
+            state,
+            arg(&args, "tabId")?,
+            arg(&args, "passphrase")?,
+        )
+        .await),
+        "ssh_passphrase_cancel" => ok(crate::commands::session::ssh_passphrase_cancel(
+            owner.clone(),
+            state,
+            arg(&args, "tabId")?,
+        )
+        .await),
+        "ssh_host_key_respond" => ok(crate::commands::session::ssh_host_key_respond(
+            owner.clone(),
+            state,
+            arg(&args, "tabId")?,
+            arg(&args, "answer")?,
+        )
+        .await),
+        "ssh_host_key_cancel" => ok(crate::commands::session::ssh_host_key_cancel(
+            owner.clone(),
+            state,
+            arg(&args, "tabId")?,
+        )
+        .await),
 
         // ---- SFTP (core ops + streaming to/from a caller-supplied local path;
         //      the native pick dialogs that supply that path are host-provided) ----
-        "sftp_connect" => sftp_connect(state, owner, args).await,
-        "sftp_connect_session" => sftp_connect_session(state, owner, args).await,
+        "sftp_connect" => ok(crate::commands::sftp::sftp_connect(
+            owner.clone(),
+            state,
+            arg(&args, "host")?,
+            arg::<Option<u16>>(&args, "port")?.unwrap_or(22),
+            arg(&args, "username")?,
+            arg(&args, "authType")?,
+            arg(&args, "secret")?,
+        )
+        .await),
+        "sftp_connect_session" => ok(crate::commands::sftp::sftp_connect_session(
+            owner.clone(),
+            state,
+            arg(&args, "sessionId")?,
+            arg(&args, "transferId")?,
+        )
+        .await),
         "sftp_register_transfer" => ok(crate::commands::sftp_transfer::register(
             state,
             owner,
@@ -1243,17 +1219,19 @@ async fn dispatch_async(
             )
             .await)
         }
-        "sftp_home" => ok(sftp_handle(state, &arg::<String>(&args, "sftpId")?)?
-            .home_dir()
-            .await),
+        "sftp_home" => ok(crate::commands::sftp::sftp_home(state, arg(&args, "sftpId")?).await),
         "sftp_list" => {
-            let h = sftp_handle(state, &arg::<String>(&args, "sftpId")?)?;
-            ok(h.list_dir(&arg::<String>(&args, "path")?).await)
+            ok(
+                crate::commands::sftp::sftp_list(state, arg(&args, "sftpId")?, arg(&args, "path")?)
+                    .await,
+            )
         }
-        "sftp_walk_remote_dir" => {
-            let h = sftp_handle(state, &arg::<String>(&args, "sftpId")?)?;
-            ok(h.walk_files(&arg::<String>(&args, "remoteRoot")?).await)
-        }
+        "sftp_walk_remote_dir" => ok(crate::commands::sftp::sftp_walk_remote_dir(
+            state,
+            arg(&args, "sftpId")?,
+            arg(&args, "remoteRoot")?,
+        )
+        .await),
         "resolve_local_paths" => ok(crate::files::resolve_paths(
             arg(&args, "localRoot")?,
             arg(&args, "relativePaths")?,
@@ -1263,48 +1241,35 @@ async fn dispatch_async(
         "walk_local_dir" => {
             ok(crate::files::walk_directory(arg::<String>(&args, "localRoot")?).await)
         }
-        "sftp_download" => {
-            let h = sftp_handle(state, &arg::<String>(&args, "sftpId")?)?;
-            ok(h.download(&arg::<String>(&args, "path")?).await)
-        }
-        "sftp_upload" => {
-            let h = sftp_handle(state, &arg::<String>(&args, "sftpId")?)?;
-            ok(h.upload(
-                &arg::<String>(&args, "path")?,
-                &arg::<Vec<u8>>(&args, "data")?,
-            )
-            .await)
-        }
-        "sftp_mkdir" => {
-            let h = sftp_handle(state, &arg::<String>(&args, "sftpId")?)?;
-            ok(h.mkdir(&arg::<String>(&args, "path")?).await)
-        }
         "sftp_close" => {
-            let sftp_id: String = arg(&args, "sftpId")?;
-            crate::commands::lifecycle::close_resource(state, &sftp_id, SessionKind::Sftp, owner)
-                .map_err(err_value)?;
-            Ok(Value::Null)
+            ok(
+                crate::commands::sftp::sftp_close(owner.clone(), state, arg(&args, "sftpId")?)
+                    .await,
+            )
         }
         "sftp_cancel_transfer" => ok(crate::commands::sftp::sftp_cancel_transfer(
             state,
             owner,
             arg(&args, "transferId")?,
         )),
-        "sftp_remove" => {
-            let h = sftp_handle(state, &arg::<String>(&args, "sftpId")?)?;
-            ok(h.remove(&arg::<String>(&args, "path")?).await)
-        }
-        "sftp_rename" => {
-            let h = sftp_handle(state, &arg::<String>(&args, "sftpId")?)?;
-            ok(h.rename(
-                &arg::<String>(&args, "oldPath")?,
-                &arg::<String>(&args, "newPath")?,
-            )
-            .await)
-        }
+        "sftp_remove" => ok(crate::commands::sftp::sftp_remove(
+            state,
+            arg(&args, "sftpId")?,
+            arg(&args, "path")?,
+        )
+        .await),
+        "sftp_rename" => ok(crate::commands::sftp::sftp_rename(
+            state,
+            arg(&args, "sftpId")?,
+            arg(&args, "oldPath")?,
+            arg(&args, "newPath")?,
+        )
+        .await),
         "sftp_stat" => {
-            let h = sftp_handle(state, &arg::<String>(&args, "sftpId")?)?;
-            ok(h.stat(&arg::<String>(&args, "path")?).await)
+            ok(
+                crate::commands::sftp::sftp_stat(state, arg(&args, "sftpId")?, arg(&args, "path")?)
+                    .await,
+            )
         }
         "sftp_forget_transfer" => ok(state
             .sftp_transfers
@@ -1386,9 +1351,6 @@ async fn dispatch_async(
         "ai_provider_delete" => {
             ok(crate::ai::commands::ai_provider_delete_impl(state, arg(&args, "id")?).await)
         }
-        "ai_list_sessions" => ok(crate::ai::commands::ai_list_sessions_for_owner(
-            state, owner,
-        )),
         "ai_session_start" => {
             let host = headless_host(state, tx);
             ok(crate::ai::commands::ai_session_start_impl(
@@ -1672,49 +1634,6 @@ async fn dispatch_async(
     }
 }
 
-fn waiter_cancel<T>(
-    map: &std::sync::Mutex<std::collections::HashMap<String, crate::state::OwnedWaiter<T>>>,
-    args: &Value,
-    owner: &SessionOwner,
-) -> Result<Value, Value> {
-    let prompt_id: String = arg(args, "tabId")?;
-    waiter_cancel_owned(map, &prompt_id, owner).map_err(err_value)?;
-    Ok(Value::Null)
-}
-
-fn waiter_cancel_owned<T>(
-    map: &std::sync::Mutex<std::collections::HashMap<String, crate::state::OwnedWaiter<T>>>,
-    prompt_id: &str,
-    owner: &SessionOwner,
-) -> AppResult<()> {
-    let mut waiters = locked(map)?;
-    if waiters
-        .get(prompt_id)
-        .is_some_and(|waiter| &waiter.owner == owner)
-    {
-        waiters.remove(prompt_id);
-    }
-    Ok(())
-}
-
-fn take_waiter_owned<T>(
-    map: &std::sync::Mutex<std::collections::HashMap<String, crate::state::OwnedWaiter<T>>>,
-    prompt_id: &str,
-    owner: &SessionOwner,
-) -> AppResult<tokio::sync::oneshot::Sender<T>> {
-    let mut waiters = locked(map)?;
-    if !waiters
-        .get(prompt_id)
-        .is_some_and(|waiter| &waiter.owner == owner)
-    {
-        return Err(AppError::not_found("prompt_waiter_not_found", json!({})));
-    }
-    Ok(waiters
-        .remove(prompt_id)
-        .expect("waiter was validated")
-        .sender)
-}
-
 /// Build an engine host whose event sink pushes `{type:"event",..}` frames
 /// onto this connection's writer — the server counterpart of Tauri's
 /// `app.emit`. Shared by every dispatch arm that drives engine events
@@ -1735,119 +1654,6 @@ fn headless_host(
             .is_ok()
         }),
     )
-}
-
-/// Server-side `ssh_connect` — a faithful copy of the Tauri command body, but
-/// the engine emits through a host event sink (ws push) and we skip the
-/// per-window session bookkeeping (there are no windows).
-async fn ssh_connect(
-    state: &Arc<AppState>,
-    owner: &SessionOwner,
-    args: Value,
-    tx: &mpsc::UnboundedSender<Message>,
-) -> Result<Value, Value> {
-    let requested_id = optional_string_arg(&args, "sessionId")?;
-    let requested_session_id = requested_id.clone();
-    let session_id =
-        crate::commands::lifecycle::resolve_session_id(requested_id).map_err(err_value)?;
-    let reservation = crate::commands::lifecycle::reserve_resource(
-        state,
-        &session_id,
-        SessionKind::Ssh,
-        owner.clone(),
-    )
-    .map_err(err_value)?;
-    use crate::ssh::client;
-
-    let profile_id: String = arg(&args, "profileId")?;
-    let log_session_id: Option<String> = args
-        .get("logSessionId")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let cols = args.get("cols").and_then(Value::as_u64).unwrap_or(80) as u32;
-    let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(24) as u32;
-
-    let profile = crate::db::profile::get(&state.db, &profile_id).map_err(err_value)?;
-    let mut credential =
-        crate::db::credential::get(&state.db, &profile.credential_id).map_err(err_value)?;
-    credential.secret = state
-        .secret_store
-        .get(&crate::secret::cred_secret_key(&credential.id))
-        .map_err(err_value)?;
-
-    let chain_profiles =
-        crate::ssh::bastion::resolve_chain(&state.db, &profile).map_err(err_value)?;
-    let mut chain = Vec::with_capacity(chain_profiles.len());
-    for hop in chain_profiles {
-        let mut bc =
-            crate::db::credential::get(&state.db, &hop.credential_id).map_err(err_value)?;
-        bc.secret = state
-            .secret_store
-            .get(&crate::secret::cred_secret_key(&bc.id))
-            .map_err(err_value)?;
-        chain.push((hop, bc));
-    }
-
-    let verbose_log = crate::db::settings::get(&state.db, "verbose_log")
-        .map_err(err_value)?
-        .map(|v| v == "true")
-        .unwrap_or(true);
-    let timeout_secs: u64 = crate::db::settings::get(&state.db, "connect_timeout")
-        .map_err(err_value)?
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(client::DEFAULT_CONNECT_TIMEOUT);
-    let prompt_session_id = requested_session_id
-        .map(|_| session_id.clone())
-        .or_else(|| log_session_id.clone());
-    let effective_log_id = if verbose_log {
-        prompt_session_id.clone()
-    } else {
-        None
-    };
-    let known_hosts_path = crate::ssh::known_hosts::path_for(&state.data_dir);
-    let init_command = profile.init_command.clone();
-    let recording_path =
-        crate::commands::settings::recording_path_for(state, &profile.name).map_err(err_value)?;
-    let emitter = headless_host(state, tx);
-    let connection_owner = owner.clone();
-
-    let result = client::run_blocking_ssh(move || async move {
-        client::connect(client::ConnectParams {
-            session_id,
-            profile,
-            credential,
-            bastion_chain: chain,
-            cols,
-            rows,
-            app: emitter,
-            owner: connection_owner,
-            recording_path,
-            log_session_id: effective_log_id,
-            prompt_session_id,
-            known_hosts_path,
-            timeout_secs,
-        })
-        .await
-    })
-    .await
-    .map_err(err_value)?;
-
-    if let Some(ref cmd) = init_command {
-        if !cmd.is_empty() {
-            result
-                .handle
-                .write(format!("{}\n", cmd).as_bytes())
-                .map_err(err_value)?;
-        }
-    }
-    let session_id = result.session_id;
-    reservation
-        .activate_returned(
-            &session_id,
-            crate::commands::lifecycle::ReadySession::Ssh(result.handle),
-        )
-        .map_err(err_value)?;
-    Ok(json!(session_id))
 }
 
 /// Serve an embedded frontend asset over HTTP/1.1 (one-shot, Connection: close).
@@ -1944,81 +1750,6 @@ fn ai_rebind(state: &AppState, owner: &SessionOwner, args: Value) -> Result<Valu
     .map_err(err_value)
 }
 
-fn sftp_handle(
-    state: &AppState,
-    id: &str,
-) -> Result<std::sync::Arc<crate::ssh::sftp::SftpHandle>, Value> {
-    locked(&state.sftp_sessions)
-        .map_err(err_value)?
-        .get(id)
-        .cloned()
-        .ok_or_else(|| json!("sftp_session_not_found"))
-}
-
-async fn sftp_connect(
-    state: &Arc<AppState>,
-    owner: &SessionOwner,
-    args: Value,
-) -> Result<Value, Value> {
-    use crate::models::{Credential, CredentialType};
-    use crate::ssh::sftp::SftpHandle;
-    let reservation = crate::commands::lifecycle::reserve_generated_resource(
-        state,
-        SessionKind::Sftp,
-        owner.clone(),
-    )
-    .map_err(err_value)?;
-    let id = reservation.id().to_owned();
-    let host: String = arg(&args, "host")?;
-    let port = args.get("port").and_then(Value::as_u64).unwrap_or(22) as u16;
-    let username: String = arg(&args, "username")?;
-    let auth_type: String = arg(&args, "authType")?;
-    let secret: Option<String> = args
-        .get("secret")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let cred = Credential {
-        id: String::new(),
-        name: String::new(),
-        username,
-        credential_type: CredentialType::from_str(&auth_type),
-        secret,
-        save_to_remote: false,
-    };
-    let timeout_secs: u64 = crate::db::settings::get(&state.db, "connect_timeout")
-        .map_err(err_value)?
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(crate::ssh::client::DEFAULT_CONNECT_TIMEOUT);
-    let known_hosts_path = crate::ssh::known_hosts::path_for(&state.data_dir);
-    let handle = crate::ssh::client::run_blocking_ssh(move || async move {
-        SftpHandle::connect(host, port, cred, known_hosts_path, timeout_secs).await
-    })
-    .await
-    .map_err(err_value)?;
-    reservation
-        .activate(crate::commands::lifecycle::ReadySession::Sftp(
-            std::sync::Arc::new(handle),
-        ))
-        .map_err(err_value)?;
-    Ok(json!(id))
-}
-
-async fn sftp_connect_session(
-    state: &Arc<AppState>,
-    owner: &SessionOwner,
-    args: Value,
-) -> Result<Value, Value> {
-    ok(crate::commands::sftp::sftp_connect_session(
-        owner.clone(),
-        state,
-        arg(&args, "sessionId")?,
-        args.get("transferId")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await)
-}
-
 // Serialize large reports on the same blocking worker that reads them.
 async fn run_report_query<T: serde::Serialize>(
     state: &AppState,
@@ -2066,14 +1797,6 @@ fn optional_string_arg(args: &Value, key: &'static str) -> Result<Option<String>
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err(err_value(AppError::config("session_id_invalid", json!({})))),
-    }
-}
-
-fn save_cred_secret(state: &AppState, c: &Credential) -> Result<(), Value> {
-    let key = crate::secret::cred_secret_key(&c.id);
-    match c.secret.as_deref() {
-        Some(s) if !s.is_empty() => state.secret_store.set(&key, s).map_err(err_value),
-        _ => state.secret_store.delete(&key).map_err(err_value),
     }
 }
 
@@ -2306,6 +2029,80 @@ mod tests {
                 .unwrap_err(),
             err_value(AppError::not_found("incident_report_not_found", json!({})))
         );
+    }
+
+    #[tokio::test]
+    async fn headless_ssh_and_sftp_use_core_session_errors() {
+        let (state, _dir) = test_state();
+        let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        dispatch(
+            &state,
+            &owner,
+            "create_profile",
+            json!({"profile":{
+                "id":"p", "name":"Server", "host":"ssh.example", "port":22, "credential_id":"missing"
+            }}),
+            &tx,
+        )
+        .unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let err = dispatch_async(
+            &state,
+            &owner,
+            "ssh_connect",
+            json!({"profileId":"p", "sessionId":id}),
+            &tx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            err_value(AppError::not_found("profile_cred_not_found", json!({})))
+        );
+        assert_eq!(
+            locked(&state.lifecycle_sessions).unwrap()[&id].phase(),
+            crate::state::SessionPhase::Closed
+        );
+        let err = dispatch_async(&state, &owner, "sftp_home", json!({"sftpId":id}), &tx)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            err_value(AppError::not_found("sftp_session_not_found", json!({})))
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_prompt_response_is_bound_to_its_connection() {
+        let (state, _dir) = test_state();
+        let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
+        let other = SessionOwner::Headless(uuid::Uuid::new_v4());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        locked(&state.auth_waiters).unwrap().insert(
+            "prompt".into(),
+            crate::state::OwnedWaiter {
+                owner: owner.clone(),
+                nonce: uuid::Uuid::new_v4(),
+                sender,
+            },
+        );
+        let args = json!({"tabId":"prompt", "responses":["answer"]});
+        dispatch_async(&state, &other, "ssh_auth_cancel", args.clone(), &tx)
+            .await
+            .unwrap();
+        let err = dispatch_async(&state, &other, "ssh_auth_respond", args.clone(), &tx)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            err_value(AppError::other("no_pending_auth", json!({})))
+        );
+        dispatch_async(&state, &owner, "ssh_auth_respond", args, &tx)
+            .await
+            .unwrap();
+        assert_eq!(receiver.await.unwrap(), ["answer"]);
     }
 
     #[tokio::test]

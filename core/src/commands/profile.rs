@@ -1,5 +1,6 @@
 use serde_json::json;
 
+use crate::db::credential;
 use crate::db::profile::{self, Write};
 use crate::error::{AppError, AppResult};
 use crate::models::{Credential, Profile, ProfileInput, SshAlgorithmCatalog};
@@ -51,27 +52,26 @@ pub fn get_credential(state: &AppState, id: String) -> Result<Credential, AppErr
 }
 
 pub fn create_credential(state: &AppState, credential: Credential) -> Result<(), AppError> {
-    crate::db::credential::insert(&state.db, &credential)?;
-    save_credential_secrets(&state, &credential)
+    credential::write_with_secret(
+        &state.db,
+        state.secret_store.as_ref(),
+        &credential,
+        credential::Write::Upsert,
+    )
 }
 
 pub fn update_credential(state: &AppState, credential: Credential) -> Result<(), AppError> {
-    crate::db::credential::update(&state.db, &credential)?;
-    save_credential_secrets(&state, &credential)
+    credential::write_with_secret(
+        &state.db,
+        state.secret_store.as_ref(),
+        &credential,
+        credential::Write::Update,
+    )
 }
 
 pub fn delete_credential(state: &AppState, id: String) -> Result<(), AppError> {
     crate::db::credential::delete(&state.db, &id)?;
     state.secret_store.delete(&cred_secret_key(&id))?;
-    Ok(())
-}
-
-fn save_credential_secrets(state: &AppState, c: &Credential) -> Result<(), AppError> {
-    let secret_key = cred_secret_key(&c.id);
-    match c.secret.as_deref() {
-        Some(s) if !s.is_empty() => state.secret_store.set(&secret_key, s)?,
-        _ => state.secret_store.delete(&secret_key)?,
-    }
     Ok(())
 }
 

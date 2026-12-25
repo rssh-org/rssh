@@ -16,17 +16,6 @@ pub fn telnet_write(
 }
 
 #[tauri::command]
-pub fn telnet_write_line(
-    state: State<'_, Arc<AppState>>,
-    session_id: String,
-    text: String,
-) -> AppResult<()> {
-    let runtime = tauri::async_runtime::handle();
-    let _guard = runtime.inner().enter();
-    rssh_core::commands::telnet::telnet_write_line(state.inner().as_ref(), session_id, text)
-}
-
-#[tauri::command]
 pub fn telnet_resize(
     state: State<'_, Arc<AppState>>,
     session_id: String,

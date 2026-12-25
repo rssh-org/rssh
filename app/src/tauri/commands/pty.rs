@@ -56,13 +56,6 @@ pub fn list_shells() -> AppResult<Vec<String>> {
 }
 
 #[tauri::command]
-pub fn refresh_shells() -> AppResult<Vec<String>> {
-    let runtime = tauri::async_runtime::handle();
-    let _guard = runtime.inner().enter();
-    rssh_core::commands::pty::refresh_shells()
-}
-
-#[tauri::command]
 pub fn pty_write(
     state: State<'_, Arc<AppState>>,
     session_id: String,

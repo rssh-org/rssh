@@ -24,7 +24,7 @@
     import {registerRsshOscHandlers} from "../osc/handler.ts";
     import {registerClipboardOscHandler} from "../osc/clipboard.ts";
     import {createCommandBlockTracker, type CommandBlock, type CommandBlockTracker} from "../terminal/command-blocks.ts";
-    import {readViewportSnapshot, readViewportText} from "../terminal/viewport-snapshot.ts";
+    import {readViewportText} from "../terminal/viewport-snapshot.ts";
     import {trackReportExcerpts} from "../terminal/report-excerpt.ts";
     import {addToReport} from "../terminal/add-to-report.ts";
     import {createFoldStore, type FoldStore} from "../terminal/folds.ts";
@@ -183,8 +183,7 @@
         let echoReady = false;
         function failed(error: unknown) {
             if (!acceptsSessionEvent(sid) || !reservedSessionAttempt.isPending()) return;
-            reservedSessionAttempt.cancel();
-            announceDisconnected(errMsg(error));
+            void announceDisconnected(errMsg(error));
         }
 
         function nextQuestion() {
@@ -729,28 +728,27 @@
         if (streamOpts?.echoMode === "off") return false;
         return !telnetRemoteEcho;
     }
-    function announceDisconnected(reason?: string) {
+    async function announceDisconnected(reason?: string) {
         if (destroyed || disconnected) return;
         disconnected = true;
+        // Invalidate Pending and Ready attempts immediately, including an
+        // exclusive serial handle. Only the display waits for queued output.
+        sessionId = null;
+        reservedSessionAttempt.cancel();
         clearSshPromptUi();
-        // Stale flood must not keep flowing behind the disconnect banner.
-        outputFeeder?.dropPending();
+        setupReconnect();
+        if (outputFeeder?.pendingBytes()) await outputFeeder.flush();
+        if (destroyed || !disconnected) return;
         if (reason) terminal.write(`\r\n\x1b[31m${reason}\x1b[0m\r\n`);
         terminal.write("\r\n\x1b[31m--- Disconnected ---\x1b[0m\r\n");
         terminal.write("\x1b[90mPress any key to reconnect.\x1b[0m\r\n");
-        // An early Close can arrive before open/spawn publishes its Pending
-        // handle. Wait for that attempt to settle before accepting another
-        // reconnect; otherwise two attempts can race to overwrite sessionId.
-        if (!reservedSessionAttempt.isPending()) setupReconnect();
     }
     function handleStreamWriteFailure(sid: string, error: unknown) {
         // A delayed rejection from an old session must not tear down a fresh
         // reconnect. The session identity is the boundary, not timing.
         if (destroyed || sessionId !== sid || disconnected) return;
         console.warn(`[${tabType}] write failed:`, error);
-        sessionId = null;
-        reservedSessionAttempt.cancel();
-        announceDisconnected(`Write failed: ${errMsg(error)}`);
+        void announceDisconnected(`Write failed: ${errMsg(error)}`);
     }
     function streamSendBytes(bytes: number[]) {
         if (!sessionId || disconnected || !bytes.length) return;
@@ -1123,12 +1121,7 @@
                 // A queued close from the previous connection must not tear down a
                 // freshly reconnected session.
                 if (sessionId !== null && sessionId !== sid) return;
-                // Close the registry entry immediately. This releases an
-                // exclusive serial port and invalidates a Pending/Ready attempt
-                // before reconnect can reserve its replacement.
-                if (sessionId === sid) sessionId = null;
-                reservedSessionAttempt.cancel();
-                announceDisconnected();
+                void announceDisconnected();
             }));
         } catch (error) {
             listeners.forEach((unlisten) => unlisten());
@@ -1454,6 +1447,9 @@
     }
 
     async function reconnect() {
+        // A key pressed during the final write must follow the disconnect banner.
+        if (outputFeeder?.pendingBytes()) await outputFeeder.flush();
+        if (destroyed) return;
         terminal.write("\r\n\x1b[36mReconnecting ...\x1b[0m\r\n");
         const generation = connectGeneration + 1;
         const ok = await connectAndWire();
@@ -1635,7 +1631,6 @@
             sendArrow: sendControlArrow,
             sendText,
             focus: () => terminal.focus(),
-            readViewport: () => readViewportSnapshot(terminal),
             readViewportText: (recentRows) => readViewportText(terminal, recentRows),
         });
         // Expose xterm's live bracketed-paste mode so the AI store can wrap

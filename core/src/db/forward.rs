@@ -179,16 +179,6 @@ pub fn delete(db: &Db, id: &str) -> AppResult<()> {
     Ok(())
 }
 
-pub fn clear_all_tx(conn: &rusqlite::Connection) -> AppResult<()> {
-    conn.execute("DELETE FROM forwards", [])?;
-    Ok(())
-}
-
-pub fn clear_all(db: &Db) -> AppResult<()> {
-    let conn = db.lock()?;
-    clear_all_tx(&conn)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

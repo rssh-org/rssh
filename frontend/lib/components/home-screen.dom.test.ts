@@ -10,6 +10,7 @@ const app = vi.hoisted(() => ({
   settings: false,
   localPty: true,
   openTab: vi.fn(),
+  connectSshProfile: vi.fn(),
   loadProfiles: vi.fn(),
   setActivePane: vi.fn(),
 }));
@@ -32,6 +33,7 @@ vi.mock("../stores/app.svelte.ts", () => ({
   recentHomeItemIds: () => [],
   isProfilePinned: () => false,
   openTab: app.openTab,
+  connectSshProfile: app.connectSshProfile,
   setActivePane: app.setActivePane,
 }));
 vi.mock("../stores/sync.svelte.ts", () => ({ configurationRevision: () => 0 }));
@@ -103,9 +105,9 @@ describe("Home card details", () => {
     await settle();
     expect(escape.defaultPrevented).toBe(true);
     expect(tip()).toBeNull();
-    expect(app.openTab).not.toHaveBeenCalled();
+    expect(app.connectSshProfile).not.toHaveBeenCalled();
     card.click();
-    expect(app.openTab).toHaveBeenCalledTimes(1);
+    expect(app.connectSshProfile).toHaveBeenCalledTimes(1);
   });
 
   it("lets Escape reach the active terminal while hovering a different pane", async () => {
@@ -157,7 +159,7 @@ describe("Home card details", () => {
       await vi.advanceTimersByTimeAsync(500);
       card.dispatchEvent(new PointerEvent("pointerup", { pointerType: "touch", bubbles: true }));
       card.click();
-      expect(app.openTab).not.toHaveBeenCalled();
+      expect(app.connectSshProfile).not.toHaveBeenCalled();
     }
     expect(home.querySelector('[role="tooltip"]')?.textContent).toContain("two.example");
   });
@@ -179,14 +181,14 @@ describe("Home card details", () => {
     touch("pointerup");
     card.click();
     expect(home.querySelector('[role="tooltip"]')).not.toBeNull();
-    expect(app.openTab).not.toHaveBeenCalled();
+    expect(app.connectSshProfile).not.toHaveBeenCalled();
     expect(requestBack()).toBe(true);
     await settle();
     expect(home.querySelector('[role="tooltip"]')).toBeNull();
     touch("pointerdown");
     touch("pointerup");
     card.click();
-    expect(app.openTab).toHaveBeenCalledTimes(1);
+    expect(app.connectSshProfile).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the preview above a bottom edge card and clears it on scroll or removal", async () => {
@@ -263,11 +265,11 @@ describe("Home in split panes", () => {
     expect(pane.querySelectorAll(".card-btn")).toHaveLength(1);
     await press("Enter", { repeat: true });
     expect(pane.querySelector(".card-btn.selected")).toBeNull();
-    expect(app.openTab).not.toHaveBeenCalled();
+    expect(app.connectSshProfile).not.toHaveBeenCalled();
     await press("ArrowRight");
     expect(pane.querySelector(".card-btn.selected .card-name")?.textContent).toBe("Prod API");
     await press("Enter");
-    expect(app.openTab).toHaveBeenCalledWith(expect.objectContaining({ label: "Prod API" }), "home:a");
+    expect(app.connectSshProfile).toHaveBeenCalledWith(expect.objectContaining({ id: "1", name: "Prod API" }), "home:a");
   });
 
   it("accepts letters from Home controls but leaves shortcuts, IME and other inputs alone", async () => {
@@ -312,7 +314,7 @@ describe("Home in split panes", () => {
         const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
         document.body.dispatchEvent(event);
         expect(event.defaultPrevented).toBe(false);
-        expect(app.openTab).not.toHaveBeenCalled();
+        expect(app.connectSshProfile).not.toHaveBeenCalled();
       }
     } finally {
       unregister();
@@ -321,8 +323,8 @@ describe("Home in split panes", () => {
     const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
     document.body.dispatchEvent(enter);
     expect(enter.defaultPrevented).toBe(true);
-    expect(app.openTab).toHaveBeenCalledTimes(1);
-    expect(app.openTab).toHaveBeenCalledWith(expect.objectContaining({ type: "ssh", label: "Production" }), paneId);
+    expect(app.connectSshProfile).toHaveBeenCalledTimes(1);
+    expect(app.connectSshProfile).toHaveBeenCalledWith(expect.objectContaining({ id: "profile:one", name: "Production" }), paneId);
   });
 
   it("loads visible Home panes and sends keyboard selection only to the focused pane", async () => {
@@ -337,13 +339,13 @@ describe("Home in split panes", () => {
     first.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     await settle();
     first.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    expect(app.openTab).toHaveBeenCalledTimes(1);
-    expect(app.openTab).toHaveBeenCalledWith(expect.objectContaining({ type: "ssh", label: "Production" }), "home:a");
+    expect(app.connectSshProfile).toHaveBeenCalledTimes(1);
+    expect(app.connectSshProfile).toHaveBeenCalledWith(expect.objectContaining({ id: "profile:one", name: "Production" }), "home:a");
 
-    app.openTab.mockClear();
+    app.connectSshProfile.mockClear();
     app.activePane = "ssh:root";
     first.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    expect(app.openTab).not.toHaveBeenCalled();
+    expect(app.connectSshProfile).not.toHaveBeenCalled();
   });
 
   it("focuses the correct Home without intercepting typing and opens local terminals in that pane", async () => {
@@ -355,12 +357,13 @@ describe("Home in split panes", () => {
     search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     expect(app.openTab).not.toHaveBeenCalled();
+    expect(app.connectSshProfile).not.toHaveBeenCalled();
 
     second.querySelector<HTMLButtonElement>(".home-controls > .btn")!.click();
     expect(app.openTab).toHaveBeenCalledWith(expect.objectContaining({ type: "local" }), "home:b");
     app.openTab.mockClear();
     first.querySelector<HTMLButtonElement>(".card-btn")!.click();
-    expect(app.openTab).toHaveBeenCalledWith(expect.objectContaining({ type: "ssh" }), "home:a");
+    expect(app.connectSshProfile).toHaveBeenCalledWith(expect.objectContaining({ id: "profile:one" }), "home:a");
   });
 
   it("leaves external buttons and Home actions usable before and after grid selection", async () => {
@@ -383,6 +386,7 @@ describe("Home in split panes", () => {
         button.dispatchEvent(enter);
         expect(enter.defaultPrevented).toBe(false);
         expect(app.openTab).not.toHaveBeenCalled();
+        expect(app.connectSshProfile).not.toHaveBeenCalled();
       }
     }
   });
@@ -396,11 +400,13 @@ describe("Home in split panes", () => {
     await settle();
     expect(pane.querySelector(".card-btn.selected")).toBeNull();
     expect(app.openTab).not.toHaveBeenCalled();
+    expect(app.connectSshProfile).not.toHaveBeenCalled();
 
     card.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
     await settle();
     card.dispatchEvent(handled);
     expect(app.openTab).not.toHaveBeenCalled();
+    expect(app.connectSshProfile).not.toHaveBeenCalled();
   });
 
   it("keeps the primary Home behavior and respects local PTY capability", async () => {
@@ -409,7 +415,7 @@ describe("Home in split panes", () => {
     const primary = await renderHome();
     expect(primary.querySelector(".home-controls > .btn")).toBeNull();
     primary.querySelector<HTMLButtonElement>(".card-btn")!.click();
-    expect(app.openTab).toHaveBeenCalledWith(expect.objectContaining({ type: "ssh" }), "home");
+    expect(app.connectSshProfile).toHaveBeenCalledWith(expect.objectContaining({ id: "profile:one" }), "home");
 
     app.workspace = "ssh:root";
     app.localPty = false;

@@ -19,7 +19,8 @@
 //! the corresponding local table is left untouched. Per-row failures are
 //! collected and reported together, never aborting the rest of the import.
 //!
-//! Credential `secret` of None or empty is treated as "keep local". Telnet
+//! An empty credential secret preserves a local secret only for the same
+//! authentication type. A type conflict is reported without changing it. Telnet
 //! login scripts carry an explicit upload-policy bit: empty + disabled means
 //! preserve (scrubbed), while empty + enabled means propagate an intentional
 //! script clear. Dynamic discovery sources are device-local and never sync;
@@ -135,25 +136,14 @@ pub fn merge_import(db: &Db, ss: &dyn SecretStore, data_dir: &Path, data: &Value
         for item in arr {
             match serde_json::from_value::<Credential>(item.clone()) {
                 Ok(c) => {
-                    if let Err(e) = credential::insert(db, &c) {
+                    if let Err(e) =
+                        credential::write_with_secret(db, ss, &c, credential::Write::Import)
+                    {
                         errors.push(ImportError {
                             kind: "credential",
-                            name: Some(c.name.clone()),
+                            name: Some(c.name),
                             code: e.code().to_string(),
                         });
-                        continue;
-                    }
-                    // merge semantics: only write the secret when import carries
-                    // a non-empty one; otherwise keep the local secret (avoid a
-                    // scrubbed-on-push secret overwriting it back to None).
-                    if let Some(s) = c.secret.as_deref().filter(|s| !s.is_empty()) {
-                        if let Err(e) = ss.set(&cred_secret_key(&c.id), s) {
-                            errors.push(ImportError {
-                                kind: "credential_secret",
-                                name: Some(c.name),
-                                code: e.code().to_string(),
-                            });
-                        }
                     }
                 }
                 Err(_) => errors.push(ImportError {
@@ -633,17 +623,6 @@ fn retain_by_groups<T>(
     items.retain(|it| set.contains(group_of(it).unwrap_or("")));
 }
 
-fn collect_credentials_with_secrets(
-    db: &Db,
-    ss: &dyn SecretStore,
-) -> AppResult<Vec<crate::models::Credential>> {
-    let mut creds = credential::list(db)?;
-    for c in creds.iter_mut() {
-        c.secret = ss.get(&cred_secret_key(&c.id))?;
-    }
-    Ok(creds)
-}
-
 /// Build the export payload as a JSON value — the single source of truth for
 /// the sync shape, shared by local export AND remote push (GUI *and* CLI) so the
 /// JSON can't drift between them. On push, a disabled category's key is simply
@@ -702,12 +681,10 @@ fn build_payload_inner(
     // behind their own toggle would leave dangling refs on the other device, so
     // both always ride along. Secret upload stays gated per-credential by
     // save_to_remote — orthogonal to (and unaffected by) the removed toggle.
-    let mut credentials = collect_credentials_with_secrets(db, ss)?;
-    if prefs.is_some() {
-        for c in credentials.iter_mut() {
-            if !c.save_to_remote {
-                c.secret = None;
-            }
+    let mut credentials = credential::list(db)?;
+    for c in &mut credentials {
+        if prefs.is_none() || c.save_to_remote {
+            c.secret = ss.get(&cred_secret_key(&c.id))?;
         }
     }
     out.insert("credentials".into(), to_val(credentials)?);
@@ -791,12 +768,19 @@ mod tests {
     #[derive(Default)]
     struct MemStore {
         inner: Mutex<HashMap<String, String>>,
+        unavailable: Option<String>,
     }
     impl SecretStore for MemStore {
         fn get(&self, key: &str) -> AppResult<Option<String>> {
+            if self.unavailable.as_deref() == Some(key) {
+                return Err(AppError::Lock);
+            }
             Ok(self.inner.lock().unwrap().get(key).cloned())
         }
         fn set(&self, key: &str, value: &str) -> AppResult<()> {
+            if self.unavailable.as_deref() == Some(key) {
+                return Err(AppError::Lock);
+            }
             self.inner
                 .lock()
                 .unwrap()
@@ -1135,6 +1119,108 @@ mod tests {
             ss.get(&cred_secret_key("c1")).unwrap().as_deref(),
             Some("local-secret"),
             "scrubbed secret did not overwrite local"
+        );
+    }
+
+    #[test]
+    fn remote_snapshots_skip_unreadable_local_only_secrets() {
+        let (db, mut ss, dir) = fixture();
+        let mut local = cred("local", "Local", None);
+        local.save_to_remote = false;
+        credential::insert(&db, &local).unwrap();
+        ss.unavailable = Some(cred_secret_key("local"));
+        let mode = ExportMode::RemotePush(read_sync_prefs(&db).unwrap());
+        let remote = build_payload(&db, &ss, dir.path(), &mode).unwrap();
+        assert_eq!(remote["credentials"][0]["id"], "local");
+        assert!(remote["credentials"][0]["secret"].is_null());
+        build_fingerprint_payload(&db, &ss, dir.path(), read_sync_prefs(&db).unwrap()).unwrap();
+        assert!(build_payload(&db, &ss, dir.path(), &ExportMode::LocalBackup).is_err());
+        local.save_to_remote = true;
+        credential::insert(&db, &local).unwrap();
+        assert!(build_payload(&db, &ss, dir.path(), &mode).is_err());
+    }
+
+    #[test]
+    fn merge_scrubbed_type_change_preserves_local_key_and_reports_conflict() {
+        let (db, ss, dir) = fixture();
+        let mut local = cred("c", "Local", None);
+        local.credential_type = CredentialType::Key;
+        credential::insert(&db, &local).unwrap();
+        ss.set(&cred_secret_key("c"), "private key").unwrap();
+        let data =
+            payload(json!({"credentials": [cred("c", "Remote", None), cred("other", "OK", None)]}));
+        let err = merge_import(&db, &ss, dir.path(), &data).unwrap_err();
+        assert_eq!(err.code(), "import_partial_failed");
+        assert!(err.to_string().contains("credential_type_changed"));
+        assert_eq!(
+            credential::get(&db, "c").unwrap().credential_type,
+            CredentialType::Key
+        );
+        assert_eq!(
+            ss.get(&cred_secret_key("c")).unwrap().as_deref(),
+            Some("private key")
+        );
+        assert!(credential::get(&db, "other").is_ok());
+    }
+
+    #[test]
+    fn explicit_type_change_clears_a_key_and_does_not_restore_it() {
+        let (db, ss, _) = fixture();
+        let mut c = cred("c", "Local", Some("private key"));
+        c.credential_type = CredentialType::Key;
+        credential::write_with_secret(&db, &ss, &c, credential::Write::Upsert).unwrap();
+        c.secret = None;
+        for kind in [CredentialType::Agent, CredentialType::Password] {
+            c.credential_type = kind;
+            credential::write_with_secret(&db, &ss, &c, credential::Write::Update).unwrap();
+            assert_eq!(credential::get(&db, "c").unwrap().credential_type, kind);
+            assert!(ss.get(&cred_secret_key("c")).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn failed_replacement_cannot_turn_a_key_into_a_password() {
+        let (db, mut ss, dir) = fixture();
+        let mut local = cred("c", "Local", None);
+        local.credential_type = CredentialType::Key;
+        credential::insert(&db, &local).unwrap();
+        ss.set(&cred_secret_key("c"), "private key").unwrap();
+        ss.unavailable = Some(cred_secret_key("c"));
+        let data = payload(json!({"credentials": [cred("c", "Remote", Some("new password"))]}));
+        assert!(merge_import(&db, &ss, dir.path(), &data).is_err());
+        ss.unavailable = None;
+        assert_eq!(
+            credential::get(&db, "c").unwrap().credential_type,
+            CredentialType::Key
+        );
+        assert_eq!(
+            ss.get(&cred_secret_key("c")).unwrap().as_deref(),
+            Some("private key")
+        );
+        db.with_transaction(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER refuse BEFORE UPDATE ON credentials BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+            )?;
+            Ok(())
+        }).unwrap();
+        assert!(merge_import(&db, &ss, dir.path(), &data).is_err());
+        assert_eq!(
+            ss.get(&cred_secret_key("c")).unwrap().as_deref(),
+            Some("private key")
+        );
+        db.with_transaction(|tx| {
+            tx.execute_batch("DROP TRIGGER refuse")?;
+            Ok(())
+        })
+        .unwrap();
+        merge_import(&db, &ss, dir.path(), &data).unwrap();
+        assert_eq!(
+            credential::get(&db, "c").unwrap().credential_type,
+            CredentialType::Password
+        );
+        assert_eq!(
+            ss.get(&cred_secret_key("c")).unwrap().as_deref(),
+            Some("new password")
         );
     }
 

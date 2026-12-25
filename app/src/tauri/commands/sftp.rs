@@ -93,34 +93,6 @@ pub async fn walk_local_dir(
 }
 
 #[tauri::command]
-pub async fn sftp_download(
-    state: State<'_, Arc<AppState>>,
-    sftp_id: String,
-    path: String,
-) -> AppResult<Vec<u8>> {
-    rssh_core::commands::sftp::sftp_download(state.inner().as_ref(), sftp_id, path).await
-}
-
-#[tauri::command]
-pub async fn sftp_upload(
-    state: State<'_, Arc<AppState>>,
-    sftp_id: String,
-    path: String,
-    data: Vec<u8>,
-) -> AppResult<()> {
-    rssh_core::commands::sftp::sftp_upload(state.inner().as_ref(), sftp_id, path, data).await
-}
-
-#[tauri::command]
-pub async fn sftp_mkdir(
-    state: State<'_, Arc<AppState>>,
-    sftp_id: String,
-    path: String,
-) -> AppResult<()> {
-    rssh_core::commands::sftp::sftp_mkdir(state.inner().as_ref(), sftp_id, path).await
-}
-
-#[tauri::command]
 pub async fn sftp_close(
     window: tauri::Window,
     state: State<'_, Arc<AppState>>,

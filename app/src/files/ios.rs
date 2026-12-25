@@ -13,7 +13,7 @@ use objc2_foundation::{
     NSURL,
 };
 use rssh_core::files::transfer::{
-    FileIdentity, NativeEndpoint, RenameError, TransferEndpoint, TransferMode, TransferStream,
+    NativeEndpoint, RenameError, TransferEndpoint, TransferMode, TransferStream,
 };
 use serde_json::json;
 use std::{
@@ -430,7 +430,7 @@ impl TransferEndpoint for ScopedEndpoint {
         let path = self.grant.check(path)?;
         NativeEndpoint.sibling(&path.to_string_lossy(), name).await
     }
-    async fn stat(&self, path: &str) -> AppResult<Option<FileIdentity>> {
+    async fn stat(&self, path: &str) -> AppResult<Option<u64>> {
         let runtime = tokio::runtime::Handle::current();
         self.operation(path, false, move |path| {
             runtime.block_on(NativeEndpoint.stat(&path.to_string_lossy()))
@@ -751,11 +751,10 @@ mod tests {
         let mut stream = endpoint.open(&part, TransferMode::CreateNew).await.unwrap();
         stream.write_all(b"prefix").await.unwrap();
         stream.close().await.unwrap();
+        let offset = endpoint.stat(&part).await.unwrap().unwrap();
+        assert_eq!(offset, 6);
         let mut stream = endpoint.open(&part, TransferMode::ReadWrite).await.unwrap();
-        let mut bytes = [0; 6];
-        stream.read_exact(&mut bytes).await.unwrap();
-        assert_eq!(&bytes, b"prefix");
-        stream.seek(std::io::SeekFrom::Start(6)).await.unwrap();
+        stream.seek(std::io::SeekFrom::Start(offset)).await.unwrap();
         stream.write_all(b"tail").await.unwrap();
         stream.close().await.unwrap();
         std::fs::write(&target, b"old").unwrap();
