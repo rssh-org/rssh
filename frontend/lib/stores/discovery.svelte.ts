@@ -338,16 +338,18 @@ function sameSourceFields(left: DynamicDiscoverySource, right?: DynamicDiscovery
     && Object.entries(left).every(([key, value]) => value === Reflect.get(right, key));
 }
 
-/** Called after saving sources. Invalidate every window's cached results without
- * triggering discovery; notifications carry source IDs, never discovered data. */
-export function sourcesChanged(previous: DynamicDiscoverySource[], next: DynamicDiscoverySource[], changedAuthorizations: string[] = []): void {
-  const updated = new Map(next.map((source) => [source.id, source]));
-  const changed = new Set([...changedAuthorizations, ...previous
-    .filter((source) => !sameSourceFields(source, updated.get(source.id)))
-    .map((source) => source.id)]);
-  if (changed.size === 0 && previous.length === next.length) return;
-  // Additions also invalidate in-flight discovery, even without cached IDs to remove.
+/** Invalidate stale results in every window and return the enabled sources
+ * that need a fresh probe in the window that saved them. */
+export function sourcesChanged(previous: DynamicDiscoverySource[], next: DynamicDiscoverySource[], changedAuthorizations: string[] = []) {
+  const added = new Map(next.map(source => [source.id, source]));
+  const changed = new Set(changedAuthorizations);
+  for (const source of previous) {
+    if (!sameSourceFields(source, added.get(source.id))) changed.add(source.id);
+    added.delete(source.id);
+  }
+  if (!changed.size && !added.size) return [];
   invalidateSourceResults(changed);
+  return next.filter(source => source.enabled && (changed.has(source.id) || added.has(source.id)));
 }
 
 /** Drop results locally and notify other windows when source config or credentials change. */

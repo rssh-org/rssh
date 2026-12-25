@@ -193,7 +193,11 @@
     try {
       await app.saveDynamicDiscoverySources(next, authCommit, previous);
       if (authCommit) awsAuth.markCommitted(authCommit.source_id, authCommit.login_id);
-      discovery.sourcesChanged(previous, next, authCommit ? [authCommit.source_id] : []);
+      const changed = discovery.sourcesChanged(previous, next, authCommit ? [authCommit.source_id] : []);
+      for (const source of changed) {
+        if (!availablePlatforms.includes(source.platform)) continue;
+        void discovery.refresh(source.id).catch(error => toast.error(errMsg(error)));
+      }
       items = next;
       sourcesReloaded = false;
       await refresh();

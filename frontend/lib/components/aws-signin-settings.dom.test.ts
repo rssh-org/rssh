@@ -64,6 +64,7 @@ beforeEach(() => {
   toastError.mockReset();
   invoke.mockReset().mockImplementation(async (command, args) => {
     if (command === "list_dynamic_discovery_sources") return structuredClone(sources);
+    if (command === "discover_dynamic_targets") return { targets: [], errors: [] };
     if (command === "aws_signin_status") return savedStatus;
     if (command === "aws_signin_start") return login;
     if (command === "aws_signin_complete") return draftStatus;
@@ -111,6 +112,7 @@ it("submits a completed new-source draft only when Save is clicked", async () =>
   });
   expect(auth.commitRequest(sourceId)).toBeUndefined();
   expect(auth.status(sourceId)).toEqual(draftStatus);
+  expect(invoke).toHaveBeenCalledWith("discover_dynamic_targets", { sourceId });
   expect(invoke.mock.calls.some(([command]) => command === "aws_signin_cancel" || command === "aws_signin_logout")).toBe(false);
   expect(JSON.stringify(sources)).not.toContain("copied-code");
 });
@@ -136,6 +138,7 @@ it("keeps an edited draft after a failed save and commits the same login on retr
   await settle();
   expect(document.querySelectorAll(".form-error")).toHaveLength(1);
   expect(document.querySelector(".form-error")?.textContent).toContain("Source save failed");
+  expect(invoke.mock.calls.some(([command]) => command === "discover_dynamic_targets")).toBe(false);
   expect(toastError).not.toHaveBeenCalled();
   expect(savedStatus.account_id).toBe("111111111111");
   expect(auth.commitRequest(source.id)).toEqual({ source_id: source.id, login_id: login.login_id });
@@ -149,6 +152,7 @@ it("keeps an edited draft after a failed save and commits the same login on retr
   expect(auth.commitRequest(source.id)).toBeUndefined();
   expect(savedStatus).toEqual(draftStatus);
   expect(changed).toHaveBeenCalledWith([source], [source], [source.id]);
+  expect(invoke).toHaveBeenCalledWith("discover_dynamic_targets", { sourceId: source.id });
   expect(invoke.mock.calls.some(([command]) => command === "aws_signin_cancel" || command === "aws_signin_logout")).toBe(false);
 });
 
@@ -192,6 +196,7 @@ it("omits authCommit when saving a source without a new authorization", async ()
   button("Save").click();
   await settle();
   expect(invoke).toHaveBeenCalledWith("save_dynamic_discovery_sources", { sources: [source], expectedSources: [source] });
+  expect(invoke.mock.calls.some(([command]) => command === "discover_dynamic_targets")).toBe(false);
   expect(invoke.mock.calls.some(([command]) => command === "aws_signin_logout")).toBe(false);
 });
 
