@@ -16,6 +16,7 @@ use crate::state::{AppState, SessionKind, SessionOwner};
 
 use super::auth::{authenticate, decode_key_with_prompt};
 use super::client::{default_client_config, null_logger, ssh_connect_stream, DialCtx, SshHandler};
+use super::held_passphrase::HeldPassphrase;
 use super::prompt::AuthCtx;
 use super::test_support::headless_host;
 
@@ -55,7 +56,7 @@ fn cached_passphrase(state: &AppState) -> Option<String> {
         .lock()
         .unwrap()
         .get(CACHE_KEY)
-        .map(|value| value.as_str().to_owned())
+        .map(|value| value.copy().to_string())
 }
 
 fn terminal_feedback(event: (String, Value), session_id: &str) -> Vec<u8> {
@@ -82,11 +83,10 @@ async fn unlock(pem: &str, cached: Option<&str>, replies: &[Option<&str>]) -> Un
     let _reservation =
         reserve_resource(&state, &session_id, SessionKind::Ssh, owner.clone()).unwrap();
     if let Some(cached) = cached {
-        state
-            .passphrase_cache
-            .lock()
-            .unwrap()
-            .insert(CACHE_KEY.into(), zeroize::Zeroizing::new(cached.to_owned()));
+        state.passphrase_cache.lock().unwrap().insert(
+            CACHE_KEY.into(),
+            HeldPassphrase::new(zeroize::Zeroizing::new(cached.to_owned())),
+        );
     }
     let ctx = AuthCtx {
         app: host.clone(),

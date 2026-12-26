@@ -4040,6 +4040,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "memsafe"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c575bd324a919007d43a1e6636be4f0927c691d64de1a5978fc731c16d1ce7ce"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5988,6 +5998,7 @@ dependencies = [
  "keyring",
  "libc",
  "log",
+ "memsafe",
  "mockito",
  "p256 0.13.2",
  "portable-pty 0.8.1",
