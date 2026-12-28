@@ -4,6 +4,7 @@ pub mod bastion;
 pub mod client;
 mod encoding;
 pub mod forward;
+pub mod held_passphrase;
 pub mod known_hosts;
 pub mod prompt;
 pub mod proxy;

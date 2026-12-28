@@ -93,6 +93,8 @@ libc = "0.2"
 # build time (see build-linux.sh).
 serialport = "4.9.0"
 portable-pty = "0.8"
+# Keeps cached key passphrases out of swap (ssh/held_passphrase.rs).
+memsafe = { version = "1.1.0", features = ["type-state"] }
 
 # The shared PTY implementation also runs on HarmonyOS with its supported version.
 [target.'cfg(target_env = "ohos")'.dependencies]

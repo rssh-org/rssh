@@ -21,6 +21,7 @@ use crate::error::{locked, AppError, AppResult};
 use crate::models::{Credential, CredentialType};
 
 use super::client::SshHandler;
+use super::held_passphrase::HeldPassphrase;
 use super::prompt::{prompt_passphrase, AuthCtx};
 
 const MAX_PASSPHRASE_RETRIES: usize = 3;
@@ -123,7 +124,7 @@ pub(crate) async fn decode_key_with_prompt(
             let state = ctx.app.state();
             locked(&state.passphrase_cache)
                 .ok()
-                .and_then(|m| m.get(key).cloned())
+                .and_then(|m| m.get(key).map(HeldPassphrase::copy))
         };
         if let Some(pw) = cached {
             match russh::keys::decode_secret_key(pem, Some(pw.as_str())) {
@@ -150,13 +151,13 @@ pub(crate) async fn decode_key_with_prompt(
 
     // 最多 N 次重试
     for attempt in 0..MAX_PASSPHRASE_RETRIES {
-        let pw = prompt_passphrase(ctx, prompt_label).await?;
+        let pw = zeroize::Zeroizing::new(prompt_passphrase(ctx, prompt_label).await?);
         match russh::keys::decode_secret_key(pem, Some(&pw)) {
             Ok(k) => {
                 if let Some(key) = cache_key {
                     let state = ctx.app.state();
                     if let Ok(mut m) = locked(&state.passphrase_cache) {
-                        m.insert(key.to_string(), zeroize::Zeroizing::new(pw));
+                        m.insert(key.to_string(), HeldPassphrase::new(pw));
                     };
                 }
                 return Ok(k);
