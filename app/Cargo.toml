@@ -32,7 +32,7 @@ include_dir = { version = "0.7", optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
 sys-locale = { version = "0.3", optional = true }
-arboard = { version = "3", features = ["wayland-data-control"] }
+arboard = "3"
 rmcp = { version = "3.8", default-features = false, features = ["server", "transport-streamable-http-server"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 
@@ -68,7 +68,7 @@ objc2-uniform-type-identifiers = { version = "0.3", default-features = false, fe
 
 [features]
 default = []
-tauri = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-opener", "dep:tauri-plugin-dialog", "dep:tauri-plugin-fs", "dep:gtk", "dep:ksni", "dep:sys-locale", "dep:objc2-app-kit", "dep:dispatch2"]
+tauri = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-opener", "dep:tauri-plugin-dialog", "dep:tauri-plugin-fs", "dep:gtk", "dep:ksni", "dep:sys-locale", "dep:objc2-app-kit", "dep:dispatch2", "arboard/wayland-data-control"]
 server = ["dep:tokio-tungstenite", "dep:include_dir"]
 custom-protocol = ["tauri", "tauri/custom-protocol"]
 
