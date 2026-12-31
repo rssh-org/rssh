@@ -68,7 +68,7 @@ objc2-uniform-type-identifiers = { version = "0.3", default-features = false, fe
 
 [features]
 default = []
-tauri = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-opener", "dep:tauri-plugin-dialog", "dep:tauri-plugin-fs", "dep:gtk", "dep:ksni", "dep:sys-locale", "dep:objc2-app-kit", "dep:dispatch2"]
+tauri = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-opener", "dep:tauri-plugin-dialog", "dep:tauri-plugin-fs", "dep:gtk", "dep:ksni", "dep:sys-locale", "dep:objc2-app-kit", "dep:dispatch2", "arboard/wayland-data-control"]
 server = ["dep:tokio-tungstenite", "dep:include_dir"]
 custom-protocol = ["tauri", "tauri/custom-protocol"]
 
