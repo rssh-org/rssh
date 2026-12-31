@@ -32,7 +32,7 @@ include_dir = { version = "0.7", optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
 sys-locale = { version = "0.3", optional = true }
-arboard = "3"
+arboard = { version = "3", features = ["wayland-data-control"] }
 rmcp = { version = "3.8", default-features = false, features = ["server", "transport-streamable-http-server"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 
