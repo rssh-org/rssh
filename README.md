@@ -121,6 +121,9 @@ Download macOS, Windows, Linux and Android installers from [Releases](https://gi
 | Windows             | `rssh-{ver}-windows-x86_64.msi`          | Silent install: `msiexec /i` |
 | Windows             | `rssh-{ver}-windows-x86_64-setup.exe`    | GUI installer                |
 | Windows             | `rssh-{ver}-windows-x86_64-portable.zip` | Portable GUI + CLI           |
+| Windows (arm64)     | `rssh-{ver}-windows-aarch64.msi`         | Silent install: `msiexec /i` |
+| Windows (arm64)     | `rssh-{ver}-windows-aarch64-setup.exe`   | GUI installer                |
+| Windows (arm64)     | `rssh-{ver}-windows-aarch64-portable.zip` | Portable GUI + CLI           |
 | Android (arm64)     | `rssh-{ver}-android-arm64.apk`           | 64-bit phones, 3x smaller    |
 | Android             | `rssh-{ver}-android-universal.apk`       | All ABIs (emulators too)     |
 | iOS                 |                                          | AppStore, by [@paradoxie](https://github.com/paradoxie) |
@@ -139,6 +142,7 @@ settings as the desktop app (shared `~/.rssh`). Each zip bundles a headless
 | macOS Intel         | `rssh-{ver}-macos-x86_64-jetbrains-plugin.zip`   |
 | Linux               | `rssh-{ver}-linux-x86_64-jetbrains-plugin.zip`   |
 | Windows             | `rssh-{ver}-windows-x86_64-jetbrains-plugin.zip` |
+| Windows (arm64)     | `rssh-{ver}-windows-aarch64-jetbrains-plugin.zip` |
 
 Install: **Settings → Plugins → ⚙ → Install Plugin from Disk…**, pick the zip for
 your OS and restart. Open the **RSSH** tool window (bottom) to start; the ✕ in its

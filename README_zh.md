@@ -121,6 +121,9 @@ macOS、Windows、Linux 和 Android 安装包从 [Releases](https://github.com/r
 | Windows             | `rssh-{ver}-windows-x86_64.msi`          | 静默安装：`msiexec /i`      |
 | Windows             | `rssh-{ver}-windows-x86_64-setup.exe`    | 图形安装器                  |
 | Windows             | `rssh-{ver}-windows-x86_64-portable.zip` | 免安装 GUI + CLI          |
+| Windows (arm64)     | `rssh-{ver}-windows-aarch64.msi`         | 静默安装：`msiexec /i`      |
+| Windows (arm64)     | `rssh-{ver}-windows-aarch64-setup.exe`   | 图形安装器                  |
+| Windows (arm64)     | `rssh-{ver}-windows-aarch64-portable.zip` | 免安装 GUI + CLI          |
 | Android (arm64)     | `rssh-{ver}-android-arm64.apk`           | 64 位手机，体积约 1/3      |
 | Android             | `rssh-{ver}-android-universal.apk`       | 全 ABI（含模拟器）         |
 | iOS                 |                                          | AppStore，由 [@paradoxie](https://github.com/paradoxie) 维护 |
@@ -138,6 +141,7 @@ macOS、Windows、Linux 和 Android 安装包从 [Releases](https://github.com/r
 | macOS Intel         | `rssh-{ver}-macos-x86_64-jetbrains-plugin.zip`   |
 | Linux               | `rssh-{ver}-linux-x86_64-jetbrains-plugin.zip`   |
 | Windows             | `rssh-{ver}-windows-x86_64-jetbrains-plugin.zip` |
+| Windows (arm64)     | `rssh-{ver}-windows-aarch64-jetbrains-plugin.zip` |
 
 安装：**Settings → Plugins → ⚙ → Install Plugin from Disk…**，选对应平台的 zip 后重启。
 打开底部 **RSSH** 工具窗口即可使用；标题栏的 ✕ 停止内置 server。
