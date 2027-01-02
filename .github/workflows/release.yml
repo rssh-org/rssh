@@ -114,6 +114,10 @@ jobs:
             target: x86_64-pc-windows-msvc
             os_name: windows
             arch: x86_64
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            os_name: windows
+            arch: aarch64
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -200,13 +204,13 @@ jobs:
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          PORTABLE="rssh-${VERSION}-windows-x86_64-portable"
+          PORTABLE="rssh-${VERSION}-windows-${{ matrix.arch }}-portable"
           REL="target/${{ matrix.target }}/release"
           mkdir -p "${PORTABLE}"
           cp "${REL}/rssh.exe" "${PORTABLE}/"
           cp "${REL}/rssh-cli.exe" "${PORTABLE}/"
           cat > "${PORTABLE}/README.txt" <<'EOF'
-          RSSH portable for Windows x86_64
+          RSSH portable for Windows ${{ matrix.arch }}
           --------------------------------
           Just unzip and run rssh.exe — no installation needed.
           rssh-cli.exe is the CLI binary; add this folder to PATH if you want

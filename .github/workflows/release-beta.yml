@@ -96,6 +96,9 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             name: windows-x86_64
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            name: windows-aarch64
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -208,7 +211,7 @@ jobs:
           cp "${REL}/rssh.exe" "${PORTABLE}/"
           cp "${REL}/rssh-cli.exe" "${PORTABLE}/"
           cat > "${PORTABLE}/README.txt" <<'EOF'
-          RSSH portable for Windows x86_64
+          RSSH portable for Windows ${{ runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}
           --------------------------------
           Just unzip and run rssh.exe — no installation needed.
           rssh-cli.exe is the CLI binary; add this folder to PATH if you want
